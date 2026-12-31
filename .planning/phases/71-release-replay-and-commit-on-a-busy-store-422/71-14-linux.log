@@ -1,0 +1,2787 @@
+# HEAD e9bb365a37c12bb4520efb2398bcca15b7e64d6a
+# SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh all (after git ls-files -z | xargs -0 touch); bound 7200 s
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 93 tests
+....................................................................................... 87/93
+......
+test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.07s
+
+
+running 1 test
+
+running 1 test
+test adaptive_stream_boundaries ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+
+running 10 tests
+..........
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.81s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.24s
+
+
+running 3 tests
+i..
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.85s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 1 test
+i
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+test: front_open_of_a_10gb_store, ignore_message: long: see LONG-TESTS.md
+
+
+running 54 tests
+......................................................
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s
+
+
+running 10 tests
+..........
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+
+running 8 tests
+i.......
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+
+
+running 16 tests
+................
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.29s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.19s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.63s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+
+running 183 tests
+....................................................................................... 87/183
+....................................................................................... 174/183
+.........
+test result: ok. 183 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s
+
+
+running 17 tests
+.................
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+
+
+running 2 tests
+ii
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 6 tests
+i.....
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.93s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.24s
+
+
+running 19 tests
+...................
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+
+
+running 1 test
+i
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.54s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.10s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+
+running 7 tests
+.......
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.49s
+
+
+running 1 test
+test scrub_memory_does_not_grow_with_the_object_count has been running for over 60 seconds
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 81.26s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.68s
+
+
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+
+running 10 tests
+..........
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s
+
+
+running 14 tests
+i.............
+test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+
+running 24 tests
+........................
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 59 tests
+...........................................................
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.74s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.39s
+
+
+running 931 tests
+.........................................................................01a2c270-6576-79c7-82fe-8db1fdae2f96
+..01a2c270-6580-7c40-8625-ee80d4a38b83
+............ 87/931
+..01a2c270-6665-7b75-90b4-24902cec8e60
+01a2c270-6671-7082-be2e-d4e7c907618d
+01a2c270-667c-77a0-a638-cfb4adc3920c
+01a2c270-6686-7443-bfd5-e0bb4bbe03d3
+..................................................................................... 174/931
+..........................................................................01a2c270-6b91-75d4-a230-333a4f58ab95
+............. 261/931
+......................01a2c270-6c90-7035-98ff-bc109fcfae23
+.........01a2c270-6cd1-793e-9096-cfb01e27d9d4
+.01a2c270-6ce4-7542-9b59-6b56bef03452
+01a2c270-6cdd-72ec-bf79-054a9393046a
+.....01a2c270-6ceb-7cb9-9969-36aabf4092d6
+.................................................. 348/931
+................................................................01a2c270-6ed2-7a08-b4c9-44b1a12e7c41
+...............01a2c270-7139-7c36-a4d9-f404b8f66b58
+01a2c270-713b-7a65-ab66-cca71c57a590
+01a2c270-713f-70d2-967d-304e03150a29
+01a2c270-70d3-719c-a7a2-be995502cde8
+01a2c270-70d4-708a-8a54-a6bcd64c5b06
+.01a2c270-7103-7113-8526-d2016d62050a
+01a2c270-71ba-75f3-a711-82ba42064cc1
+01a2c270-71c1-78b1-8350-b74b4b31e9bf
+01a2c270-7216-7f2a-89ab-bbab6090ae17
+01a2c270-71b8-78dd-a39b-1e699b7d45f5
+01a2c270-7217-709e-8ebc-112e4db14a56
+01a2c270-721e-72fe-887a-5361c3dbdc24
+01a2c270-720d-766b-b3ff-9fe488a1c1e9
+01a2c270-7219-7431-b1fc-d3f3cf85788a
+01a2c270-72cf-7727-ac94-b70d582d244e
+01a2c270-7329-7eb4-8b18-0b187b9244d7
+01a2c270-7344-7a40-989f-751f6a81162e
+01a2c270-7353-77fe-bcfe-f8fcfdbb66bc
+01a2c270-7368-7a79-89f0-9cde2af7ae1f
+01a2c270-7367-748e-8b27-81fa0007f6ea
+01a2c270-736e-7566-9ba7-b66aa7309d28
+01a2c270-7393-70cc-b9f6-ca22beb774c4
+01a2c270-73af-727d-869e-1ebb5267bf6e
+01a2c270-73c3-77f5-9389-64bbf83eec36
+01a2c270-73c3-7eeb-832b-0ac66a7f88a6
+01a2c270-73e6-70a4-b12a-01fe64ecb98b
+01a2c270-73f6-7264-a9f8-0c61dbf74db2
+.01a2c270-740c-7da1-9fa7-d850d215cc7d
+01a2c270-744a-73b9-a925-66e703f7d521
+01a2c270-7408-7bee-85a5-f691262011e0
+01a2c270-744e-76ae-90fe-b63012ed1773
+01a2c270-7450-7643-85d2-80f551e42482
+01a2c270-7216-7539-be61-bf8cd44f31a8
+01a2c270-7532-7cc5-b402-5c52841723c2
+01a2c270-7419-7991-a81e-15cf85182c70
+.01a2c270-7594-7333-a627-6a21b9fc6cf0
+01a2c270-75d6-7689-b627-a6f58dd4f6d2
+01a2c270-75d8-796e-8f75-635bf2f77b4f
+01a2c270-75da-768a-9237-1813a3f30c24
+fusermount: failed to unmount /tmp/.tmpEjrSl0/mp: Invalid argument
+umount: /tmp/.tmpEjrSl0/mp: not mounted.
+01a2c270-75c4-71a8-a861-83db6f9c840a
+.01a2c270-7648-7015-ada4-0de66bce6d56
+fusermount: failed to unmount /tmp/.tmpBRGsHc/gone: Invalid argument
+umount: /tmp/.tmpBRGsHc/gone: not mounted.
+..01a2c270-76cd-7b57-9483-fe6b776251f2
+.. 435/931
+01a2c270-76aa-76ca-9e98-3a5df2195616
+01a2c270-76e0-7365-97f6-e3c849b219d1
+01a2c270-76f5-7bcf-bb69-569fcd4fde36
+01a2c270-770b-7716-afa9-994c0a7b6805
+01a2c270-7701-731f-93c9-2bca90ae5e08
+01a2c270-7712-75a3-8c3b-b09f861c69a2
+01a2c270-7713-7554-a77d-0928ccfee9ef
+01a2c270-7713-7648-ba3f-1cf52a33500a
+01a2c270-7717-77e3-ab55-28f7cd723cd0
+01a2c270-7719-7217-9a36-1d2093cb3730
+01a2c270-771c-756d-9700-bfb68648dd24
+01a2c270-771a-7086-a172-b564b9037f4d
+01a2c270-7723-7c73-8e46-0373bca39288
+01a2c270-7725-779b-ac6e-df85cbbad7f7
+01a2c270-7725-764e-9ce7-09b2ca681ead
+01a2c270-76ef-7b8e-9514-42e1004a1a6d
+01a2c270-76fb-7659-814c-a586350f3efc
+...01a2c270-7741-71f0-89ad-fda9b3f43841
+...01a2c270-7748-7bef-94d8-b9d7b109aebf
+01a2c270-77f4-79f6-8634-7ff2da7dfc8d
+01a2c270-7800-7b4f-993f-7b55f5c36963
+01a2c270-77fb-7867-87ef-07b9291ff991
+01a2c270-7803-7c0e-85c9-895a39efc530
+01a2c270-7806-7747-b0df-eb61113362f8
+01a2c270-780b-714e-9ed8-53f408330492
+.01a2c270-77e4-7916-811a-42d2f7ca379f
+.....01a2c270-794d-7d79-a619-b58b026ae853
+01a2c270-7955-797d-8fac-2c5110d4f056
+01a2c270-7960-7a70-a87a-f2d8e7b3ca42
+01a2c270-7961-79e0-a64c-d7c2606c64e8
+01a2c270-7963-7ec9-a0ae-b789ed7cc27d
+.01a2c270-796c-73e0-8298-bb7584f9302b
+01a2c270-7982-725e-b055-d8a794e47ef3
+01a2c270-7985-7776-be70-b4a23f6c1bc5
+01a2c270-7987-761d-ac26-86196d2789be
+01a2c270-79dd-7283-af28-86505ca29738
+.01a2c270-79f4-74ae-a017-e68f4fafa27c
+01a2c270-7a3e-7d6b-824f-fb8a7837affa
+01a2c270-7a42-7d95-b7eb-2f7855c7a30c
+01a2c270-7a46-78d7-bb24-2afa92e64861
+..01a2c270-7a64-7b35-924b-6bb7d54d2897
+01a2c270-7a69-7c82-8f32-30be3ad2873f
+01a2c270-7a29-7c59-ace5-b167b4dfc09a
+01a2c270-7a6d-79ab-997d-6a940e9ce0ee
+01a2c270-7a3c-76db-812c-c83f3d204099
+01a2c270-7a46-7fc0-8be8-99008886552f
+01a2c270-7a64-7361-a7fa-ee6d339ea374
+01a2c270-7a6b-785e-ae98-93c69dad1b4b
+...01a2c270-7ac2-7534-bf70-89df734bc047
+01a2c270-7ac5-7fc6-980b-954d07cee67d
+01a2c270-7ac8-7e2e-9b2c-f92d60ff58c6
+01a2c270-7aac-76ba-ae7c-bd542eb6aa1c
+......01a2c270-7b61-713c-94c9-de85bd967111
+01a2c270-7b70-782d-a63a-d5ae426faa78
+01a2c270-7b6a-7a75-9c2b-5f89b36f8f8a
+01a2c270-7b74-7dcb-a2fb-4cc8e79d014e
+01a2c270-7b75-71b0-86dc-08fb5c388414
+01a2c270-7b77-7921-90b4-4bbf22bd552a
+01a2c270-7b7b-7357-96ff-0a1e13be2d03
+01a2c270-7b85-74d7-805d-8d21aad91b0e
+.01a2c270-7b8a-756a-827a-bbd7647549cb
+01a2c270-7b97-7385-b06d-d701875ac46b
+01a2c270-7ba1-77fd-aded-5814188dc696
+01a2c270-7b9e-7947-ada8-3c173fe9af3e
+01a2c270-7ba5-7328-abbd-8315c8bf80c2
+01a2c270-7ba6-795b-9596-cdabe7d89835
+01a2c270-7bb0-78d4-a643-a6e5539fa14e
+01a2c270-7bba-7caa-9788-8ed5166bdb99
+01a2c270-7bbd-716f-a119-a30b7f24ed73
+01a2c270-7bc1-7175-bb38-72b5fb6b5407
+01a2c270-7b95-71e8-80eb-1a2694b18490
+..01a2c270-7bb4-779d-ae25-d17ac6564573
+01a2c270-7c02-7c1a-82df-6e5e4ebdadf3
+01a2c270-7c0c-7435-b1af-4ec635bd97b2
+01a2c270-7c0f-77c1-9f2e-62c5d28547f6
+01a2c270-7c10-72d2-afae-9592cda4a9db
+01a2c270-7c13-79bd-a6c7-36d0a73c8009
+01a2c270-7c15-70d0-956c-256aa35ff974
+.01a2c270-7c3d-7269-82ff-e68c31ea1031
+01a2c270-7c40-75e5-ae64-b6614248db59
+01a2c270-7c43-7e7a-b6e6-b320243bd7f6
+.01a2c270-7c73-7cad-90e5-06fece381674
+01a2c270-7c75-7f5a-9f59-401c0495a43f
+.01a2c270-7c78-7efe-915c-6ee9e56628b4
+.01a2c270-7c9e-7619-afa5-2d6da85ac39d
+01a2c270-7c99-7df9-b846-7bc109832a84
+01a2c270-7ca2-7516-bd66-d137c27868b3
+01a2c270-7ca2-7396-ab94-5a00e6fc14db
+01a2c270-7ca6-7199-b97c-cd0ac2f2b0c7
+01a2c270-7ca9-70b4-a659-ca64d1d62a65
+.01a2c270-7cc6-782b-b98f-6c853467181e
+01a2c270-7cca-734e-a033-a8e500b5e0bf
+01a2c270-7c94-7211-9173-cd6e32ff0caa
+01a2c270-7cd0-7abe-b4f5-65f004d6cf5a
+.............01a2c270-7dfb-7c20-88a5-a9a42a067498
+...01a2c270-7e96-701b-a0a6-6743445cab35
+01a2c270-7e9a-7881-8a7f-238d1d4ff804
+.......01a2c270-7e9e-7743-9eb2-73fa323e1388
+..01a2c270-7f41-7c6a-9d6b-fe419e5c3da5
+01a2c270-7f39-768e-8042-0a039ac13a44
+........01a2c270-7f64-775f-973e-5d5713e6f531
+...............01a2c270-8020-7258-9926-36ffb3525c3b
+...... 522/931
+..........01a2c270-80ea-7a27-9a54-5a660f5443a6
+..............01a2c270-816b-7e7a-9cb6-b91f7dd3f700
+.01a2c270-8174-70cd-92f3-42c1de5bfb37
+.01a2c270-8185-741c-aef1-a805efe6f391
+01a2c270-818c-7f96-87ad-cb9b9ce5f476
+.01a2c270-81af-78be-aa5b-52cae44b5d38
+..01a2c270-81c7-7059-bf73-b80b0af7c70f
+01a2c270-81cd-7aa5-b509-3e7bbf4fede9
+.01a2c270-81ee-7c13-9216-005826ec99cb
+.01a2c270-8218-7cee-9780-42cd9a0f2483
+..01a2c270-826d-7014-86f5-237d8e12b036
+01a2c270-8275-7122-900c-43fabf4c5515
+..01a2c270-8313-7483-9c67-b37e04d43c24
+.01a2c270-8323-7161-bddf-8af9b4069312
+01a2c270-832c-7ce7-a6b8-cc4c2456c98c
+.01a2c270-8340-7ae7-8f16-3c2d24f68f6e
+..01a2c270-831b-7c78-b3c6-9dd042404fa3
+.01a2c270-837b-7d60-a5a6-fa072899df88
+.01a2c270-8385-78fb-acae-2c37d4cb5917
+01a2c270-838f-7bcd-9314-6aac761dfdbf
+.01a2c270-840d-7329-8e3c-0d77c48ebdd2
+.01a2c270-846a-709e-971c-192f6ee35352
+.01a2c270-8494-73d0-8100-82db33d98a30
+........01a2c270-8503-7622-8a0b-450e65e3bb3b
+01a2c270-84ee-7882-86ff-386fddb74ccb
+.......01a2c270-8578-78cd-92ea-8cb034116cee
+01a2c270-857e-766c-985d-04e2df611dae
+01a2c270-857e-76a1-86d1-3efce7fb7eb0
+01a2c270-8597-7263-97f4-202ec490513e
+01a2c270-859f-7c09-8144-de1c927fefe8
+01a2c270-85b8-7edf-bd94-110c960cec77
+.....01a2c270-85e4-7864-8973-1369cc688b63
+.01a2c270-85f2-7424-b5cd-45953eed0cc5
+01a2c270-85f2-7ea3-b9e8-f0d22d3b08ce
+01a2c270-85f6-7973-9cff-347daa324d39
+..01a2c270-8619-78f6-830e-25981b1f9858
+.01a2c270-862a-79f8-b846-55e0b73ce386
+..01a2c270-8642-74c7-9a52-0acb22fd1dea
+01a2c270-8644-7b06-bc6c-ef959dddc00e
+.01a2c270-8673-7c24-8649-479b4d674faa
+..01a2c270-8685-7c1f-a37f-2dfd488c1854
+..01a2c270-86ba-7fb0-8092-44ec3f5157ae
+01a2c270-86b6-7df4-b1c2-a6a1d81581fe
+...01a2c270-86e1-7ccb-8cbd-8290a8d7087c
+01a2c270-86de-7460-9a9b-f3224a70f853
+01a2c270-86f6-777a-9e2c-89bc2dabda80
+01a2c270-86f9-7330-bbfe-2223ffffc69e
+..01a2c270-870a-725d-9e2d-99ba3dd80349
+..01a2c270-871b-7c4c-a369-3b5f5feee23c
+..01a2c270-8736-7728-b05e-9bff5fabc96e
+01a2c270-8735-7b46-a66b-93385db284ef
+... 609/931
+..................01a2c270-876c-715e-af08-fc779056d59b
+..........................................................01a2c270-87cc-7863-bb53-ab145d00379e
+........... 696/931
+...01a2c270-888f-7dc7-9341-5e03004bc95c
+..............................................01a2c270-8d71-7111-ae37-3b12f756f3ee
+01a2c270-8d87-7f36-af98-7fe3339ff282
+01a2c270-8db4-78d5-9408-022007b0af8b
+01a2c270-8dc5-717d-a4da-4c91957810d4
+01a2c270-8e09-7087-bf7e-6856dffcc430
+01a2c270-8e01-7b7b-9868-e448b9ede41d
+..01a2c270-8e34-72e3-81ef-deec86159872
+01a2c270-8e35-7315-9bcb-0f0b7953d88b
+.......................01a2c270-92ab-73c6-86e2-3432f1cd3ebe
+............01a2c270-93bc-7d03-a6d5-d688eb62745d
+. 783/931
+..................01a2c270-94fc-7a63-b00d-1e57d69f232f
+.01a2c270-9534-76b4-a9aa-4792b72f3dda
+.01a2c270-9567-71ba-b3b7-b3e1fc8c2579
+.01a2c270-956f-7d09-bfc9-9e5564181256
+..01a2c270-9578-75d9-a5b8-ea27170048dc
+........01a2c270-95f6-7a6a-bcbe-82ba0e8b69d5
+..01a2c270-961e-7b36-9b08-5e3e90acefa6
+.01a2c270-965c-7092-827f-581dc5c13817
+...01a2c270-966f-78ec-a3f3-9880a5c4b210
+..................01a2c270-9872-7a75-9c38-390857e824d8
+..01a2c270-989a-71d5-be29-9a4ad20e12d8
+.01a2c270-98a8-75b9-bbc2-878923599738
+01a2c270-98b6-75b6-8934-c8e71a34391d
+01a2c270-98c9-70a7-964e-fc6d24479144
+01a2c270-98da-7f4c-bc94-26e3ef2580f1
+01a2c270-98f3-7ca5-9acd-f292133fbe4d
+01a2c270-98f9-7c4a-a4c0-b18feb4aba35
+01a2c270-9907-7447-b766-185635629984
+01a2c270-9909-74a9-b511-23a6e69a0d37
+01a2c270-9913-7751-b8d0-03edadfda1c8
+01a2c270-9925-75fa-aaf5-888e019a62d3
+01a2c270-9925-7be7-beae-7684a5d6a379
+01a2c270-9930-7e73-9a2c-b680156f0eb2
+01a2c270-992b-75db-b93e-a8613a0cce78
+.01a2c270-9939-70a8-bd30-4a97a9f11cb3
+01a2c270-9943-710b-adfa-07a285e35dae
+01a2c270-9966-7db8-9402-cdb6abecccb8
+01a2c270-9978-73bf-bf81-f0d182c8c18f
+01a2c270-9979-7a29-96d9-e722328adf95
+01a2c270-9983-7fa9-bd86-bcaab8d547f8
+01a2c270-997a-7858-8127-cf1f74896935
+.01a2c270-99b8-74c2-a869-455e2c2dac82
+01a2c270-99b8-7479-9e0e-3ab068ba1423
+01a2c270-9a5a-71fa-b180-b6d8f47ce19e
+..01a2c270-9a8c-7921-a46d-72b4fcec63e5
+01a2c270-9b56-7c5c-94bb-76ae29a93bf4
+01a2c270-9b57-78bb-bce9-1232f843b225
+01a2c270-9b7e-7cc6-bb75-adeb1831f69b
+01a2c270-9bb2-75b6-a249-64d0b7349e16
+01a2c270-9bb1-707b-8500-dcccbadf626f
+01a2c270-9bd3-73de-9734-69c007809aee
+01a2c270-9bf0-7c79-8480-f67b2b5e4d8f
+01a2c270-9bf3-7a50-bc61-3d44629d79bd
+...01a2c270-9932-7ae8-9b18-b06fd07ae20c
+01a2c270-9c28-7f5d-918d-4262328a8f4a
+01a2c270-99a1-7da2-89c5-093792d054da
+01a2c270-9c42-7f16-9f74-73b268b33226
+01a2c270-99a8-7e43-8041-3637931c0d83
+01a2c270-9c6d-7f06-ba09-6944af188d68
+01a2c270-9c77-78cd-a12b-aabb4b14fceb
+01a2c270-9cdc-7497-96c8-d84da9129b55
+01a2c270-9cec-73c9-9268-b2ceac0f559b
+.01a2c270-9dbe-7b37-94cd-1160e1e2459f
+01a2c270-9dc7-7480-a096-cced9cc0d989
+01a2c270-9dcf-7104-b12f-167c12d8c13f
+...01a2c270-9dee-76b7-9f10-1b4a55f2d0ce
+01a2c270-9df0-766d-ac2b-83617ca6a6d4
+01a2c270-9e4b-74a7-88e1-bdd77338f8a4
+01a2c270-9eb7-714b-a161-879c668550a6
+01a2c270-9eb4-7ba5-a090-e72cb916696d
+..01a2c270-9ee9-70e2-8776-4a16fbe231d0
+01a2c270-9ef1-71ce-a0d7-82f1e1d5e02a
+.01a2c270-9f24-7f11-b789-cb64b1df40e1
+.01a2c270-9f59-7e35-866f-7228eab97cf6
+.01a2c270-9f97-7955-9932-7c11166cf035
+.01a2c270-9fb7-7608-b58e-fb712a8ac6c1
+01a2c270-9fc4-788a-997b-a3836a612456
+01a2c270-9fd6-7bd5-9ee5-e97ddf249d68
+..01a2c270-9ffd-7a93-9b9b-8a066929316c
+01a2c270-9fc6-7556-a9f8-71bd2f6aa6a9
+01a2c270-a01a-72c3-94cc-3846dbe9dce5
+01a2c270-a00b-7388-b1ae-5144917f95a2
+.01a2c270-a031-7c87-bbde-9c69911d7861
+01a2c270-a03a-72a0-b887-5f21a009ae2d
+01a2c270-a039-7200-a3b4-6f6216f8f972
+01a2c270-a041-7522-9b4d-0c6faa585876
+01a2c270-a040-7604-9067-6283cbb29ed8
+.01a2c270-a06c-79c2-8aae-7d657fb95a47
+01a2c270-a04c-7c2c-8175-5e295947ccaf
+01a2c270-a070-707e-bbe3-9918996bf593
+...01a2c270-a0a5-753b-b81b-997cc6931e31
+01a2c270-a0a3-763c-b46e-91983b0f2182
+01a2c270-a0aa-7070-9d6c-442123877c7e
+01a2c270-a14e-7d70-b5f6-ce96cd68e6c2
+01a2c270-a14e-7b73-a7cc-5ae8b2b8c0c3
+01a2c270-a15a-7785-87af-917b0cc69da4
+01a2c270-a163-77a4-8a4b-f22bf75cc2cc
+.01a2c270-a190-750f-bf88-4715407738c4
+01a2c270-a1ac-7858-b411-54d5d0516098
+..01a2c270-a1cf-7ace-867a-838d9f344364
+01a2c270-a1f8-744f-885e-a43c37aad9cc
+01a2c270-a1fe-7df0-ac83-0f2b3b87ffcd
+01a2c270-a216-7172-8f21-81f3757d28e2
+01a2c270-a215-7bd5-89af-11ecbf4e9157
+.01a2c270-a22c-78bc-826b-fd401bc93287
+01a2c270-a253-7bec-a408-22abd7d38f5e
+01a2c270-a252-7bb1-8005-9020e0d99a87
+01a2c270-a26d-76c8-ad70-bce714149a4e
+. 870/931
+..............01a2c270-a25f-7791-a003-9511fc5be644
+............01a2c270-a294-7c41-9c5d-ccb574d3d674
+01a2c270-a2a4-7f0e-ae81-dc19323e212c
+.fusermount: failed to unmount /tmp/.tmpbdIL1O: Invalid argument
+umount: /tmp/.tmpbdIL1O: not mounted.
+..01a2c270-a2b8-70cf-8081-138cdf0ee78c
+fusermount: bad mount point /nonexistent/path/that/cannot/be/a/mountpoint: No such file or directory
+fusermount: bad mount point /nonexistent/path/that/cannot/be/mounted: No such file or directory
+umount: /nonexistent/path/that/cannot/be/a/mountpoint: no mount point specified.
+umount: /nonexistent/path/that/cannot/be/mounted: no mount point specified.
+..fusermount: bad mount point /nonexistent/path/not_mounted: No such file or directory
+01a2c270-a2c4-742a-b803-2e3092851aa8
+fusermount: bad mount point /nonexistent/not_a_mountpoint: No such file or directory
+umount: /nonexistent/path/not_mounted: no mount point specified.
+.umount: /nonexistent/not_a_mountpoint: no mount point specified..
+.........01a2c270-a305-7d17-b7f5-07653362d265
+01a2c270-a31c-7282-bb3c-c8297d9c9772
+01a2c270-a328-7a18-a7b2-ae6133e86cf1
+..01a2c270-a34a-7803-9fd3-dae7c1151f24
+..01a2c270-a352-7897-b79b-37d480639338
+.01a2c270-a35c-7b7f-99d6-cc7058f1eb0f
+....01a2c270-a3d9-7c23-8021-7bf0c26a6f52
+01a2c270-a3fa-7db8-8515-f8767cccfd74
+.01a2c270-a429-7283-86a8-9982f6a861ec
+01a2c270-a43b-725e-a919-cdeba918cc6d
+01a2c270-a480-7175-b72c-b40f730de221
+01a2c270-a491-703f-80e3-4c30f0893fca
+..01a2c270-a626-728b-9ff3-192b520639a0
+..01a2c270-a65b-712e-acbe-61bcfe6a7c9d
+.01a2c270-a67e-76ea-b7be-da5bcda6d296
+....
+test result: ok. 931 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.61s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 5 tests
+{"id":"01a2c270-ad96-7bef-907b-e09a138634c3","target":"1e82d146dbd4dbc70d77f1751fbe6173f07ad7c7cb5fc42d1f8761a6c82359f568"}
+{"id":"01a2c270-adc0-70a6-ba65-6261720b3fdb","target":"1ef8c915187adf463c2dd8388f091755cc9b36b827c3466adfb4e17e2eab737ffe"}
+{"id":"01a2c270-ade1-73a6-92ef-993833a720e0","target":"1e982b2a89e605b06143841ec90563bc6d19a8114151c9a43dc15cf80a9f83332b"}
+{"id":"01a2c270-adff-7f3a-a004-80c6a8bee6a0","target":"1e733b62236f978fac177b495d4a67f1081ded8f7f1492a70adb3a033fede49bb9"}
+{"id":"01a2c270-adff-7add-8e54-40cbdcd28bec","target":"1e832685a185eb2cba83e839aa1f7ff7c437dd7139132aa98577de5beaed1904bd"}
+.{"id":"01a2c270-aea4-74f5-b63a-13de8daa7998","target":"1e9ef126b2bc53c5c8f9bf44fc4aac1a79c983950f3861934550a93b3590411556"}
+.{"id":"01a2c270-cbf9-7eae-9be1-9500a28263e5","target":"1e918b00b6d2cf150cd33abd9685bcc0099a12edc3cfb2c025267e680b3176a1b6"}
+{"id":"01a2c270-ceae-726e-a521-cc23dcee2fee","target":"1e5152455d717dcd5e353301970b3e03e4800376c7b1d43324bc31b108d110170d"}
+{"id":"01a2c270-cdae-7b6d-9972-b09da1f77259","target":"1e96023388559f463a2d8e06d1766ef80b1e1f540fcf2ecc432d71feb4d19f025e"}
+{"id":"01a2c270-d054-78f6-b6ea-df3685f84785","target":"1eb068701e6616a233e3c10986ecf52b876ef6802ca7a10d34e34d8aa2ea721028"}
+{"id":"01a2c270-d05f-7a84-9fb3-4467c83160e9","target":"1ee861811165f44e5091df09692ab9a240887e271ea64b9181424a2ed45c33c267"}
+...
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.48s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+
+running 23 tests
+.......................
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.51s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.24s
+
+
+running 1 test
+01a2c270-f099-7d61-bdce-4707cfb44292
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+
+running 97 tests
+....................................................................................... 87/97
+.........01a2c270-f202-7424-9f4b-617c92cb0fbd
+01a2c270-f335-7966-9636-8866807cdf70
+01a2c270-f4a1-7af8-9919-f40ec3a419f9
+.
+test result: ok. 97 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 12 tests
+.01a2c270-f6c3-7316-93e3-86f5d8814c87
+01a2c270-f6d9-740d-9336-6cd803f6b9cc
+01a2c270-f6dd-7438-8103-7a21ec75cb22
+.01a2c270-f6d8-737b-854f-992776bee3c7
+01a2c270-f6d8-7987-9cea-4cc74326a7e5
+.01a2c270-f6dd-75ed-bc4a-4fc9bbc8eb20
+01a2c270-f6ea-7c45-a118-44e7d6aacfb0
+..01a2c270-f898-760e-b399-7944f492cf80
+01a2c270-f898-7585-be38-6f179a4b7540
+01a2c270-f89a-7af4-9e25-db89bef897be
+01a2c270-f8a4-7955-9fea-1bbcfc27cb3f
+01a2c270-f8b3-73a3-879d-e2fa6ffb70bc
+01a2c270-f8b3-7ef6-8dee-43f56e4e84d2
+.......
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s
+
+
+running 1 test
+01a2c270-fd0c-78c8-ae6c-8f96b753b37b
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+
+running 10 tests
+..01a2c270-ffad-7b5c-bf60-9ca8612bb9dd
+.01a2c270-ffcf-7b84-ba44-fb838d10bf53
+.01a2c270-ffe8-7f0e-b2c8-7ad58c901121
+01a2c270-ffe8-791e-bd2d-f552bc8c89c4
+01a2c270-fff6-79ce-b351-a9b8be63c0d9
+01a2c270-fff6-7a16-a442-3d567575634a
+.01a2c271-000b-7fda-89c3-97e5f2d3f363
+...01a2c271-0290-717c-a31d-b728a39bdb39
+..
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.42s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 3 tests
+01a2c271-0400-78e4-986a-9bc0ea7442f4
+deleted 01a2c271-03f5-7798-99ca-fe8e7a18cd13 (base); last commit 1ef4ae26992441760cdf476954507581257718d12f39a16df9b44f721b1ad2be9e
+01a2c271-0406-7ee5-a02f-31cfa20d2110
+01a2c271-0406-7645-b447-cd547bc7bca6
+deleted 01a2c271-03fd-7d32-8ffc-efcdf5177df2 (base); last commit 1ed06532cd39a2a3feb910ebe377673161b353e44615b33ba5156b1029bc19e368
+deleted 01a2c271-03fd-7069-9222-20edbb1ff344 (base); last commit 1ebcf6f466ce182204040451e03e9638f098a57e9681e4e5dd821a5d131233d142
+01a2c271-04de-7c49-8931-76a6d5f81c67
+deleted 01a2c271-04d4-7e45-8134-430f133efe12 (base); last commit 1edcacf5063662c721ca4184ec759344219c18c4a7785737d0ec149e1eb552cc2a
+01a2c271-04ed-7085-8156-fb5f31b038b4
+deleted 01a2c271-04e2-7f3f-9563-8d6f790e680f (base); last commit 1e84e9e67d54ef1d0089b6eeab710b845157a0d99d545dbe6cfda45444728a6cbb
+01a2c271-0533-773d-bb2d-f687dd84af06
+deleted 01a2c271-052d-774c-904c-dc4d4e3f906a (base); last commit 1eb4a71668b4e98fd3ceea6fc79dd4398e4093435d2190a01a0c1bd9b378c50750
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+
+running 12 tests
+01a2c271-0661-7e3b-84b6-09b4a3cb6448
+01a2c271-065b-7762-8979-b62715391ab5
+01a2c271-0676-7f7c-a2ea-d1f8f638466f
+01a2c271-0672-7b09-aa2a-31aa89913d4e
+01a2c271-067e-760d-a187-87e441b442e2
+01a2c271-067e-7c68-9612-1cd3e8d2150f
+01a2c271-0680-73ce-9227-016e617695d3
+01a2c271-0685-7131-8bce-4732256d4bc8
+01a2c271-0687-75d3-87c2-c2a651f068c8
+..........01a2c271-0c11-7d28-a530-9a224a574203
+..
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.04s
+
+
+running 6 tests
+01a2c271-4516-7937-934f-ce042efa309d
+deleted 01a2c271-4508-7c7e-a7c0-873ab51579e3 (base); last commit 1efff35cc8a62ad9c58565f7e2aa00252fc2162a01fa93d47fd08f261930c25d42
+01a2c271-4524-7aa0-ac29-266a1a2da176
+deleted 01a2c271-450f-787d-a44d-8c7585caea38 (base); last commit 1e43a9a66c6580e145f16258638946ffbd1f591d49c80e6c567fa5856fef6e2731
+01a2c271-452b-76b8-a5f9-2c1422955b68
+deleted 01a2c271-4511-7e47-b4f7-10ec56736e2a (base); last commit 1ef7ab1053460ecdbcf22c779f51791cc7d3af6a07c5721078d1df6a3a2e9ba4d9
+01a2c271-4535-7eeb-b18e-c4dd5c087cf9
+01a2c271-4535-7819-95d3-2b108d4c3e3e
+deleted 01a2c271-4516-72fe-ba86-f9e31c69b9b2 (base); last commit 1eb5a58cf7472f98e7844052f4ca3175658350ddbf8100df254a1c4bdae1471e1e
+01a2c271-4535-7758-94c4-f0ec2bb78843
+deleted 01a2c271-4514-73e8-ab34-d89973430704 (base); last commit 1e5c61f6ba434263fd6a0070740c79f28a1abc3e0d1606371fbb40ca076833c3b0
+deleted 01a2c271-4513-7cc6-821b-1d386e081729 (base); last commit 1e3e8e1bf39b12a9690f39a1d58d5c2a411b53b4486ed2c0e1a6bcb230c21fbd6a
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+
+
+running 7 tests
+01a2c271-4a1a-7673-b9f1-45830dd5f013
+01a2c271-4a25-782f-9b41-df9cc7cc469a
+01a2c271-4a22-76aa-b34e-28a93f6bb271
+01a2c271-4a24-70eb-898c-3d83073d592d
+01a2c271-4a2d-73de-b439-d9843325f838
+01a2c271-4a2c-7a75-9d5b-2f076e7a08b1
+01a2c271-4a2d-762d-8ce1-41411907fcdb
+....01a2c271-4b2a-7369-9df9-81e33e10e08b
+...
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+
+running 1 test
+01a2c271-4fb1-7f4d-a183-e6d726eae28f
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+
+running 106 tests
+....................................................................................... 87/106
+...................
+test result: ok. 106 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+
+
+running 57 tests
+....................i....................01a2c271-55b3-79eb-8d45-92c4c81ce22f
+01a2c271-55ed-756a-a8e7-3f40822a1e39
+01a2c271-55f0-7199-9b92-0db7b7991cab
+01a2c271-560f-707c-82f9-10233fd0d3e8
+01a2c271-5613-7570-80a7-c362698293a0
+01a2c271-5644-7bf2-850e-3dcf1ece807e
+.01a2c271-5647-735b-b007-7b8226269724
+01a2c271-567b-7b2e-abe3-484f35b7efc2
+01a2c271-569d-7c49-9545-6943bbe96720
+01a2c271-56f1-74e7-9e13-2e3a2e72b3f8
+.01a2c271-5655-7e44-a3c9-99b53dc4816b
+01a2c271-57de-757b-9b37-1c8c5ab7e92d
+01a2c271-57be-7eb4-a9ed-53d126418482
+01a2c271-57cd-7fbc-98bb-5cce0034db63
+.01a2c271-57e7-78b2-b225-2c5309e8ef13
+01a2c271-589f-726f-acfb-f53393367bcd
+....01a2c271-5ad0-72cd-a5f9-153c8a63fe2a
+.01a2c271-5baf-7039-873a-f8968d2f03b6
+01a2c271-5bdc-784c-8d23-6acef7668b8b
+.01a2c271-5ccb-7a39-bf11-22da50dbe1fb
+.01a2c271-5cda-78c1-9009-74113b577540
+01a2c271-5d23-7754-ad2e-8e6285b04294
+01a2c271-5d91-7490-ad71-393d4cc54cb4
+01a2c271-5d9e-75ef-8353-c0021fdd8007
+01a2c271-5daa-719e-ad0a-06cddc389c39
+.01a2c271-5e82-7c9b-b601-951421b8dfbe
+01a2c271-5e8d-74c8-ad1e-94efdf46946f
+01a2c271-5e8f-7b4c-9149-2f77d2ccdd78
+01a2c271-5f9a-7b5e-89b6-026dccaee06d
+01a2c271-602b-77b2-a425-998c8e02df45
+01a2c271-6033-7247-8411-b096ec63bd9f
+01a2c271-6046-7fd4-af77-791b3ab8db84
+01a2c271-6049-7b9c-b777-f3c3d4307aed
+01a2c271-60d3-7013-a0c8-4a6071eca092
+..01a2c271-62d2-7e08-aa0a-c09102a64187
+01a2c271-62d4-7f58-8c0e-e5a6a91d3751
+...
+test result: ok. 56 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.90s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+
+running 12 tests
+01a2c271-6b77-7136-b303-fc575347c669
+01a2c271-6b7d-76aa-a0ae-44cb1038704d
+.01a2c271-6b87-74c0-9e96-589b3592968b
+01a2c271-6b80-7604-901f-975c7ebd94e3
+01a2c271-6b87-76c1-b0d6-ecfc3956196d
+01a2c271-6b89-727e-bb0b-5262e86c3e35
+01a2c271-6b8a-7b38-9d46-4d32ec8e0b68
+01a2c271-6b92-7b7c-9879-f89d12a3a7f3
+01a2c271-6b94-7a2b-b4e1-b6f0341dadb7
+01a2c271-6b90-7783-9221-819496b63ec5
+..01a2c271-6c5d-738f-98d0-0ab1e8ec248e
+01a2c271-6b8b-74bb-adae-27197cc50933
+.........
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+
+running 30 tests
+..............................
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.99s
+
+
+running 74 tests
+........................................................................01a2c271-abaa-7fc4-b79a-49d5a189bd8b
+01a2c271-abb1-77c5-b89e-719421979ce7
+..
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.16s
+
+
+running 17 tests
+...01a2c271-af55-79a8-aeba-81e8cf0ad3af
+01a2c271-af6a-7b59-aed9-a62dc5197a0b
+01a2c271-af76-7d0a-833c-3928cc123615
+01a2c271-af87-73da-9aa5-b1c6e7a27b9e
+01a2c271-afb3-74b4-ad50-76045239101a
+01a2c271-afb8-77c4-a79c-f82226635d05
+01a2c271-afb8-7495-a752-441da22202f0
+01a2c271-afed-71c2-bf7a-b6e2d9ba36b0
+01a2c271-afe4-7391-9a75-5f1044e6f7bd
+01a2c271-afef-726c-8f6f-391ad879b0da
+.01a2c271-aff8-77d1-9cf2-cb1c24a61225
+01a2c271-aff2-7f01-97bb-71aabebb008a
+........01a2c271-b39b-76cc-92a2-b586666516dc
+01a2c271-b457-7722-b377-ed9862604ae2
+....01a2c271-c492-7f87-be4b-e3edda4bc8f7
+.
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.40s
+
+
+running 3 tests
+01a2c271-d24f-717b-a165-1d6ebb308459
+01a2c271-d251-7841-93fd-cd784f59f910
+01a2c271-d252-76e3-882c-93dd9a134b87
+deleted 01a2c271-d1f5-78d0-9f09-fdb357158c42 (v1); last commit 1e047b2f24179f6320e0b395951b597dc41b761496ce1f91cd721ec1f2732ac1e3
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.44s
+
+
+running 28 tests
+............................
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.08s
+
+
+running 21 tests
+01a2c271-e31e-7574-a80a-37a1c2859774
+01a2c271-e31e-75ef-b048-f36e4e38e1e3
+01a2c271-e31c-73d5-a40b-9cfdf6e2a719
+01a2c271-e34a-78eb-b48b-e7e256b6734e
+01a2c271-e33f-7ce8-a3b1-4f54ccc43987
+01a2c271-e33a-7196-aa48-dd016063c73d
+01a2c271-e364-7155-9325-3d679d25feec
+....01a2c271-e3d4-7e38-a050-5bf2faf5b737
+01a2c271-e3f9-79d3-8450-a35463097674
+.01a2c271-e421-7a44-be08-18e785e7f62b
+.....01a2c271-e54c-7c32-843b-953deff702a7
+.01a2c271-e553-71c7-9502-0d4ff57d4784
+01a2c271-e54b-7ec0-b8b4-5149bd376ac8
+01a2c271-e553-7cba-b41a-85b4c5772569
+01a2c271-e554-7764-81be-8a485db8ac6b
+01a2c271-e559-7807-81e0-b7ccdf0357a5
+01a2c271-e563-751a-a53d-e2ec731e55da
+01a2c271-e55c-784f-a25c-e9b34e134ef5
+01a2c271-e55b-7d05-b666-5ec8a8a30a63
+01a2c271-e582-71ef-b242-9f4668f9f516
+01a2c271-e58e-7f48-bc83-897794af71cc
+..........
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+
+running 7 tests
+.......
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+
+running 6 tests
+01a2c271-e9c2-73f8-a892-6c58f38e5523
+fusermount: failed to unmount /tmp/.tmpV8IdYw/mnt: Invalid argument
+umount: /tmp/.tmpV8IdYw/mnt: not mounted.
+.01a2c271-ec36-7f58-8e5f-b42a5430f0cc
+.01a2c271-edb4-79ef-ae27-6bb84293a712
+.01a2c271-ef69-7e30-9792-5ff5a34bfb03
+fusermount: failed to unmount /tmp/.tmphuqNMr/mnt: Invalid argument
+umount: /tmp/.tmphuqNMr/mnt: not mounted.
+.01a2c271-f589-79d7-b3be-5952392a8b7d
+fusermount: failed to unmount /tmp/.tmpKKfIsK/mnt: Device or resource busy
+umount: /tmp/.tmpKKfIsK/mnt: target is busy.
+fusermount: failed to unmount /tmp/.tmpKKfIsK/mnt: Invalid argument
+umount: /tmp/.tmpKKfIsK/mnt: not mounted.
+.01a2c272-0133-7e46-b7e8-596474df73ad
+01a2c272-0160-717f-8c22-450d23bf73c3
+.
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.83s
+
+
+running 11 tests
+i.01a2c272-051b-724f-9a2c-d53afcad2b94
+01a2c272-051b-7d87-be9f-8d4226aca8d5
+01a2c272-0524-7fa2-a88a-71ffb2494b06
+01a2c272-0531-71d8-9496-e564596b41f3
+.01a2c272-052c-7172-a87b-aa03d42ff650
+........
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 13.73s
+
+
+running 1 test
+01a2c272-3aa6-76ec-bb30-2daefa624458
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+
+
+running 5 tests
+.01a2c272-4184-786d-8477-425622afa5ba
+01a2c272-4184-756d-ab43-2d12af8ae38f
+01a2c272-418b-74f9-a8d3-24566c3ff7c4
+01a2c272-4193-7281-a13c-5eadf9d7d385
+.01a2c272-43c3-7320-a1fe-04fddb79f23f
+...
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s
+
+
+running 53 tests
+..................................................01a2c272-47a8-7a96-b7d0-f7c4a31029fd
+01a2c272-47b3-7262-986d-0ad88b7b260e
+.01a2c272-47c7-7114-8089-e08008b836bd
+..
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+
+
+running 19 tests
+i01a2c272-4884-7331-bfda-6c5094ac538b
+01a2c272-4883-7910-b450-e577259e03c1
+01a2c272-4883-7e29-902b-8484f6f5f2fb
+01a2c272-4887-74f6-b468-e3599e88da95
+....01a2c272-4a24-7af1-8d13-f7024d83675e
+01a2c272-4a24-7341-902d-3d156d20532e
+01a2c272-4a25-71e8-84cc-fa78e3120206
+01a2c272-4a2e-7635-a304-1094fa284a04
+01a2c272-4a2c-7ed1-9917-fed61931a849
+01a2c272-4a2e-78cb-8358-38caa0d3e517
+01a2c272-4a30-7067-b4c3-e6444ce8c962
+01a2c272-4a2c-7b22-b569-599cb28f6734
+01a2c272-4a33-77ec-b019-d2cb4d69cc54
+01a2c272-4a39-7b43-85ee-7b5c87528b32
+.01a2c272-4b4b-7f26-a966-9b7945fd9a85
+..01a2c272-4a31-7f77-9082-a50452ecb99b
+01a2c272-4a3b-7dbe-b035-dee2a0f6b6b2
+..01a2c272-4c86-7d61-b13f-8e6cac0d5e35
+.........
+test result: ok. 18 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.58s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+
+running 32 tests
+................................
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.93s
+
+
+running 3 tests
+01a2c272-b1a6-7edb-a30c-c2e61cbab52f
+01a2c272-b1ab-7986-b8f3-9cc59a590bd3
+.01a2c272-b1b0-77e6-bd4f-5951f324f058
+..
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s
+
+
+running 30 tests
+...................01a2c272-b5ed-715e-93a4-b4e1a5220d2e
+.01a2c272-b5f7-72e0-8775-c89fdbf82c13
+..........
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.99s
+
+
+running 5 tests
+....01a2c272-ccd7-7d12-ad75-3401455c81a6
+.
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+
+running 11 tests
+01a2c272-ce43-7af4-aa37-b8ae734e93ac
+01a2c272-ce48-7e75-bcf3-2eb2195e2cb7
+01a2c272-cee7-7b3f-b252-7989ea43c762
+01a2c272-cee5-7974-97ff-8029ddbc8d13
+01a2c272-cee6-79eb-809c-eb433a19f240
+.01a2c272-cef7-7321-9dc6-3364ae75583d
+01a2c272-cf01-747c-9947-3b3b88d3eb61
+01a2c272-cf00-7d9c-8fab-6e9acc0e2cca
+01a2c272-cf04-7403-8332-25142c554bdc
+01a2c272-cf00-78ac-b07b-cdd15c05263d
+.01a2c272-cee7-7579-b456-4f77ef7d6130
+.........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+
+
+running 14 tests
+..............
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.08s
+
+
+running 14 tests
+01a2c272-e258-73ce-a72f-038cd4094597
+01a2c272-e265-7109-914b-e009bf55ee69
+01a2c272-e266-7bd1-9847-5367bc05fbd7
+01a2c272-e263-79fa-b4f5-adc1f89950ae
+01a2c272-e26b-7603-8973-3bd8bb77bece
+01a2c272-e274-74ff-85c2-63babcf23dcb
+01a2c272-e275-7efc-ba29-6420f8998349
+01a2c272-e279-7a41-8a7c-c610970694eb
+01a2c272-e277-727f-ae78-d84c4a88b365
+01a2c272-e279-7ce5-867c-1430d16f0568
+01a2c272-e276-7f18-a9c3-e80788670cc4
+..01a2c272-e27c-77a4-bea9-be0d0fbc8c0d
+01a2c272-e287-7287-b30d-c110b2912605
+01a2c272-e27b-7ed4-8251-77059c945f2a
+............
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+
+running 5 tests
+i....
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 38 tests
+......................................
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+
+running 4 tests
+01a2c272-e8ea-7cc6-b054-d0f220ddb5d9
+01a2c272-e8ef-7934-a783-dbec3c1b9c4c
+01a2c272-e8f1-722f-aeee-0c358a6a9927
+01a2c272-e8fa-7596-b5db-2240593a75d3
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.87s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.64s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+
+
+running 10 tests
+..........
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.44s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.33s
+
+
+running 69 tests
+01a2c273-2f06-7066-bfb5-fa9f1f2415be
+deleted 01a2c273-2e22-7ae2-af06-ee8a914c1f1e (base); last commit 1e90796f99955809c64bc8f00079cacfdf175e48220dce5b9a2dffedcfb894c232
+01a2c273-2f1c-785b-8da3-158cadb0fde4
+01a2c273-2f1e-77cc-8228-30f9a2fcba65
+01a2c273-2f3c-778c-870b-643a2b520a73
+01a2c273-2f33-7698-9262-00b2763829ac
+deleted 01a2c273-2e2e-710e-86dc-fb315dcbb7c1 (base); last commit 1e36b6b8cc6701a692697fb7d292da63a158372c5c16fa58c211b93f5f7d0aa5b9
+01a2c273-2f48-7112-8bef-076155ca022c
+01a2c273-2fc2-7aa1-9924-1abb0da36d65
+deleted 01a2c273-2e26-7b31-ac45-fb4e22d4c267 (base); last commit 1e9e50af5c2a2d6c8681fc6def17ccf6f138201d4114ee12160c60bfcf16402d7f
+deleted 01a2c273-2e2d-7e3e-986b-dc3e32ebb876 (base); last commit 1e868187d904eb4cad709de6da0b10ddbf1b4599c56a6191db0f3efbd3d01571c9
+deleted 01a2c273-2e27-769d-bb6a-18dbb622b9cb (base); last commit 1ecbeade598c6e23195d34e0c1a9fa8003bee484b15b2c4f3976f2815a890aa90c
+01a2c273-2f47-78e7-b495-1cf988ed0152
+01a2c273-2fc0-7283-8761-2ab6afeb94eb
+deleted 01a2c273-2e2f-7c18-a38d-3de5f8701f80 (base); last commit 1e053cb9c978411b5cab8367cd483ff0179e858fb05281619bf33eca4199178915
+deleted 01a2c273-2e2e-747b-8d5b-1841f4ad019d (base); last commit 1ec1979057133f8bbc725319d37fb0158b676f312f85b6b8c202753f8fae2a0896
+01a2c273-2fc3-723d-94b9-6ee0b2412968
+01a2c273-2fc5-7630-83ac-4bd4a6d12d47
+deleted 01a2c273-2e31-7858-885e-dc21bf2418ab (base); last commit 1ebcb724ad80759279ccc2519af54cc0818d84511af86c686cbadc5847ca7b9a3a
+deleted 01a2c273-2e28-7a0f-98f2-996d6ef83c41 (base); last commit 1ef341221fefd0829e85c10fbafc6ea2171fca9385ff979e512febdf3035129c04
+.deleted 01a2c273-2e27-7332-8bed-979118337a9e (base); last commit 1e60fdfbe7cb3d4243dd1a49c3df224ed912083248a74012f36209baf62b4afe0f
+deleted 01a2c273-2e2a-7b6c-bad4-8b2ad2714423 (base); last commit 1ed4305910f1ce6399e431ac867fc3da698e5612ecc147f4335a8afdef90d9de1f
+01a2c273-2fe3-7e2e-8866-8e677e17fc58
+deleted 01a2c273-2e2b-74d2-b9ac-53353bb413e0 (base); last commit 1ec1521dbad4f1fda7a9cd08d7c1a7c5df6aee44df23b0eacac77116d3c570cf06
+ID  KIND  NAME  TARGET  PARENT  CREATED  EXPIRES  WRITER  FLAGS  MOUNT  PROPS
+.01a2c273-31f9-7557-9293-7272e285fe38
+.deleted 01a2c273-3132-7686-a346-527814e147c2 (base); last commit 1e10c00c12b0adad628bc5b70349d5dcee8b07c21df401cb020b22bd5c66d7b0f8
+ID      KIND  NAME  TARGET        PARENT  CREATED               EXPIRES               WRITER  FLAGS  MOUNT  PROPS
+01a2c2  tag   T     8afee1d3db3c  -       2026-12-29T15:37:38Z  -                     -       -      -      -
+8124a0  temp  -     8afee1d3db3c  -       2026-12-29T15:37:38Z  2026-12-29T15:37:38Z  -       -      -      -
+01a2c273-3288-7b69-9ba6-90b9ba123bda
+deleted 01a2c273-31f4-72ec-bcd8-badbb03062b1 (base); last commit 1e80c9fac0357f3f185103795825647d3af1f023fcebfceba0772238b458a4bd83
+...01a2c273-366a-753a-aa76-a73341d06596
+deleted 01a2c273-31e4-7ee2-90d9-95a56484b92a (base); last commit 1e12ad792f1aedc24595ae0503f23a13e73567b45d681d0dd0d645caa917ac6275
+01a2c273-355b-71b1-aa19-be1747a2275c
+deleted 01a2c273-3374-7e98-b265-790b4f827fad (base); last commit 1ed89e783b1d799fe1abd8180bf1b54fb063535d55f27799aca967bf055721a52d
+.01a2c273-3982-74c4-af75-10413ad83659
+deleted 01a2c273-3815-74dc-8d31-8f3d00d77bcf (base); last commit 1e3b5bf557307a21ea63caee32979f48af4d0502224b6d728ad4de9dcd0a065f76
+01a2c273-399f-722f-a853-d13752061d34
+deleted 01a2c273-3827-7bdd-ba64-cf2a84f961d8 (base); last commit 1e8a6a6e582cc51ab4b746153932f38925154e5e7cee4f43cff6fad334661db474
+01a2c273-3a97-7fef-bdb3-323f62828de6
+deleted 01a2c273-3906-7094-abc6-2be2b3b7b2dc (base); last commit 1e33e855aecc80118d016fe3b4e1d36b0aa081bc74a5301b549d7657a782ab996d
+..ID      KIND  NAME  TARGET        PARENT  CREATED               EXPIRES               WRITER  FLAGS  MOUNT  PROPS
+01a2c2  tag   T     8afee1d3db3c  -       2026-12-29T15:37:38Z  -                     -       -      -      -
+8124a0  temp  -     8afee1d3db3c  -       2026-12-29T15:37:40Z  2026-12-29T15:37:40Z  -       -      -      -
+..01a2c273-3c85-7284-b52d-12a6a7a9c4ca
+deleted 01a2c273-3bbb-76b9-bac8-c85c91205557 (base); last commit 1e6728a604bc73ab9784db3ce8f07213a451597ef09ec9f813535261744b1888d1
+.01a2c273-3d95-7561-a997-fc93a6cecd9e
+.deleted 01a2c273-3c93-71c5-9529-a866bca9053e (base); last commit 1e9434ce7f3f49f108edd69aff6f4368926406653c8fdc5573da3ce56dea8eb43c
+01a2c273-3e80-7a3f-a1c8-227fd4f8e825
+deleted 01a2c273-3d91-7292-9d00-0e5a82774b04 (base); last commit 1e2c66309792c013dce030946db363590e868358c8dad6c2d2e266b30ec53593f3
+..01a2c273-402d-70b0-b2f0-d7fa9059a89d
+.deleted 01a2c273-3f03-7962-916b-0bde2af6799d (T); last commit 1e4e5f12624d2e15f6c46624a1bfb0d3333634721dfcb4025dd8cfe701fd975624
+..deleted 01a2c273-4175-7c27-b541-f7da34bc5aee (T); last commit 1eb1cb25c7ca81126561e1243c18f90d5a7df8b9f89cca39759a6965f7020dfd6c
+deleted 018bcfe5-6800-7b0b-8b0b-0b0b0b0b0b0b (gone); last commit 1e7512bea9de8d83d18bc935ff6312b5b701cd57fb5f238e8731741bc5bb86753b
+01a2c273-423f-7c4f-8c3f-3c78dfd57549
+deleted 01a2c273-41bc-76f6-831f-31952578442d (base); last commit 1e8864fba819be16fa05258a00bf667e3cbe1b9ed9969d9db8e1c5231de9f8d363
+...01a2c273-44b4-7f10-9847-0fb2846f08a6
+deleted 01a2c273-42cf-756f-a46e-9b341a3174be (base); last commit 1ebda7a284c5d2c1f48ea5d07fd0c30c3f98508dff68fc02ae0193ceb04f5ebf33
+01a2c273-452a-7f83-be70-66d67c1a55ea
+deleted 01a2c273-43b1-70e9-935b-f77104029006 (base); last commit 1e255b4e606ca3cbc0be0b9f69ccbba332efbe91b9d80edd771631b8a3c7dba0b8
+.01a2c273-4608-7d61-a7e4-1006bca6e3d4
+01a2c273-460b-7015-aed5-4717d655f635
+deleted 01a2c273-4541-7bb3-8a5e-889079900334 (base); last commit 1e3b54b30c20d8697ed90a5b7cb5a9500f3210d606067c43c8472fa0503678c536
+deleted 01a2c273-44df-7b06-b361-5c1ad6e6a8dd (base); last commit 1eadd243ec86ac59313e40127f19eef35f1ac2ac2daba9795678ea4e4df0de98c9
+.01a2c273-462a-72e4-960f-47e7ccf4d119
+deleted 01a2c273-457e-704a-b01c-550375174372 (base); last commit 1e24a4a084ad3a5ae05f9f81266626b59523c8f8d29040fa7aadba711dcf4bc628
+......01a2c273-47b8-796c-a3c5-40f734af5f33
+deleted 01a2c273-46f3-7bfa-9080-2779090845ca (base); last commit 1edc378c02ff69616e30e65b16aa1d58d99b3fba2c2dc9069d98a92c4f1b20f84a
+..01a2c273-484a-7b0a-9364-828b982984c0
+deleted 01a2c273-479b-7d29-bbd6-4ca2bfcbc174 (base); last commit 1e9d175666f059bd2de6f68b5e9fc69fdbf09100a172fde99acc44aadc7543d9d0
+01a2c273-488e-7ef3-9c7f-55bd7dde71a6
+deleted 01a2c273-47d8-7795-b268-e45ef00bdeb8 (base); last commit 1eb5b9928e6b17bf86c33fa4f37d51ab648943ec1bfb75ade6278c2148cd44b420
+01a2c273-48c7-70ea-9b32-16ad51b79dbc
+deleted 01a2c273-4840-75c6-878d-22c3c40fcb8b (base); last commit 1e7b8f36490812806327166c57d2d12fefd958146f3c23328926d6ac5e0d04a0a5
+01a2c273-48f3-7f44-ac4f-fee0d0db1643
+deleted 01a2c273-4854-70f4-b1cc-4e95eec1449f (base); last commit 1e3bd8706dcad8dd7a55e08e65d3b481ec73612a9aa24e54d7feeb841d1f1f1ab7
+.01a2c273-4925-7b45-8c86-4d0ac998843e
+01a2c273-492e-7adb-a4ee-345f3fd37ac3
+deleted 01a2c273-4886-7de6-b31c-5f942d9132a7 (base); last commit 1ee1ed094dc67dde912dac8d69274f0e38c20cfc4d8b7f62cc184cbebb0ca47e75
+deleted 01a2c273-48a6-7a28-a800-b8cb815805c7 (base); last commit 1ed38989b356941c2521db87de26aebc3fe0ddc6d1355e0420d41defdbc81d00a8
+01a2c273-4937-7d90-852c-ead18e84d15b
+deleted 01a2c273-48af-7dcd-8614-a47968a7f98a (base); last commit 1ea76e8ae5e956bcdf3227b5a778c3665bb227c28ff5bee55de9cfc3509eb95271
+.01a2c273-498d-7921-a00f-9416a73c3ccf
+deleted 01a2c273-4907-7fdf-b74c-181deb844c63 (base); last commit 1e2d75864ec1b3b1f2303fd5b7ffa84e98eda4503d3591e0faef87b8ccd45d356e
+...01a2c273-4a5d-7ad7-b2f4-43f7265dcb72
+01a2c273-4a78-7f13-8176-6026f95c193f
+deleted 01a2c273-4a03-7bf6-8049-b894240e61c8 (base); last commit 1ee45dd5ce5c6aa012a34209e7daec44d3b3e4a0cf1f9af9140ab2dc3960ec6cce
+01a2c273-4a9c-7e79-9efb-dc07c7ec7351
+deleted 01a2c273-4a19-7e5b-b9a1-0cc1c707ebff (base); last commit 1eee1688db4a1ee19c2ff381ad75f5c911fd5b69ab0bcac4eaf58e4a0e80eba962
+...deleted 01a2c273-49d0-7d1b-820b-3b91fc63ff8e (base); last commit 1e8d97e2e3ca31aaa03433112fa6d0dd5cdf972f7f06d8cd578bdced5bcdfd674d
+.01a2c273-4c7a-7c25-90ea-90a68c8c586c
+deleted 01a2c273-4b7a-7215-8e87-75c8ac747dc4 (base); last commit 1e7a7628350e082ab7b090b21f967833fb155bbe513fa49ca0bd03bba6998e2a4e
+.01a2c273-4c94-7529-a622-f2a8311e6667
+.deleted 01a2c273-4bb0-7a95-a88c-c3dd58e9b7b9 (base); last commit 1e5ac9ccb865f77385af0302573b73abe540d02385f7c82b50c6edb72ad02d5e8c
+01a2c273-4d88-7eec-9e95-af6917d028a2
+.deleted 01a2c273-4cc2-7573-856e-c93ee70ae9cf (base); last commit 1e4a8d8e92d22037545b13512c46bd91c0c5cf8e9d751b8eb4aeac573722b6648e
+01a2c273-4d9b-76f7-96a1-da5025062d87
+.deleted 01a2c273-4d02-7a85-ba23-99e44fbe5d7c (base); last commit 1e922ab35e9a7cb7654025fa8cc62353b6df02d5b1f78cf9126778f2f0422c0020
+01a2c273-4dad-7f59-9755-c0cd89edbd39
+deleted 01a2c273-4bfe-7243-b054-a33c02eba547 (base); last commit 12a059354d3f39bdbbb1f73ec040ed2920733bb1815d7b7b9823453865e065f2ef
+.01a2c273-4dc6-78db-a73d-944d19464a06
+deleted 01a2c273-4d21-7174-8e9b-5c14e525f11a (base); last commit 1ef5de669ba11eff2b7c8387eb26f910e4408a7844d51b57e84f999d46d321497f
+01a2c273-4e33-7d75-b9d0-8cb7e92d201e
+deleted 01a2c273-4d7e-7b2e-ac13-658fde38a6d0 (base); last commit 1ed6e0f01537020dfff29b37fef3bc342a8f4bac62bf0403779477ef5c9e754102
+01a2c273-4e7b-71e9-a941-0437af5c5516
+deleted 01a2c273-4dbe-72a6-8c95-0111537f988f (base); last commit 1ed41b355e1e378d85510a20db3cd0fc5a551fa33c2ae80b6901c7981a8fc82d4e
+01a2c273-4f06-7d5a-8cef-932792a820f5
+deleted 01a2c273-4dc6-7825-9ceb-6e4b357c7167 (base); last commit 1e8e94873704c0d7c942b2c9db0b9d7d8f1a0c3555debf919a3f8ab040583e89cc
+01a2c273-4fe8-76d3-bfd3-e9ec4d29ea79
+deleted 01a2c273-4f10-755d-ad9b-330f9afc43f5 (base); last commit 1eb24082148fd9ddddcbd5694bfe040bf9f60f2f7d642e02534e2be76ebe256b23
+01a2c273-4fec-7dab-9349-1ffea3a0f987
+deleted 01a2c273-4f24-7794-98a2-ac294c47b9ac (base); last commit 1e0bdca270fe4acb59efeb7e77e7ac3b6f80cef87ed45e6a8075e55afdce96ec18
+.01a2c273-5071-7e3c-ba2f-20772a4562e6
+01a2c273-506c-7602-8b83-1479a08f73d6
+deleted 01a2c273-4f3d-7b5e-a52c-3e215321331a (T); last commit 1e171ab769ede845771d9a308afba7c5d77f09b744c4180c82e8a269e942068721
+deleted 01a2c273-4fa7-7a8d-8e84-41477124e747 (base); last commit 1ebd6933df13b919a5a6a137d2c1cc086f985e8b6be42ae1ce27a200f2d458c729
+deleted 01a2c273-4f60-7886-b576-df5ddf7fbfa9 (base); last commit 1ec3605f4b29d6e876ac79243a17ccf0744ecab5ac3927043f3bd5977fa3b73421
+deleted 01a2c273-4f4e-7379-9501-2f025d9fef27 (T); last commit 1e2f9f31a9feee914aa7ee180c346c58c2a83d482587fa0d135030208cde13607b
+.01a2c273-51a5-7fb4-9336-1a3df66c1538
+deleted 018bcfe5-6800-7b0b-8b0b-0b0b0b0b0b0b (gone); last commit 1e78d9aed6b4af0c7f021e0926970a4b5e22d3a7e25a75bb7478ecacb05247a1d9
+..01a2c273-529f-75bb-b0c0-a3d104c7ab0e
+01a2c273-52ac-748e-b9f1-42fde8137b87
+deleted 01a2c273-518d-77d8-bc2b-5172903a813c (base); last commit 1e79fa5dbf83cbd518935dbf5518b7785b4fae7d2b525d140a7a1ddba60517dd26
+deleted 01a2c273-51a1-7717-9887-a0226b1c911a (base); last commit 1ea351bf424b718659ea003c902e9442a9d30b3e49579012239065b46f9168cffe
+.01a2c273-5306-7084-8740-496be193f2a6
+deleted 01a2c273-51a6-7c0a-9a1f-a3ec04b904bf (base); last commit 1ebdd8006570c2134a3adccd2498906b2d460575957f28d9b0638b358d03056802
+01a2c273-538b-70b2-b292-69543c110761
+deleted 01a2c273-5215-7d23-abe2-6c73d68d4cde (base); last commit 1efe5c0a44f866b69a502a5907e51f2e996b0eb687e2baee23eea64bd1ecd363be
+..01a2c273-5423-7a36-ab8f-6a98935d4f97
+deleted 01a2c273-530d-7580-a7de-158dca7edb84 (base); last commit 1efe7eb1434b7be483f3bc2a118a6d3035df96881a04e3d864da411d84b0bd14af
+01a2c273-54e6-7d5c-93b3-a9a30ee18e6d
+deleted 01a2c273-5396-7243-a15e-996d1d9c5a95 (base); last commit 12458a4384617792c9ba5ae5b5d4a6eab285207bed3e556b74c044543bd66b14e3
+...01a2c273-55e3-7cae-b9d9-843878ea6bd9
+deleted 01a2c273-5490-726f-b698-ddcedce2d2fe (base); last commit 1e3e481cea8ea5c73a473d0f0f01b8587d5ea881da90da04905173254ce14e1384
+01a2c273-564f-7f96-a281-172100106290
+deleted 01a2c273-552b-7e16-93b4-7c23afa84125 (base); last commit 1eea38a3587281220b82b47d35c25220755dcc34f764c6a5d62933ae2f027a0d64
+01a2c273-5640-7223-877f-aa76550747b7
+deleted 01a2c273-5525-7acb-bad4-2b7c6652d895 (base); last commit 1e4a8c57fc440173db00b5ba2d7813b3ea59f20dd2362cb8073c6a1bb1da4a2d65
+.01a2c273-572d-7e67-9ae7-f2b7a1ea0927
+deleted 01a2c273-560d-7358-8060-f501777d7de7 (base); last commit 1ef3dcf85fe3b8ebce92053de4d244ccad9da2f78b3647f7336f2576661e8cb7bb
+01a2c273-5757-7840-b389-9f9e48d230ca
+deleted 01a2c273-5601-709e-8056-09c21635175d (base); last commit 129a53d8a0c88bb6c9774cf0a08469c21b52ff108c50e85bd5b289c9123a41be4e
+01a2c273-57b6-7930-af92-9224acbe1fa0
+deleted 01a2c273-56de-71ea-b7d4-80b9adb526d4 (base); last commit 1e8fa4313163d2b2ba8885bffeba5a7dbae7842703a678d1783df69db78d6bfc56
+....01a2c273-5db4-7f66-8216-8f74bf5590b0
+01a2c273-5dbb-7396-88a0-9b3f37784c68
+.deleted 01a2c273-5d2b-71f0-9ae3-c27ff5aa0848 (base); last commit 1e4739510e8b187a729300e33b7b17ce4fe8e3bba19e12bc73bceda85a788f73a4
+deleted 01a2c273-5d11-7866-88f3-7f909666c465 (base); last commit 1ed1b2beec6824a9af06ebe2f9c9e5a1cfb53e8a580c559c33085ecc46f0079c76
+.....01a2c273-64d2-78b0-91d8-d80c81b8b5b2
+deleted 01a2c273-6424-7a8a-bf51-60a2cb8674ee (base); last commit 1eb08109aa074c445181b2e6fd6e567b8d33e99353e6e795a269eed174d1feb66c
+.01a2c273-67a0-78ee-8313-57fba1b16dac
+deleted 01a2c273-6733-77ba-8d68-369f9dad3450 (base); last commit 1ed29db4a0a12dbc519b477b998031b667df014bdc2d701a8f6bb1b4c0f6420551
+01a2c273-698e-74b3-b517-a50d320add82
+deleted 01a2c273-68c3-72e8-a3b1-a437d4588cf3 (base); last commit 1e9ea7f5956108a1a05e4d476fb0913922bf394d46b4ca34d899c3d3b83101fc82
+01a2c273-6e30-71f0-ac72-f8c9455a668d
+deleted 01a2c273-6d89-7163-816e-83796833fe37 (base); last commit 1eef7dc6bea7b76bda82ac6b3aca8fc5fe7a3693f65499140ae88e9455edef9ee7
+01a2c273-7091-7d54-8d35-a2379d3ed6a9
+deleted 01a2c273-7049-710d-86c4-1d8c26d17354 (base); last commit 1e40819c7a243fa64764f33aa8d02b653507da1d27281e4899c8b6412a639ae1f9
+.01a2c273-7515-76ca-a2d0-a89119a2e6fd
+deleted 01a2c273-74e0-7f43-a297-b999c66f6574 (base); last commit 1e7fd470837932d9838ce8b983174ec5f0c8a3ff4f26575d83301904550d95d4e5
+.
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.64s
+
+
+running 7 tests
+.......
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.95s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 8 tests
+01a2c273-9fa4-747e-b4d4-152170f79589
+01a2c273-9fa7-7ad1-aeff-232a70a0874f
+01a2c273-9fb4-797e-96b8-ef9ada52e876
+01a2c273-9fb6-7e8f-8bf0-c4e78415007d
+01a2c273-9fb6-75be-b2d3-5a9f74eb0fd2
+01a2c273-9fbe-7390-afe9-b65b23ab1901
+01a2c273-9fbe-7d7e-8e31-730f27a3c171
+01a2c273-9fc1-7e30-940f-956fbbd46141
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.48s
+
+
+running 21 tests
+01a2c273-a450-749d-bc05-aed803b9db47
+01a2c273-a45b-7d3e-8ea6-a5ef3a9eadbf
+01a2c273-a45c-7887-826a-a5a6464c3fcc
+01a2c273-a45e-741c-9ae4-291765f1c191
+01a2c273-a45f-75d8-a56d-e4440c96df30
+01a2c273-a45c-7870-877e-016c850804b2
+01a2c273-a465-75f0-ad0f-d3442bc0e1e9
+01a2c273-a46a-789c-9471-3749f396e07b
+01a2c273-a46f-7202-a93a-9270955fc214
+.01a2c273-a466-77d1-bead-ff25fd4bed5c
+01a2c273-a46a-7cc2-8dfa-a58bfbc1ce6e
+01a2c273-a467-71f5-a49f-234790ef48e3
+01a2c273-a469-7eac-8681-49e88a8067ad
+01a2c273-a470-7a47-81d0-cd1f01e8f0f5
+01a2c273-a46e-7751-8b70-ff3e5177b410
+01a2c273-a46c-7d41-b3fa-1c1e42420e14
+...........01a2c273-a69b-7ff4-a11b-8c9ea193c013
+..01a2c273-a6ab-72fc-9d33-cd33c3cbda9a
+01a2c273-a6b6-765e-a49e-e2237b5d1b94
+.01a2c273-a6df-782a-9bf7-611605dc94c0
+01a2c273-a6e0-71b5-9652-4a901eefd9f7
+......
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.77s
+
+
+running 27 tests
+.01a2c273-ab40-770b-8ac1-d7ccd7c8d9d5
+01a2c273-ab3a-7776-a77f-ff68c8e7f18c
+01a2c273-ab49-7362-8ce2-e0adfcea34c7
+.01a2c273-ab53-7a29-9623-1e013380b3c8
+01a2c273-ab53-7ac3-9e25-028e677927dc
+01a2c273-ab6c-771c-bc61-3ef5fa459ba9
+01a2c273-ab61-775c-a7cb-2429eb989b82
+01a2c273-ab7c-7cd5-b0fb-bbfac4f31531
+01a2c273-ab7a-7f5b-89e0-c814a26c4f20
+01a2c273-ab84-775c-b6a4-17c7f9211346
+01a2c273-ab69-742e-a9b9-fa0e834189b9
+01a2c273-ab69-7cb4-b3d7-55d262b8ee7e
+01a2c273-ab78-7467-b105-f658dd88d9a4
+01a2c273-ab87-76d7-b002-1dc602825b01
+01a2c273-ab8b-76d2-99ad-dc5316b21131
+.01a2c273-ab92-70cb-81e9-06f15c014c62
+.......01a2c273-ad01-769d-b2cc-8e3f48155159
+.01a2c273-ad18-777c-b1a8-a295b364088d
+.01a2c273-ad8f-7ac2-b733-93c5213510da
+.01a2c273-ada5-7b13-9fe4-c0417c380f16
+..01a2c273-ae84-789e-a33b-8006575c57a8
+01a2c273-aead-7a89-b1bb-13f305e818f1
+01a2c273-aead-791d-9dda-54bfc9a9f8db
+01a2c273-aeb6-7816-b083-698feb8dda5d
+01a2c273-aec6-74ec-bcc3-fc3905622aa0
+01a2c273-aede-7798-b165-a668459b081c
+............
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.50s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 16 tests
+...01a2c273-b534-70f2-99ca-d45a8dcdaa57
+deleted 01a2c273-b4c9-771c-b36f-54bb8c44d857 (base); last commit 1eadcbdeb852ccb662887156e6d735587033c51de219b050bbed6db720fa850006
+01a2c273-b540-7484-8822-26fd9377b2f0
+01a2c273-b548-74b6-a899-7664706852a0
+01a2c273-b545-722d-a7a4-af2746a55450
+01a2c273-b54a-716e-8857-66c16f893709
+01a2c273-b545-7f94-9c8e-ab0319231152
+01a2c273-b544-7fcc-b88d-4d33eba1f850
+deleted 01a2c273-b4cd-7574-97e2-d7ed87d2c4ad (base); last commit 1e972ddc58ec1a437bb30f49f922088e43a99b15e78d5645a826db6785cfe00f1d
+01a2c273-b556-7c7d-99d4-4d388492dc09
+deleted 01a2c273-b4d9-7a7e-af81-88f9f09d25e3 (base); last commit 1e60165d9f7da38204d66c655c133855e31a0244bf2db2b268e185d4407af2d35d
+deleted 01a2c273-b4cd-735b-826c-1d7313433ae4 (base); last commit 1efa7a7840a20550c5e2bfd64a69a49b56e4dc5c6a6a15205c8c303ff900bc98a0
+deleted 01a2c273-b4d1-7868-aeb6-ec62c8301854 (base); last commit 1ea416456fb428046ba373b2f6909254cfdbc0481464cb63180807f6dea4e1221d
+deleted 01a2c273-b4dc-7306-b3fe-5e4f7d9a03fb (base); last commit 1e09fca432eecbb9accaa1092cf2e8a83ea18217c3db050bac49c50e764923f989
+.01a2c273-b5c0-77f9-b673-d20390d1b371
+01a2c273-b5c2-7c87-bcae-9d826881ef14
+deleted 01a2c273-b50e-7504-a210-74c2d5c0cdbb (base); last commit 1e039da31de94b9ec65e74a7dd6d6af6e2b5487ebd7b7272ed0f9ef0b0a928dab4
+deleted 01a2c273-b510-7bbf-996f-77a04265f37e (base); last commit 1efc5011642ac9ab3f83af97e0f4eb85664c3ef1b5fda0719f0f47211cff6ca63c
+01a2c273-b5de-71fa-afa6-3aaa274717be
+01a2c273-b5e1-7ec4-b2ce-1f970cd2b529
+deleted 01a2c273-b520-7a6a-b246-83db4316b476 (base); last commit 1e806fcb3805afb04ac79fcdd202efa9ddfced7b2d458a858976b13449faa12514
+deleted 01a2c273-b51e-797b-8846-b1225d8330df (base); last commit 1e6045c06732e14c4d18d8ea0bff5c8c4288257690d484eadff70953ca4e2273af
+...deleted 018bcfe5-6800-7707-8707-070707070707 (v1); last commit 1e972ddc58ec1a437bb30f49f922088e43a99b15e78d5645a826db6785cfe00f1d
+........01a2c273-bf26-714e-80fe-37ff4af57b88
+.
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.13s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.52s
+
+
+running 9 tests
+01a2c273-f1a1-7978-a7ce-c5923ef85da7
+01a2c273-f1a7-7620-aa60-7abcfa5e1576
+.01a2c273-f289-7f1e-b7eb-732104051b43
+01a2c273-f2a4-7e7d-a7b6-3b892b2b8d86
+...01a2c273-f36d-70f2-94b0-270ceabb867f
+..01a2c273-f3c9-7886-a0ce-550a6403b294
+deleted 01a2c273-f296-7da4-94ad-ebd96fe0b669 (b); last commit 1e2b41e95bc6ccf966feb55fac9b43389585ff741351feb24d5212a882d884e081
+..01a2c273-f4ec-7b7b-9fc2-e035ec84abf9
+.
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.46s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.95s
+
+
+running 23 tests
+......deleted 01a2c274-0831-72a6-aca7-f7456bbb3ab9 (rel); last commit 1efbc4936eb048dd1748817c65b99bd43ebb3dd049cfa39b92d661abab0e0e26a2
+.01a2c274-08f0-7399-ba6e-73ac9b47630a
+01a2c274-08eb-7c67-b587-fbe4f7bac08d
+01a2c274-08ff-7e93-a6d2-3678f4382781
+..01a2c274-08ff-7779-9303-7a9e700c2e23
+..............
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.78s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+01a2c274-3277-753d-add7-b331dc0ac946
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+
+running 4 tests
+iiii
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+
+running 27 tests
+...........................
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+
+
+running 23 tests
+...01a2c274-4459-77fe-a770-ddb00bfa8f0f
+01a2c274-4460-7a3f-bf45-324dc8390da6
+01a2c274-445e-75c5-8178-a06a60985eec
+.01a2c274-4468-7e2f-9d20-159277fc5057
+.01a2c274-4476-7976-b90d-d9f3bd868b80
+01a2c274-4478-76c4-8a3a-2c8daac2eeca
+.01a2c274-4470-7dcd-89a9-e9e2dc63c79b
+.01a2c274-4482-7dd8-a099-5bc77781dc34
+01a2c274-447b-7e86-8e77-e8e285c6fb22
+01a2c274-4488-757a-b447-ca2a738fc418
+.01a2c274-4482-7688-b5f0-6c501678c968
+01a2c274-4489-7cdd-afa6-756fde7fde0a
+01a2c274-4484-71bb-9935-8e3b49968f07
+....01a2c274-4481-763a-9197-b8666d8b5d89
+.01a2c274-4735-7c25-96e1-705cbeda6111
+.01a2c274-4749-79c5-a9fb-62ad990d231f
+01a2c274-4750-7749-a3fe-d28a6a57ebe4
+01a2c274-476c-7f8b-8425-1f32e31bb282
+01a2c274-477b-7b0c-a25a-de78ecb5572b
+......01a2c274-4852-7853-ba22-9427ebcb44b2
+..01a2c274-4b76-7974-abda-a16b52ed8444
+.
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.61s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.79s
+
+
+running 25 tests
+.........................
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+
+
+running 16 tests
+iiiiii..........
+test result: ok. 10 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.88s
+
+
+running 22 tests
+......................
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+
+
+running 8 tests
+.......01a2c274-6a67-7563-80ef-1aaa22ff52a8
+01a2c274-6aa5-70e1-991f-11b06be69003
+.
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+
+running 8 tests
+deleted 01a2c274-6af3-7d55-ab6d-561e1eddb3f2 (t); last commit 1e7797661d7bea64878fb5bd05e145572e64d20c0c2d92dd190372192d48c099c9
+...01a2c274-6c8d-75c0-b20d-4a168111bce7
+....01a2c274-6df0-7cfb-8173-bf3cc995eb69
+.
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
+
+running 21 tests
+01a2c274-6f82-777b-bd37-dcfb66fa1c85
+01a2c274-6f7d-7694-be44-072b4c41f8d3
+01a2c274-6f81-7cfc-b2ce-c6d192a4acf9
+01a2c274-6f7d-77d9-9f43-db789ce6193b
+01a2c274-6f86-7796-bc81-6cccb7b3fc9c
+01a2c274-6f85-7b97-b48b-4fce184fcaa5
+01a2c274-6f88-7d18-84a9-34e94210b74b
+01a2c274-6f91-7895-bfa2-abd734f0e522
+01a2c274-6f91-79af-bf80-3adbfeebd161
+01a2c274-6f92-7bfa-b471-df7b7e8a75e2
+01a2c274-6f9c-73f0-b030-99a691c07bc5
+01a2c274-6f9c-7801-99af-f4e5de4e5e45
+01a2c274-6f9a-76ac-9602-246f27158dbd
+01a2c274-6fa2-718b-b57e-d3a662036bf2
+01a2c274-6fa2-7ed0-a186-5c9c034d246e
+....i........01a2c274-72ee-7cfa-ba1f-7ca9fa9ac272
+01a2c274-6f9b-7ef7-b057-a4f9f16c6445
+01a2c274-730e-7f0a-afc1-46b4ca7cd40d
+01a2c274-730e-7184-8bc2-0f03ec35e97e
+01a2c274-7333-7450-bd0b-af41e5d56471
+........
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.97s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 34 tests
+..................................
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.94s
+
+
+running 23 tests
+.......................
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+
+
+running 79 tests
+...............................................................................
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 58 tests
+..........................................................
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+
+running 18 tests
+..................
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 4 tests
+ii..
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 12.18s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+
+
+running 161 tests
+....................................................................................... 87/161
+..........................................................................
+test result: ok. 161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+
+
+running 1 test
+
+running 1 test
+test adaptive_round_trip ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 21 tests
+.....................
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.10s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 12 tests
+i...........
+test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.90s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.97s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.86s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+
+
+running 11 tests
+.........test a_collector_beside_siblings has been running for over 60 seconds
+test a_writer_with_a_sibling has been running for over 60 seconds
+..
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 121.88s
+
+
+running 22 tests
+......................
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.64s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.84s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+
+running 17 tests
+.................
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.21s
+
+
+running 4 tests
+....
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+i
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+test: put_bench_8k_objects, ignore_message: bench: run by hand in Docker
+
+
+running 12 tests
+............
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.78s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+
+running 32 tests
+................................
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+
+running 10 tests
+..........
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 24 tests
+........................
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+
+
+running 18 tests
+..................
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.91s
+
+
+running 29 tests
+.............................
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+
+running 5 tests
+.....
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+
+running 38 tests
+......................................
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 6 tests
+iiiiii
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+
+
+running 6 tests
+......
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.92s
+
+
+running 21 tests
+.....................
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.43s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+all doctests ran in 1.28s; merged doctests compilation took 1.05s
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+all doctests ran in 0.78s; merged doctests compilation took 0.67s
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 129 tests
+....................................................................................... 87/129
+..........................................
+test result: ok. 129 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.04s
+
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+  read: ok
+  echo-write: ok
+  cp-3MB: ok
+  cp-again: ok
+  readback: ok
+  mkdir-mv: ok
+  chmod: ok
+  truncate: ok
+  xattr: ok
+  xattr-big: ok
+  xattr-many: ok
+  xattr-remove: ok
+  readdir-many: ok
+  rmdir-notempty: ok
+  rmdir: ok
+  readdir-unlink: ok
+  rm: ok
+  unmount: ok
+  daemon-exit: ok
+  workers-line: Workers: 8 (default)
+  pool-line: pool: workers=8 jobs=28135 max_weight=131072 max_queue_wait_ms=6 queue_max=2 jobs_per_worker=3524,3474,3472,3588,3568,3514,3517,3478
+  allocator-line: Allocator: mmap threshold 131072 bytes (fixed)
+  steps-line: steps: save_steps=1 steps_per_s=0.12 freed_per_step=0 freed_bytes=0
+CAS bytes        : 2.94 MiB (3086857 bytes) (5 packs)
+File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+Overall ratio    : 0.97x (logical / CAS bytes; block dedup and format cost included)
+== seeded
+Logical bytes    : 2 B
+Unique content   : 2 B (each distinct file content once)
+CAS bytes        : 1.29 KiB (1316 bytes) (3 packs)
+File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+268	branch
+0	gc
+0	lease
+14	local
+0	lock-branch
+0	lock-gc
+0	lock-lease
+0	lock-moved
+0	lock-name
+0	lock-pack
+0	lock-snap
+0	moved
+416	name
+1724	pack
+2102	snap
+0	temp
+  workers-line: Workers: 8 (default)
+== after a.bin
+Logical bytes    : 2.86 MiB (3000002 bytes)
+Unique content   : 2.86 MiB (3000002 bytes) (each distinct file content once)
+CAS bytes        : 2.88 MiB (3024378 bytes) (4 packs)
+File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+284	branch
+53	ctl
+0	gc
+0	lease
+163	local
+0	lock-branch
+0	lock-gc
+0	lock-lease
+0	lock-moved
+0	lock-name
+0	lock-pack
+0	lock-snap
+0	moved
+416	name
+3024922	pack
+2654	snap
+0	temp
+  workers-line: Workers: 8 (default)
+== after b.bin (same content)
+Logical bytes    : 5.72 MiB (6000002 bytes)
+Unique content   : 2.86 MiB (3000002 bytes) (each distinct file content once)
+CAS bytes        : 2.89 MiB (3025261 bytes) (5 packs)
+File dedup ratio : 2.00x (logical / unique content; whole-file duplicates)
+300	branch
+53	ctl
+0	gc
+0	lease
+179	local
+0	lock-branch
+0	lock-gc
+0	lock-lease
+0	lock-moved
+0	lock-name
+0	lock-pack
+0	lock-snap
+0	moved
+416	name
+3025941	pack
+3247	snap
+0	temp
+  workers-line: Workers: 8 (default)
+content ok
+  branch: main
+  branch-name: ok
+  tag-clone: ok
+  tag-read: ok
+  tag-write-refused: ok
+  tag-write-error: bash: line 1: /tmp/roots-smoke/mnt/new.txt: Read-only file system
+  tag-no-file: ok
+  unmount: ok
+  daemon-exit: ok
+  daemon-status: ok
+  tag-line: ok
+  commit: 1ee738921df75563c7d518bd078e2868785645800c2a32536709ee045f372917ff
+  main-hash: ok
+  temp-write: ok
+  temp-read: ok
+  unmount: ok
+  daemon-exit: ok
+  daemon-status: ok
+  temp-line: temp branch 01a2c279-a786-7757-b2bc-9610b143145e removed; final commit 1eab0e4bf37f927a36417fe108df22b7564b09c2e32da501d3b5d77f47cc9b27d3
+  temp-line-once: ok
+  pack-lines: ok
+  final-commit-new: ok
+  no-temp-ref: ok
+  main-unchanged: ok
+  live-write: ok
+  live-commit: 1e2bc0031a6f9f2372b568d6db591cb77b0625812a9120821bfb8ae8095ac459f2 
+  live-hash: ok
+  live-list: ok
+  live-create: ok
+  unmount: ok
+  daemon-exit: ok
+  daemon-status: ok
+  live-log: ok
+  live2-kept: ok
+  set-refused: ok
+  ctl-clean: ok
+  clone-b2: ok
+  fuse fds: process A 2, process B 0
+  a-fuse-fds: ok
+  b-fuse-fds: ok
+  b-runs: ok
+  b-joined-line: ok
+  a-small: ok
+  a-big: ok
+  b-small: ok
+  b-big: ok
+  sha256 a/small: want 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d got 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d
+  a-small-sha: ok
+  sha256 a/big: want 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf got 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf
+  a-big-sha: ok
+  sha256 b/small: want 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242 got 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242
+  b-small-sha: ok
+  sha256 b/big: want ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6 got ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6
+  b-big-sha: ok
+  a-no-b-files: ok
+  b-no-a-files: ok
+  report-two-mounts: ok
+  c-refused-commit-interval: ok
+  c-not-mounted: ok
+  a-commit: ok
+  fuse fds: process A 3 (with the read-only mount)
+  ro-joined-fuse-fds: ok
+  ro-joined-line: ok
+  ro-shows-a-commit: ok
+  ro-no-write: ok
+  ro-unmount-store: ok
+  ro-exit: ok
+  ro-status: ok
+  second-writable-main-refused: ok
+  c2-not-mounted: ok
+  tag-reads-seed: ok
+  tag-write-refused: ok
+  tag-unmount-store: ok
+  tag-exit: ok
+  tag-status: ok
+  commit-no-ref-refused: ok
+  commit-b2: ok
+  log-b2: ok
+  new-branch-is-a-ref: ok
+  b9-write: ok
+  new-branch-commit: ok
+  new-branch-log: ok
+  b9-unmount-store: ok
+  b9-exit: ok
+  b9-status: ok
+ID           KIND    NAME  TARGET        PARENT        CREATED               EXPIRES  WRITER        FLAGS    MOUNT                                    PROPS
+01a2c279b2a  tag     base  da744625bf65  -             2026-12-29T15:44:45Z  -        -             -        /tmp/multi-mount/tag                     -
+01a2c279b2e  branch  main  3a75d03e4fb3  01a2c279b2ae  2026-12-29T15:44:45Z  -        b132dae37bc7  mounted  /tmp/multi-mount/a, /tmp/multi-mount/ro  -
+01a2c279b5   branch  b2    e59bd846c291  01a2c279b2ae  2026-12-29T15:44:45Z  -        7002af74f976  mounted  /tmp/multi-mount/b                       -
+01a2c279c    branch  b9    8f1851d16b1c  -             2026-12-29T15:44:50Z  -        -             -        -                                        -
+  root-list-mounts: ok
+  root-list-mounts-json: ok
+{"name":"base","mounted":false,"mounts":[{"mountpoint":"/tmp/multi-mount/tag","access":"read-only"}]}
+{"name":"main","mounted":true,"mounts":[{"mountpoint":"/tmp/multi-mount/a","access":"read-write"},{"mountpoint":"/tmp/multi-mount/ro","access":"read-only"}]}
+{"name":"b2","mounted":true,"mounts":[{"mountpoint":"/tmp/multi-mount/b","access":"read-write"}]}
+{"name":"b9","mounted":false,"mounts":[]}
+  list-tag-unmount: ok
+  list-tag-exit: ok
+  list-tag-status: ok
+  report-mounts: ok
+  report-no-path: ok
+mounts: 3
+mounts.scope: locked-only
+mount.1.recorded: yes
+mount.1.role: joined
+mount.1.ref_kind: branch
+mount.1.access: read-write
+mount.1.workers: 8
+mount.1.workers_from: default
+mount.2.recorded: yes
+mount.2.role: first
+mount.2.ref_kind: branch
+mount.2.access: read-write
+mount.2.workers: 8
+mount.2.workers_from: default
+mount.3.recorded: yes
+mount.3.role: joined
+mount.3.ref_kind: branch
+mount.3.access: read-only
+mount.3.workers: 8
+mount.3.workers_from: default
+  list-ro-unmount: ok
+  list-ro-exit: ok
+  list-ro-status: ok
+  stats-while-mounted: ok
+  same-a: ok
+  same-a-commit: ok
+  same-b: ok
+  same-b-commit: ok
+  stored-once bytes: after A 33812422, after B 33813427
+  stored-once: ok (growth 1005 bytes)
+  same-b-sha: ok
+  junk-a: ok
+  junk-a-commit: ok
+  junk-a-delete: ok
+  junk-a-delete-commit: ok
+  gc time gc-beside-two-roots: 6 s
+  gc-beside-two-roots: ok
+  writes-during-gc: ok
+  gc: freed 15 packs, 8463758 bytes; copied 5306 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+  gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+  sha256 a/small: want 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d got 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d
+  a-small-sha: ok
+  sha256 a/big: want 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf got 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf
+  a-big-sha: ok
+  sha256 b/small: want 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242 got 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242
+  b-small-sha: ok
+  sha256 b/big: want ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6 got ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6
+  b-big-sha: ok
+  files-after-gc: ok
+  scrub-after-gc: ok
+  b-unmount-store: ok
+  b-exit: ok
+  b-status: ok
+  root-list-after-b: ok
+  sha256 a/small: want 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d got 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d
+  a-small-sha: ok
+  sha256 a/big: want 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf got 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf
+  a-big-sha: ok
+  a-new-file: ok
+  gc-runs-one-root: ok
+  a-runs: ok
+  a-unmount: ok
+  a-exit: ok
+  a-status: ok
+  ctl-clean: ok
+  ctl: mounted.lock server.lock 
+  sha256 a/small: want 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d got 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d
+  a-small-sha: ok
+  sha256 a/big: want 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf got 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf
+  a-big-sha: ok
+  a-after-kept: ok
+  a-no-junk: ok
+  a-again-unmount: ok
+  a-again-exit: ok
+  a-again-status: ok
+  sha256 b/small: want 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242 got 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242
+  b-small-sha: ok
+  sha256 b/big: want ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6 got ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6
+  b-big-sha: ok
+  b-writes-again: ok
+  b-again-unmount: ok
+  b-again-exit: ok
+  b-again-status: ok
+  report-ro-alone: ok
+  ro-alone-lock-kept: ok
+  ctl: mount-8d8464a0503ae118e58c7bc657bec935.json mount-8d8464a0503ae118e58c7bc657bec935.lock mount-8d8464a0503ae118e58c7bc657bec935.ref mount-dc5f11c092034a3d3ec1aa40fcf854ed.json mount-dc5f11c092034a3d3ec1aa40fcf854ed.lock mount-dc5f11c092034a3d3ec1aa40fcf854ed.ref mounted.lock server.lock 
+  gc time gc-beside-ro-then-writable: 7 s
+  gc-beside-ro-then-writable: ok
+  ro-reads-after-gc: ok
+  b-after-ro-unmount: ok
+  b-after-ro-exit: ok
+  b-after-ro-status: ok
+  ro-alone-unmount: ok
+  ro-alone-exit: ok
+  ro-alone-status: ok
+  gc time gc-beside-two-read-only: 0 s
+  gc-beside-two-read-only: ok
+  ro-reads-after-gc: ok
+  ro2-reads-after-gc: ok
+  ro-1-unmount: ok
+  ro-1-exit: ok
+  ro-1-status: ok
+  ro-2-unmount: ok
+  ro-2-exit: ok
+  ro-2-status: ok
+  gc-runs-no-mount: ok
+  crash-a-write: ok
+  crash-b-write: ok
+  crash-two-roots: ok
+  Replayed 7 request(s) from the write log of the branch b2 (0 skipped).
+  b-replays-own-log: ok
+  crash-b-sha: ok
+  gc time crash-gc-then-a: 4 s
+  crash-gc-then-a: ok
+  gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+  a-joined-again: ok
+  Replayed 7 request(s) from the write log of the branch main (0 skipped).
+  a-replays-own-log: ok
+  crash-a-sha: ok
+  sha256 a/small: want 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d got 031e9c14e0631cb1d85952f25872674947258ab8c10df190e794c71c8def834d
+  a-small-sha: ok
+  sha256 a/big: want 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf got 7024ce0932398a386dc0b1750c56084a043846cb369cc1cb941db0b043ae9cdf
+  a-big-sha: ok
+  sha256 b/small: want 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242 got 26e181a6e024523fda50e301dec012ec5bdde964cdb435531d61506c603ec242
+  b-small-sha: ok
+  sha256 b/big: want ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6 got ab223694fc27ccfdd4a99360923f01bba3b29ebade84698c63fae63cf89c85e6
+  b-big-sha: ok
+  crash-b-writes: ok
+  crash-scrub: ok
+  crash-a-unmount: ok
+  crash-a-exit: ok
+  crash-a-status: ok
+  crash-b-unmount: ok
+  crash-b-exit: ok
+  crash-b-status: ok
+  u-a-write: ok
+  u-b-write: ok
+  unmount-first-no-store: ok (0 s)
+  store-process-lives: ok
+  b-works-after-a: ok
+  unmount-last-no-store: ok
+  u-b-exit: ok
+  u-b-status: ok
+  store-process-ends-after-last: ok
+  u-ctl-clean: ok
+  ctl: mounted.lock server.lock 
+  u-a-kept: ok
+  u-a-again-unmount: ok
+  u-a-again-exit: ok
+  u-a-again-status: ok
+  u-b-kept: ok
+  u-b-after-a-kept: ok
+  u-b-again-unmount: ok
+  u-b-again-exit: ok
+  u-b-again-status: ok
+  signal-TERM-a-write: ok
+  signal-TERM-b-write: ok
+  signal-TERM-b-exit: ok
+  signal-TERM-a-exit: ok
+  signal-TERM-line: ok
+  signal-TERM-no-writer: ok
+  signal-TERM-final-commits: ok
+  signal-TERM-final-commits-sha: ok
+  signal-TERM-final-commits-unmount: ok
+  signal-TERM-final-commits-exit: ok
+  signal-TERM-final-commits-b: ok
+  signal-TERM-final-commits-b-sha: ok
+  signal-TERM-final-commits-b-unmount: ok
+  signal-TERM-final-commits-b-exit: ok
+  signal-INT-a-write: ok
+  signal-INT-b-write: ok
+  signal-INT-b-exit: ok
+  signal-INT-a-exit: ok
+  signal-INT-line: ok
+  signal-INT-no-writer: ok
+  signal-INT-final-commits: ok
+  signal-INT-final-commits-sha: ok
+  signal-INT-final-commits-unmount: ok
+  signal-INT-final-commits-exit: ok
+  signal-INT-final-commits-b: ok
+  signal-INT-final-commits-b-sha: ok
+  signal-INT-final-commits-b-unmount: ok
+  signal-INT-final-commits-b-exit: ok
+  signal-HUP-a-write: ok
+  signal-HUP-b-write: ok
+  signal-HUP-b-exit: ok
+  signal-HUP-a-exit: ok
+  signal-HUP-line: ok
+  signal-HUP-no-writer: ok
+  signal-HUP-final-commits: ok
+  signal-HUP-final-commits-sha: ok
+  signal-HUP-final-commits-unmount: ok
+  signal-HUP-final-commits-exit: ok
+  signal-HUP-final-commits-b: ok
+  signal-HUP-final-commits-b-sha: ok
+  signal-HUP-final-commits-b-unmount: ok
+  signal-HUP-final-commits-b-exit: ok
+  first-ended-b-write: ok
+  first-ended-unmount-a: ok
+  first-ended-store-lives: ok
+  first-ended-b-exit: ok
+  first-ended-a-exit: ok
+  signal-after-first-ended: ok
+  first-ended-b-final: ok
+  first-ended-b-final-sha: ok
+  first-ended-b-final-unmount: ok
+  first-ended-b-final-exit: ok
+  limit-a-write: ok
+  limit-b-write: ok
+  limit-holder-ready: ok
+  limit-b-client-exit: ok
+  limit-a-exit: ok
+  limit-no-mount-left: ok
+  limit stop time: 2520 ms (signal to the end of A)
+  limit-stop-time: ok
+  limit-signal-line: ok
+  signal-busy-limit: ok
+  limit-one-late-line: ok
+  limit-no-writer: ok
+  limit-final-commit-a: ok
+  limit-final-commit-a-sha: ok
+  limit-final-commit-a-unmount: ok
+  limit-final-commit-a-exit: ok
+  limit-final-commit-b: ok
+  limit-final-commit-b-sha: ok
+  limit-final-commit-b-unmount: ok
+  limit-final-commit-b-exit: ok
+  second-b-write: ok
+  second-holder-ready: ok
+  second-store-waits-for-b: ok
+  second-signal-exits-at-once: ok
+  second-b-client-ends: ok
+  Replayed 589 request(s) from the write log of the branch b2 (0 skipped).
+  second-signal-no-final-commit: ok
+  second-signal-no-final-commit-sha: ok
+  second-signal-no-final-commit-unmount: ok
+  second-signal-no-final-commit-exit: ok
+  signal-to-joined-client: ok
+  a-lives-after-b-signal: ok
+  client-a-unmount: ok
+  client-a-exit: ok
+  space-other-unmount: ok
+  space-other-exit: ok
+  space-mount-lives: ok
+  space-unmount: ok
+  space-unmount-waits: ok
+  space-exit: ok
+RESULT multi-mount: PASS
+  clone-gc-a: ok
+  clone-gc-b: ok
+  clone-gc-c: ok
+  c-write: ok
+  gc time gc-own-c: 2 s
+    expiry: no ended ref
+    gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    store index: no build, the index is up to date
+    store disk usage: before 1331 bytes (3 packs), after 1331 bytes (3 packs)
+  gc-c writer: after the dead-lease pass of the other --local-dir 'e6c790abef53ec9448eb27d19a4bf3ca' (that gc still runs: yes), after the gc of the mounts 'null'
+  gc-other-c-exit: ok
+  gc time gc-other-c: 3 s
+    expiry: no ended ref
+    gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    store index: built 1 shards, merged 0 deltas, deleted 0 old index objects
+    store disk usage: before 1331 bytes (3 packs), after 1331 bytes (3 packs)
+  gc-has-no-liveness-proof: ok
+  a-small: ok
+  a-small-commit: ok
+  a-p-write: ok
+  a-p-drop: ok
+  a-drop-commit: ok
+  bytes: before p.bin 3526, after the commit of A with no p.bin 16907031
+  a-durable-pack-uncommitted: ok
+  a-dropped-file: ok
+  b-p-write: ok
+  ro-holds: ok
+  tag-holds: ok
+  holds: ok
+  gc time gc-other-1: 4 s
+    expiry: no ended ref
+    gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    store index: built 1 shards, merged 2 deltas, deleted 4 old index objects
+    store disk usage: before 16907031 bytes (9 packs), after 16907031 bytes (9 packs)
+  gc time gc-other-2: 4 s
+    expiry: no ended ref
+    gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    store index: no build, the index is up to date
+    store disk usage: before 16907031 bytes (9 packs), after 16907031 bytes (9 packs)
+  gc time gc-other-3: 4 s
+    expiry: no ended ref
+    gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    store index: no build, the index is up to date
+    store disk usage: before 16907031 bytes (9 packs), after 16907031 bytes (9 packs)
+  gc-other-process: ok
+  bytes: after the gc rounds 16907031
+  gc-keeps-pack: ok
+  b-commit: ok
+  bytes: after the commit of B 16907892
+  b-sibling-hit (growth 861 bytes): ok
+  a-commit: ok
+  b-unmount: ok
+  b-exit: ok
+  ro-unmount: ok
+  ro-exit: ok
+  tag-unmount: ok
+  tag-exit: ok
+  a-unmount: ok
+  a-exit: ok
+  b-p-after-gc-cut: ok
+  alone-b-unmount: ok
+  alone-b-exit: ok
+  a-small-after-gc-cut: ok
+  a-no-p: ok
+  alone-a-unmount: ok
+  alone-a-exit: ok
+  tag-after-gc-cut: ok
+  alone-tag-unmount: ok
+  alone-tag-exit: ok
+  files-after-gc-cut: ok
+  scrub-after-gc-cut: ok
+  b-drop: ok
+  b-drop-commit: ok
+  drop-b-unmount: ok
+  drop-b-exit: ok
+  gc time gc-free-1: 0 s
+    expiry: no ended ref
+    gc: freed 9 packs, 16907376 bytes; copied 2181 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+    store index: built 1 shards, merged 2 deltas, deleted 4 old index objects
+    store disk usage: before 16908457 bytes (11 packs), after 3870 bytes (3 packs)
+  bytes: after step 4 16907892, after the last gc 3870
+  gc-frees-dropped-pack (freed 16904022 bytes): ok
+  gc-cut wall time: 24 s
+RESULT gc-cut: PASS
+  tag-clone: ok
+  round1-cat: ok
+  round1-cat-big: ok
+  round1-stat: ok
+  round1-ls: ok
+  round1 requests: read=6 getattr=1 lookup=2 readdir=2 open=2
+  round1-read-seen: ok
+  round1-readdir-seen: ok
+  round2-cat: ok
+  round2-cat-big: ok
+  round2-stat: ok
+  round2-ls: ok
+  round2 requests: read=0 getattr=0 lookup=0 readdir=0 open=2
+  round2-no-read: ok
+  round2-no-getattr: ok
+  round2-no-lookup: ok
+  round2-no-readdir: ok
+  gc-beside-mount: ok
+  after-gc-read: ok
+  unmount: ok
+  daemon-exit: ok
+  tag-clone: ok
+  tag-find: ok
+  tag-ls: ok
+  tag-cat: ok
+  tag-cat-inner: ok
+  tag-readlink: ok
+  tag-stat-file: ok
+  tag-stat-dir: ok
+  tag-size: ok
+  unmount: ok
+  daemon-exit: ok
+  branch-find: ok
+  branch-ls: ok
+  branch-cat: ok
+  branch-cat-inner: ok
+  branch-readlink: ok
+  branch-stat-file: ok
+  branch-stat-dir: ok
+  branch-size: ok
+  branch-new-utf8-name: ok
+  branch-new-raw-name-refused: ok
+  branch-no-raw-entry: ok
+  unmount: ok
+  daemon-exit: ok
+  root-tar: ok
+  mount: ok
+  listing: ok
+  mode: ok
+  sha256: ok
+  tar-list: ok
+  tar-list-names: ok
+  dd-middle: ok
+  dd-tail: ok
+  write-refused: ok
+  unmount: ok
+  daemon-exit: ok
+  no-view-refused: ok
+  no-view-not-mounted: ok
+== fixture-v11: /src/crates/slicefs/tests/fixtures/store-v11
+  lister: ok
+  sums: ok
+  fixture sha256sum: ok
+  fixture listing: ok
+  fixture read-only: ok
+  fixture unmount: ok
+  v1 sha256sum: ok
+  v1 listing: ok
+  v1 read-only: ok
+  v1 unmount: ok
+  fixture-clone sha256sum: ok
+  fixture-clone listing: ok
+  fixture-clone read-only: ok
+  fixture-clone unmount: ok
+SELFTEST ok
+quick-start: 9 commands run and compared, ok
+exit=0

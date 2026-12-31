@@ -1,0 +1,65 @@
+# HEAD ce9f2127362a0b7e27300aa1791df951a90ccdd3
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/request.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# task 1: stub release_request_parked (calls the one-try release_request), test of the behavior
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.35s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bc7d-d3a3-744a-bd2f-0ff4af306d2d
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+failures:
+---- patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later stdout ----
+01a2bc7d-d39a-7704-b2d7-c5fb6b0f6d9f base
+[11:51:37.075][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full)
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (117412726) panicked at crates/slicefs/src/patient_wait_tests.rs:4176:5:
+the release gave Error(5) after 60s: on a busy store it must park and reply Ok at once
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 879 filtered out; finished in 12.85s
+error: test failed, to rerun pass `-p slicefs --lib`
+
+# task 2
+# HEAD 2a4d8f1e8427f3c75bb2ece90494fd99ff13cb15 (the Task 1 commit; the tree adds only the Task 2 tests)
+# all the Task 2 tests pass at the Task 1 commit: they are guards; Task 3 gives each a mutation
+running 9 tests
+test retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop ... ok
+test request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot ... ok
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... ok
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... ok
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... ok
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... ok
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... ok
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... ok
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 879 filtered out; finished in 6.73s
+
+# task 2, extra: the end-to-end tests of Task 2 with the body of release_request_parked put back to the one-try release of the plan start (the stub of Task 1); a temporary edit, reverted after the run
+running 5 tests
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... ok
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... FAILED
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... FAILED
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... FAILED
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... FAILED
+thread 'patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back' (117497843) panicked at crates/slicefs/src/patient_wait_tests.rs:2643:5:
+the release replied after 59s: the hand-back is at 10s
+thread 'patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate' (117497844) panicked at crates/slicefs/src/patient_wait_tests.rs:4411:5:
+assertion `left == right` failed: the release must reply Ok when its gate wait ends at the stall limit (it waited on the clock: true)
+  left: Ok((false, 60s))
+ right: Ok((true, 60s))
+thread 'patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file' (117497846) panicked at crates/slicefs/src/patient_wait_tests.rs:4350:5:
+the first release: Error(5)
+thread 'patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order' (117497847) panicked at crates/slicefs/src/patient_wait_tests.rs:4295:5:
+the first release: Error(5)
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 883 filtered out; finished in 2.40s
+
+# decision (b) of the orchestrator: a request behind a parked release keeps its own wait
+# HEAD 3844f733f1b9f3acbd2236a8cf3dfc63a6268b4c; the tree has the new tests, and the code of (b) is turned off (expire_behind_endless is not called, next_due looks at the heads only): the behaviour of HEAD
+running 3 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... ok
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119131692) panicked at crates/slicefs/src/retry.rs:1935:9:
+the item behind the endless head did not end by its stall limit
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119131690) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+ManualClock::advance_until: the condition is still false after 120s of virtual time (limit 120s)
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 889 filtered out; finished in 4.18s

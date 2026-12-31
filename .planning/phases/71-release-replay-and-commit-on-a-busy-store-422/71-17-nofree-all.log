@@ -1,0 +1,38 @@
+# 71-17: DBG_NOFREE (temporary): the old rig, but the disk stays held for the whole command; DBG lines in slot_turn and flush_turn. Counts of equal lines (uniq -c).
+== seed_on_a_busy_store_exits_75 (disk held for the whole command: DBG_NOFREE)
+   1 DBG armed at 1s slot_wait 1
+   6 DBG slot_turn STALL: None at 8s progress 0
+   1 DBG slot_turn STALL: None at 9s progress 0
+   1 DBG slot_turn STALL: None at 10s progress 0
+   1 DBG slot_turn STALL: None at 15s progress 0
+   1 DBG flush_turn first: None at 15s progress 0
+   1 DBG flush_turn STALL: None at 22s progress 0
+   1 seed on a busy store: exit 75 after 21s: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+   1 thread 'seed_on_a_busy_store_exits_75' (142165585) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:562:5:
+== import_on_a_busy_store_exits_75 (disk held for the whole command: DBG_NOFREE)
+   1 DBG armed at 1s slot_wait 1
+   1 DBG slot_turn STALL: None at 8s progress 0
+   1 DBG flush_turn first: None at 8s progress 0
+   1 DBG flush_turn STALL: None at 15s progress 0
+   1 import (tar view false) on a busy store: exit 75 after 14s: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+   1 DBG armed at 1s slot_wait 1
+   1 DBG slot_turn STALL: None at 8s progress 0
+   1 DBG flush_turn first: None at 8s progress 0
+   1 DBG flush_turn STALL: None at 15s progress 0
+   1 import (tar view true) on a busy store: exit 75 after 14s: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== import_whose_tar_view_finish_meets_a_busy_store_exits_75 (disk held for the whole command: DBG_NOFREE)
+   1 DBG armed at 1s slot_wait 1
+   1 DBG slot_turn STALL: None at 8s progress 0
+   1 DBG flush_turn first: None at 8s progress 0
+   1 DBG flush_turn STALL: None at 15s progress 0
+   1 import --tar-view of one directory on a busy store: exit 75 after 14s: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== root_commit_on_a_busy_mount_exits_75 (3 runs, unchanged rig)
+   1 DBG flush_turn first: Some("slicefs-ctl") at 1s progress 0
+   1 DBG flush_turn STALL: Some("slicefs-ctl") at 8s progress 0
+   1 root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+   1 DBG flush_turn first: Some("slicefs-ctl") at 1s progress 0
+   1 DBG flush_turn STALL: Some("slicefs-ctl") at 8s progress 0
+   1 root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+   1 DBG flush_turn first: Some("slicefs-ctl") at 1s progress 0
+   1 DBG flush_turn STALL: Some("slicefs-ctl") at 8s progress 0
+   1 root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again

@@ -54,7 +54,35 @@ Exit status:
        when the store-index step failed
   2    the command line is wrong
   3    the store-index step failed in a round; gc still deleted the
-       packs that it chose, and the next gc tries the index step again";
+       packs that it chose, and the next gc tries the index step again.
+       When the index step fails and the store is also busy, the code
+       is 3
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit; run gc again later";
+
+/// The exit status block of each command that can end on a busy store
+/// (owner answer Q2 of Phase 71): `mount`, `seed`, `import`, `rehash`,
+/// `root commit` and `root keep` (clap prints it as is, after the
+/// options). 75 is `EX_TEMPFAIL` of `sysexits.h`. `store create` has its
+/// own block ([`STORE_CREATE_EXIT_HELP`]).
+pub const BUSY_EXIT_HELP: &str = "\
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it";
+
+/// The exit status block of `store create`. It has no 75: the command
+/// never waits on a busy store (plan 71-16). It puts one object, and its
+/// flush uploads it on the thread of the command.
+pub const STORE_CREATE_EXIT_HELP: &str = "\
+Exit status:
+  0    the store was made, or a store with the same settings is there
+  1    the command failed or was refused
+  2    the command line is wrong";
 
 /// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
 pub const WAL_STRATEGIES: [&str; 4] = ["per-op", "flush-on-fsync", "periodic", "no-wal"];
@@ -239,6 +267,7 @@ pub enum Cmd {
     /// immediately. The mounts that still run get no final commit. Recorded writes
     /// replay at the next mount. A signal to a later `slicefs mount` ends only the
     /// mount of that command.
+    #[command(after_help = BUSY_EXIT_HELP)]
     Mount {
         /// Directory to mount the filesystem at.
         mountpoint: PathBuf,
@@ -459,6 +488,7 @@ pub enum Cmd {
     /// store settings (hash, chunk profile, boundary salt). A path with no
     /// store is refused, and nothing is made there. The seed always makes
     /// the tag of `--name` and never a branch.
+    #[command(after_help = BUSY_EXIT_HELP)]
     Seed {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -501,6 +531,7 @@ pub enum Cmd {
     /// at the same path wins. An absolute path, a `..` part, or a hard link
     /// to a path that is not in the tree yet makes the import fail, and no
     /// tag is made. The command prints the ID of the tag and its name.
+    #[command(after_help = BUSY_EXIT_HELP)]
     Import {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -584,6 +615,7 @@ pub enum Cmd {
     /// --to and --chunk-profile default to the values of SRC, and at least one
     /// of them must differ. A branch of SRC that a live mount holds is in use,
     /// and the command is refused.
+    #[command(after_help = BUSY_EXIT_HELP)]
     Rehash {
         /// The target hash, for example sha256 or blake3-256 (default: the
         /// hash of SRC).
@@ -815,6 +847,7 @@ pub enum RootCmd {
     /// temporary branch that a mount holds is refused: unmount it first. A
     /// mount that was killed leaves its lease record, and the command refuses
     /// that branch too until the engine can prove that the writer is dead.
+    #[command(after_help = BUSY_EXIT_HELP)]
     Keep {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -880,6 +913,7 @@ pub enum RootCmd {
     /// commits the mounted ref, or prints the commit of another ref. While
     /// two or more roots of the store are mounted, give REF. A commit with no
     /// REF is refused.
+    #[command(after_help = BUSY_EXIT_HELP)]
     Commit {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -940,6 +974,7 @@ pub enum StoreCmd {
     /// each setting that differs. A path that holds something that is not a
     /// store is refused (exit 1). If you do not give an option, the command
     /// uses its default.
+    #[command(after_help = STORE_CREATE_EXIT_HELP)]
     Create {
         /// Path to the new store: a new directory, an empty directory, or
         /// `s3://BUCKET/PREFIX`.
@@ -1608,10 +1643,46 @@ mod tests {
         use clap::CommandFactory;
         let mut cmd = Cli::command();
         let help = cmd.find_subcommand_mut("gc").expect("a gc command").render_long_help().to_string();
-        for text in ["Exit status:", "\n  0    gc worked", "\n  1    gc was refused or failed", "\n  2    the command line is wrong", "\n  3    the store-index step failed"] {
+        for text in ["Exit status:", "\n  0    gc worked", "\n  1    gc was refused or failed", "\n  2    the command line is wrong", "\n  3    the store-index step failed", "\n  75   the store is busy"] {
             assert!(help.contains(text), "no {text:?} in:\n{help}");
         }
         assert!(!help.contains("Exit status 1 when"), "{help}");
+        // 3 wins over 75 (the gc decision of Plan 71-12): the help says it
+        // as one rule, with no line that reads as a second meaning of 3.
+        assert!(help.contains("When the index step fails and the store is also busy, the code\n       is 3"), "{help}");
+        assert!(!help.contains("The code is 3 also when the store is busy"), "{help}");
+    }
+
+    /// Owner answer Q2 of Phase 71 (Plan 71-12): the help of each command
+    /// that can end on a busy store lists the exit status 75.
+    #[test]
+    fn busy_exit_help_is_on_each_command_that_can_be_busy() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        for path in [&["mount"][..], &["seed"], &["import"], &["rehash"], &["root", "commit"], &["root", "keep"]] {
+            let mut sub = &mut cmd;
+            for name in path {
+                sub = sub.find_subcommand_mut(name).unwrap_or_else(|| panic!("no command {path:?}"));
+            }
+            let help = sub.render_long_help().to_string();
+            for text in ["Exit status:", "\n  0    ", "\n  1    ", "\n  75   the store is busy"] {
+                assert!(help.contains(text), "slicefs {}: no {text:?} in:\n{help}", path.join(" "));
+            }
+        }
+    }
+
+    /// Plan 71-16: `store create` never waits on a busy store, so its help
+    /// lists 0, 1 and 2 and no 75.
+    #[test]
+    fn store_create_help_has_no_busy_exit() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let store = cmd.find_subcommand_mut("store").expect("a store command");
+        let help = store.find_subcommand_mut("create").expect("a store create command").render_long_help().to_string();
+        for text in ["Exit status:", "\n  0    the store was made", "\n  1    the command failed or was refused", "\n  2    the command line is wrong"] {
+            assert!(help.contains(text), "no {text:?} in:\n{help}");
+        }
+        assert!(!help.contains("75"), "the help of store create names 75:\n{help}");
     }
 
     #[test]

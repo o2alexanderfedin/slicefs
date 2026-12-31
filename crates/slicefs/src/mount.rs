@@ -301,13 +301,17 @@ fn recovery_fs(meta: DictMetadataStore, io: &Arc<Mutex<StoreIo>>, store_path: &P
 /// leaves the journal before it is replayed and committed: the commit is the
 /// first write that covers the log.
 ///
-/// It streams the journal (`oplog::replay_log`, bounded memory) and always
+/// It streams the journal (`oplog::replay_log_typed`, bounded memory) and always
 /// commits when it runs, also when the replay applied nothing: the commit
 /// covers the log, so the log is closed. The commit carries `opts.message`.
 /// It returns the `Replayed` line and the outcome of the commit, and prints
 /// nothing. The front and the journal stay open: the caller goes on with
 /// them (the mount), and a failed replay or commit returns the error with the
-/// journal as it was, for the next start.
+/// journal as it was, for the next start. The commit runs on the busy retry
+/// (D-14): on a busy store it waits while the store makes progress, and it
+/// fails with `MetaError::Busy` after the stall limit with no progress. A
+/// busy give-up of the replay or of the commit keeps `MetaError::Busy` in
+/// the chain of the error (owner answer Q2: exit code 75).
 pub(crate) fn recover_pending(
     store_path: &Path,
     io: &Arc<Mutex<StoreIo>>,
@@ -315,6 +319,10 @@ pub(crate) fn recover_pending(
     state: &BranchState,
     opts: &crate::mount_target::RecoverOpts,
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
+    if let Some(hook) = &opts.hook {
+        let cs = Arc::clone(io.lock().unwrap().store());
+        hook(crate::RecoveryPoint::BeforeReplay, &cs);
+    }
     let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
     let fs = recovery_fs(meta, io, store_path, opts);
     let stop = |fs: &SliceFsFilesystem| {
@@ -326,25 +334,62 @@ pub(crate) fn recover_pending(
         stop(fs);
         fs.content().keep_lease_at_drop(true);
     };
-    let stats = match crate::oplog::replay_log(&fs, log) {
+    // A failed replay or commit keeps its error as the source of the error
+    // of the recovery: a busy give-up (`MetaError::Busy`) stays visible to
+    // the caller (owner answer Q2: exit code 75).
+    let stats = match crate::oplog::replay_log_typed(&fs, log) {
         Ok(stats) => stats,
         Err(e) => {
             keep(&fs);
-            return Err(format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS).into());
+            let text = format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS);
+            return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }
     };
     let meta = fs.meta();
-    let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
+    // D-14: the commit after the replay is one try of the busy retry. A
+    // busy try (also after its commit was prepared: the dropped
+    // `PreparedCommit` gives its trees back) is followed by a new whole
+    // commit while the store makes progress. A stop of the store ends it at
+    // once (D-12). Each error, a busy give-up too, keeps the log and the
+    // lease (#849).
+    let commit = || {
+        let prepared = meta.begin_commit_with(opts.message.map(str::to_owned))?;
+        meta.finish_commit_outcome(prepared)
+    };
+    let retry = crate::handlers::RetryOpts { busy_by_result: true, ..crate::handlers::RetryOpts::default() };
+    let outcome = match crate::commit_timer::retried_unit(&fs, "commit after replay", retry, commit) {
         Ok(outcome) => outcome,
         Err(e) => {
             keep(&fs);
-            return Err(format!("commit after replay failed: {e}; {}", crate::filesystem::LEASE_STAYS).into());
+            let text = format!("commit after replay failed: {e}; {}", crate::filesystem::LEASE_STAYS);
+            return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }
     };
     let synced = meta.flush_wal();
     stop(&fs);
     synced.map_err(|e| format!("sync after replay failed: {e}"))?;
     Ok(crate::mount_target::Recovered { line: crate::mount_target::recovery_line(&stats, &branch_label(&state.note)), outcome })
+}
+
+/// A replay or a commit after it that failed in [`recover_pending`]: the
+/// text of the recovery (it names the kept log and the lease), with the
+/// error of the replay or of the commit as its source.
+#[derive(Debug)]
+struct RecoveryFailed {
+    text: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl std::fmt::Display for RecoveryFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for RecoveryFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
 }
 
 /// The name of the branch for a message: the name in its note, else none.
@@ -1016,13 +1061,22 @@ impl StopReport {
             if let Some(text) = &self.failure {
                 return Err(text.clone().into());
             }
-            return Err(format!(
-                "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; {}",
-                crate::filesystem::LEASE_STAYS
-            )
-            .into());
+            return Err(format!("{}; {}", crate::filesystem::FINAL_COMMIT_FAILED, crate::filesystem::LEASE_STAYS).into());
         }
         Ok(())
+    }
+}
+
+/// The result of a mount process after its unmount: [`StopReport::result`],
+/// and with `busy` (the final unit gave up on a busy store and left the
+/// write log, `SliceFsFilesystem::final_failure_is_busy`) an error with the
+/// same text whose source is `MetaError::Busy`, so the CLI exits 75 (owner
+/// answer Q2 of Phase 71, D-17). `StopReport` keeps its v2.9.2 shape.
+#[doc(hidden)]
+pub fn end_result(report: &StopReport, busy: bool) -> Result<(), Box<dyn std::error::Error>> {
+    match report.result() {
+        Err(e) if busy => Err(crate::ctl::busy_error(e.to_string())),
+        other => other,
     }
 }
 
@@ -1705,6 +1759,15 @@ impl Started {
     /// after the FUSE session ended (`destroy` ran), also when the mount
     /// failed. A stop with no shutdown of the file system before it is a crash.
     pub fn stop(self) -> StopReport {
+        self.stop_with_busy().0
+    }
+
+    /// [`Started::stop`], and the busy kind of the final failure
+    /// (`SliceFsFilesystem::final_failure_is_busy`, read before the drop of
+    /// the file system): true when the final unit gave up on a busy store
+    /// and left the write log. `run_mount` and the joined end give it to
+    /// [`end_result`].
+    pub(crate) fn stop_with_busy(self) -> (StopReport, bool) {
         let Started {
             fs,
             config: _,
@@ -1763,6 +1826,7 @@ impl Started {
         let shut_down = fs.is_shut_down();
         let committed = fs.final_commit_ok();
         let failure = if shut_down && !committed { fs.final_failure() } else { None };
+        let busy = shut_down && !committed && fs.final_failure_is_busy();
         let final_commit = fs.meta().head_commit();
         drop(fs);
         // The temporary branch ends after the writer gave the lease back, while
@@ -1779,7 +1843,7 @@ impl Started {
         if let Some(link) = host {
             link.host.leave(link.key);
         }
-        StopReport { temp, final_commit_failed: shut_down && !committed, failure }
+        (StopReport { temp, final_commit_failed: shut_down && !committed, failure }, busy)
     }
 }
 
@@ -2077,7 +2141,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // mount failed. The line of a removed temp ref comes before the error of
     // the mount, so its final commit is printed in both cases.
     let host = started.host().cloned();
-    let report = started.stop();
+    let (report, busy) = started.stop_with_busy();
     if let Some(lock) = own_lock {
         lock.release();
     }
@@ -2103,8 +2167,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     println!("{UNMOUNTED_LINE}");
 
     // A failed final commit keeps every step above (the ref stays, the
-    // lines are printed), and the process exits with code 1.
-    report.result()
+    // lines are printed), and the process exits with code 1, or 75 when the
+    // final unit gave up on a busy store (owner answer Q2).
+    end_result(&report, busy)
 }
 
 /// What the end of the session of a `--tar` mount runs (WR-03 of the
@@ -2557,9 +2622,35 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     // The lines of the end are the lines of a single mount: the temp line,
     // then "SliceFS unmounted." when the session was served.
     print_lines(&joined.lines);
+    joined_result(joined)
+}
+
+/// The result of a joined mount from its end record: the error of the
+/// record, typed busy when the record says so (`MountEnd::busy`), so the
+/// client exits 75 as the first mount does (owner answer Q2 of Phase 71).
+fn joined_result(joined: crate::ctl::Joined) -> Result<(), Box<dyn std::error::Error>> {
     match joined.error {
+        Some(e) if joined.busy => Err(crate::ctl::busy_error(e)),
         Some(e) => Err(e.into()),
         None => Ok(()),
+    }
+}
+
+/// The failure of the start of a joined root for its client: busy when the
+/// start gave up on a busy store (a replay or a commit after it, typed by
+/// `recover_pending`), so the client exits 75 (owner answer Q2).
+fn start_failure(e: &(dyn std::error::Error + 'static)) -> crate::ctl::Failed {
+    crate::ctl::Failed::of(e)
+}
+
+/// The failure of the end of a joined root: an error of the session first
+/// (never busy), then the end result of its stop ([`end_result`], typed
+/// busy when the final unit gave up on a busy store). `None`: a clean end.
+fn end_failure(served: std::io::Result<()>, ended: Result<(), Box<dyn std::error::Error>>) -> Option<crate::ctl::Failed> {
+    match (served, ended) {
+        (Err(e), _) => Some(crate::ctl::Failed::from(e.to_string())),
+        (Ok(()), Err(e)) => Some(crate::ctl::Failed::of(&*e)),
+        (Ok(()), Ok(())) => None,
     }
 }
 
@@ -2652,13 +2743,14 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         let (out, kept) = collect_sink();
         // A start that fails: the lines that it made go with the error, as
         // notes (on stderr), so the client shows what a single mount shows.
-        let failed = |responder: crate::ctl::Responder, e: String| {
+        // A busy start (owner answer Q2) goes to the client as a busy reply.
+        let failed = |responder: crate::ctl::Responder, e: crate::ctl::Failed| {
             let notes = take_lines(&kept).into_iter().map(|l| l.text).collect();
-            responder.answer(Err(e), notes);
+            responder.answer_failed(Err(e), notes);
         };
         let mut args = match self.args_of(root) {
             Ok(a) => a,
-            Err(e) => return failed(responder, e),
+            Err(e) => return failed(responder, e.into()),
         };
         let tag = format!("[{}]", mountpoint.display());
         args.lease.sink = Arc::new(move |line: &str| eprintln!("{tag} {line}"));
@@ -2668,17 +2760,17 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         let started = start_in(&self.app, &self.store, &args, None, HostRole::Joined(host), &out);
         let mut started = match started {
             Ok(s) => s,
-            Err(e) => return failed(responder, e.to_string()),
+            Err(e) => return failed(responder, start_failure(&*e)),
         };
         let (Some(id), Some(key)) = (started.mount_id().map(str::to_owned), started.host_key()) else {
             started.stop();
-            return failed(responder, "the joined root has no entry in the store process".to_owned());
+            return failed(responder, "the joined root has no entry in the store process".to_owned().into());
         };
         let lock = match crate::ctl::take_mount_lock(&self.app, &self.store, &id, &mountpoint) {
             Ok(l) => l,
             Err(e) => {
                 started.stop();
-                return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}"));
+                return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}").into());
             }
         };
         // R1 of Phase 61: the ref link beside the lock, before the answer.
@@ -2698,7 +2790,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             Err(e) => {
                 started.stop();
                 lock.release();
-                return failed(responder, format!("cannot make the stop of the FUSE session: {e}"));
+                return failed(responder, format!("cannot make the stop of the FUSE session: {e}").into());
             }
         };
         // A signal stops the store process (WR-04): this root ends before its
@@ -2706,7 +2798,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         if !host.set_session(key, mountpoint.clone(), stop.clone()) {
             started.stop();
             lock.release();
-            return failed(responder, crate::store_host::ending_text(&self.store));
+            return failed(responder, crate::store_host::ending_text(&self.store).into());
         }
         // One answer for the client: when the mount is made (Linux: the
         // session exists; macOS: the volume appeared), or the error after
@@ -2809,7 +2901,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             watch_stop.stop();
             let _ = h.join();
         }
-        let report = started.stop();
+        let (report, busy) = started.stop_with_busy();
         // The lines of the end, in the order of `run_mount`: the notes of the
         // stop, the line of a removed temp ref, and "SliceFS unmounted." when
         // the session was served; then the error.
@@ -2820,11 +2912,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         if served.is_ok() {
             lines.push(Line { stream: Stream::Out, text: UNMOUNTED_LINE.to_owned() });
         }
-        let error = match (served, report.result()) {
-            (Err(e), _) => Some(e.to_string()),
-            (Ok(()), Err(e)) => Some(e.to_string()),
-            (Ok(()), Ok(())) => None,
-        };
+        let error = end_failure(served, end_result(&report, busy));
         // No answer was given (no session was made, or the client is gone):
         // the answer is the error; no `.end`.
         if let Some(r) = take(&responder) {
@@ -2834,12 +2922,12 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
                 true => crate::store_host::ending_text(&self.store),
                 false => format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount"),
             };
-            return r.answer(Err(error.unwrap_or_else(gone)), notes);
+            return r.answer_failed(Err(error.unwrap_or_else(|| gone().into())), notes);
         }
         // WR-05: the client is gone; nobody reads a `.end`. The end goes to
         // the log of the store process.
         if client_left.load(std::sync::atomic::Ordering::SeqCst) {
-            let how = error.map_or_else(|| "with its final commit".to_owned(), |e| format!("with an error: {e}"));
+            let how = error.map_or_else(|| "with its final commit".to_owned(), |e| format!("with an error: {}", e.text()));
             eprintln!("[{}] the client of the mount at {} (pid {client_pid}) ended; the store process unmounted it, {how}", ts(), mountpoint.display());
             lock.release();
             return;
@@ -2950,6 +3038,36 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
     const S_IFDIR: u32 = 0o040_000;
+
+    /// The text of a final unit that gave up on a busy store (the busy
+    /// record of `SliceFsFilesystem::final_failure`, Plan 71-09).
+    fn busy_end_text() -> String {
+        format!(
+            "the store is busy: it made no progress for 7 s (no pack upload ended); {}; {}",
+            crate::filesystem::FINAL_COMMIT_FAILED,
+            crate::filesystem::LEASE_STAYS
+        )
+    }
+
+    /// Owner answer Q2, D-17 (Plan 71-12): the end of a mount whose final
+    /// unit gave up on a busy store is an error with the text of
+    /// `StopReport::result` and `MetaError::Busy` in its chain (the CLI exits
+    /// 75). With no busy kind the same text has no busy type (exit 1). A
+    /// report with no failed final commit is Ok, also with the busy kind.
+    #[test]
+    fn the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error() {
+        let r = StopReport { temp: None, final_commit_failed: true, failure: Some(busy_end_text()) };
+        let text = r.result().expect_err("a failed final commit is an error").to_string();
+        let busy = end_result(&r, true).expect_err("a busy end is an error");
+        assert!(crate::is_busy_error(&*busy), "the end of a busy give-up has no busy type: {busy:?}");
+        assert_eq!(busy.to_string(), text, "the busy end keeps the text of StopReport::result");
+        let plain = end_result(&r, false).expect_err("a failed final commit is an error");
+        assert!(!crate::is_busy_error(&*plain), "an end with no busy kind must not be busy: {plain:?}");
+        assert_eq!(plain.to_string(), text);
+        let clean = StopReport { temp: None, final_commit_failed: false, failure: None };
+        assert!(end_result(&clean, true).is_ok(), "a clean end is Ok");
+        assert!(end_result(&clean, false).is_ok());
+    }
 
     /// Write a valid seeded store in segment format (new format only).
     fn write_seeded_store_segments(store_dir: &TempDir) {
@@ -4811,6 +4929,7 @@ mod tests {
                 header: opened.header.as_ref(),
                 message: None,
                 stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+                hook: None,
             };
             let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string()));
             drop(cs);
@@ -4876,6 +4995,7 @@ mod tests {
             header: opened.header.as_ref(),
             message: None,
             stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+            hook: None,
         };
         let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
             hook.arm();
@@ -4892,6 +5012,41 @@ mod tests {
         assert!(err.starts_with("commit after replay failed: ") && err.contains(crate::filesystem::LEASE_STAYS), "{err}");
         assert!(!moved, "the head did not move: the write log stays uncovered");
         assert!(lease.is_some(), "a failed commit after a replay must keep the lease of the branch at the drop");
+    }
+
+    /// Owner answer Q2, D-12 (Plan 71-12, a guard): the mount start passes
+    /// the typed error of `recover_pending` on, so a busy replay or a busy
+    /// commit after it reaches the CLI with `MetaError::Busy` in its chain
+    /// (exit 75). A busy start cannot be made in a test (the start opens its
+    /// own writer, whose upload slots no helper can hold), so the rig of
+    /// `a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays`
+    /// fails the commit after the replay with a store error. The error of
+    /// `start` is the `RecoveryFailed` of the recovery, and its source is the
+    /// `MetaError` of the commit: the start did not turn it into text.
+    #[test]
+    fn a_mount_start_keeps_the_typed_error_of_its_recovery() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, true);
+        let app = r4_app(&clock, &hook, &Arc::default());
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let failed = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+            hook.arm();
+            start(&app, &store, &args, None)
+        });
+        let e = match failed {
+            Ok(s) => {
+                r4_end(&clock, s);
+                panic!("a commit after the replay that fails fails the start");
+            }
+            Err(e) => e,
+        };
+        assert_eq!(hook.fired(), 1, "the hook failed one pack write");
+        let recovery = e.downcast_ref::<RecoveryFailed>().unwrap_or_else(|| panic!("the start error is not the typed error of the recovery: {e:?}"));
+        assert!(recovery.text.starts_with("commit after replay failed: "), "{}", recovery.text);
+        let source = std::error::Error::source(recovery).expect("the recovery error has a source");
+        assert!(source.downcast_ref::<slicefs_traits::metadata::MetaError>().is_some(), "the source is not the MetaError of the commit: {source:?}");
     }
 
     /// IN-05 of the #846 review, end to end: the mount start replays the log
@@ -4942,12 +5097,19 @@ mod tests {
     /// open: its create and its write are in the write log, its release is
     /// not.
     fn crash_with_an_open_file(app: &crate::App, store: &Path, bytes: &[u8]) {
+        crash_with_open_files(app, store, &[("open.bin", bytes)]);
+    }
+
+    /// [`crash_with_an_open_file`] with each file of `files` (name, bytes).
+    fn crash_with_open_files(app: &crate::App, store: &Path, files: &[(&str, &[u8])]) {
         let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
         let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-        let handlers::CreateResult::Ok(_, fh, _) = handlers::handle_create(&fs, 1, "open.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
-            panic!("create open.bin")
-        };
-        assert!(matches!(handlers::handle_write(&fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write open.bin");
+        for (name, bytes) in files {
+            let handlers::CreateResult::Ok(_, fh, _) = handlers::handle_create(&fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+                panic!("create {name}")
+            };
+            assert!(matches!(handlers::handle_write(&fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write {name}");
+        }
         fs.meta().flush_wal().unwrap();
         drop(fs);
         drop(log);
@@ -4997,165 +5159,51 @@ mod tests {
         r
     }
 
-    /// #792: the replay of a write log ends with the release of each file
-    /// that the log left open. Here that release meets a busy store: two
-    /// helpers keep both upload slots full for more than `HAND_BACK`. The
-    /// replay thread of the test hands back after `HAND_BACK`, as a request
-    /// with a park does (the production replay has no park and no
-    /// hand-back). The release fails, so the replay fails and the log stays (before #792 the
-    /// replay ignored the error, and the commit of the replay lost the
-    /// bytes). The next start replays the log and reads the file back.
+    /// #792, EVID-03: no byte of a file is lost when its last release in a
+    /// replay meets a busy store. The replay of a write log ends with the
+    /// release of each file that the log left open (`open.bin`, 3000 bytes:
+    /// the release makes the puts). The REL-02 rig holds the disk: two
+    /// helpers keep both upload slots full, and the replay thread hands back
+    /// after `REL02_HAND_BACK` (the production replay has no hand-back). The
+    /// disk is free at the first busy put of the recovery. Since Phase 71
+    /// (D-10) the release waits on the retry while the store makes progress:
+    /// the recovery ends `Ok`, its commit covers the log, and a new start
+    /// reads the file back in full. Before #792 the replay ignored the error
+    /// of the release, and the commit of the replay lost the bytes. A replay
+    /// that gives up keeps the log: see
+    /// `rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log`.
     #[test]
     fn a_busy_store_at_the_last_release_of_a_replay_loses_no_data() {
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        use storage_engine::Clock as _;
-        const HAND_BACK: Duration = Duration::from_millis(100);
-        const STEP: Duration = Duration::from_millis(10);
-        // The disk ends its hold at this time after the start of the
-        // recovery: after the put of the release gave up (one hand-back),
-        // before a put that waits after it gives up.
-        const FREE_AT: Duration = Duration::from_millis(150);
-
-        // No unbounded wait: abort the process if the test does not end.
-        let (dog, dog_rx) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            // real time: watchdog: the real-time bound of a test that hangs
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = dog_rx.recv_timeout(Duration::from_secs(120)) {
-                eprintln!("a_busy_store_at_the_last_release_of_a_replay_loses_no_data: no finish after 120 s");
-                std::process::abort();
-            }
-        });
-
+        let dog = rel02_watchdog("a_busy_store_at_the_last_release_of_a_replay_loses_no_data");
         let clock = storage_engine::ManualClock::new();
         let hook = ReplayHook::new(&clock, Duration::ZERO, false);
-        // Packs of four objects: two parked uploads take both upload slots,
-        // and a put of the replay thread that fills a pack then gives the
-        // busy error after its hand-back (`HAND_BACK`).
-        let tuning = storage_engine::Tuning { pack_objects: 4, ..r4_tuning() };
-        let app = crate::App::builder(crate::Config::default())
-            .clock(clock.clone())
-            .tuning(tuning)
-            .backend(Arc::new(Arc::clone(&hook)))
-            .build()
-            .unwrap();
+        let app = rel02_app(&clock, &hook);
         let (_dir, store) = r4_store(&app);
-        // Less than the smallest chunk: the replayed write only fills the
-        // chunker, and the release at the end of the replay makes the puts.
         let bytes = noise(3000, 7);
         crash_with_an_open_file(&app, &store, &bytes);
 
-        // The steps of `start` up to the recovery of the log.
-        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
-        let opened = check_writable(&app, &store).unwrap();
-        let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
-        let cs = Arc::clone(io.lock().unwrap().store());
-        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
-        assert!(state.pending >= 2, "the log holds the create and the write: {}", state.pending);
-        let opts = crate::mount_target::RecoverOpts {
-            hash: None,
-            wal_config: WalConfig::PerOp,
-            meta_cache_size: NODE_CACHE_BYTES,
-            zstd_level: args.zstd_level,
-            dirty: &args.dirty,
-            header: opened.header.as_ref(),
-            message: None,
-            stall_limit: crate::config::STALL_LIMIT_DEFAULT,
-        };
-
-        // Ends the hold and stops the helpers, also on a panic.
-        struct EndHold<'a>(&'a ReplayHook, &'a AtomicBool);
-        impl Drop for EndHold<'_> {
-            fn drop(&mut self) {
-                self.1.store(true, SeqCst);
-                self.0.hold_writes(false);
-            }
-        }
-        let stop = AtomicBool::new(false);
-        let freed = AtomicBool::new(false);
-        let (recovered, waited) = std::thread::scope(|s| {
-            let _end = EndHold(&hook, &stop);
-            hook.hold_writes(true);
-            // Two helpers put until each one has filled a pack: both uploads
-            // park in the held disk and take the two upload slots.
-            for h in 0..2u64 {
-                let (cs, stop) = (&cs, &stop);
-                s.spawn(move || {
-                    let mut n = 0u64;
-                    while !stop.load(SeqCst) {
-                        // An error is a busy store: the loop looks at `stop`.
-                        let _ = cs.put(&noise(256 << 10, (h << 40) | n));
-                        n += 1;
-                    }
-                });
-            }
-            if !hook.wait_parked(2) {
-                return (Err("the two uploads of the helpers did not park".to_owned()), Duration::ZERO);
-            }
-            clock.drive(STEP, Duration::from_secs(60), || {
-                // The fill and the replay run on this thread, with the short hand-back.
-                let _hand_back = storage_engine::HandBack::enter(Some(HAND_BACK));
-                if let Err(e) = fill_to_the_cap(&cs) {
-                    return (Err(e), Duration::ZERO);
-                }
-                let t = clock.now();
-                let (tracked, is_tracked) = std::sync::mpsc::channel();
-                let (hook, stop, freed, clock) = (&hook, &stop, &freed, &clock);
-                s.spawn(move || {
-                    // The clock does not move while this loop runs its pass.
-                    let _track = clock.track("the slow disk of the busy replay test");
-                    tracked.send(()).unwrap();
-                    while clock.now() < t + FREE_AT && !stop.load(SeqCst) {
-                        clock.sleep(STEP);
-                    }
-                    stop.store(true, SeqCst);
-                    hook.hold_writes(false);
-                    freed.store(true, SeqCst);
-                });
-                is_tracked.recv().expect("the disk thread ended before it was tracked");
-                let r = recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string());
-                let waited = clock.now() - t;
-                while !freed.load(SeqCst) {
-                    clock.sleep(STEP);
-                }
-                (r, waited)
-            })
+        let busy = std::sync::atomic::AtomicBool::new(false);
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            // The free of the disk at the first busy put of the recovery.
+            busy.store(disk.busy_try(disk.slot_waits()), std::sync::atomic::Ordering::SeqCst);
         });
-        drop(log);
-        let closed = clock.drive(STEP, Duration::from_secs(60), || cs.close());
-        drop(cs);
-        drop(io);
-
-        // The next start: it replays a log that stayed, and reads the file.
-        let next = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
-        let (content, ended) = match next {
-            Ok(s) => {
-                let content = try_read_file(&s.fs, "open.bin");
-                (content, r4_end(&clock, s))
-            }
-            Err(e) => (Err(format!("the next start failed: {e}")), false),
-        };
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
         drop(dog);
 
-        eprintln!("recovery under a busy store: {recovered:?}; it ran {waited:?} of the clock; held pack writes {}", hook.held());
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        eprintln!("recovery under a busy store: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending after it {pending:?}; held {}; rig {rig:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
         assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
-        assert!(waited >= HAND_BACK, "no put of the recovery waited its hand-back: the store was not busy for it ({waited:?})");
-        // The busy error came at the release at the end of the replay, and
-        // the replay gave it: else this test does not run the case.
-        assert!(
-            recovered.as_ref().is_err_and(|e| e.contains("write log replay failed") && e.contains("release of inode")),
-            "the recovery must fail at the last release of the replay: {recovered:?}"
-        );
+        assert!(busy.into_inner() && slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the release");
+        assert!(waited >= REL02_HAND_BACK, "no put of the recovery waited its hand-back: the store was not busy for it ({waited:?})");
+        match &content {
+            Ok(got) => assert!(*got == bytes, "open.bin lost its bytes: {} bytes read, {} written; the recovery gave {recovered:?}", got.len(), bytes.len()),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
         assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
         assert!(ended, "the final commit of the next start works");
-        match content {
-            Ok(got) => assert!(
-                got == bytes,
-                "open.bin lost its bytes: {} bytes read, {} written; the recovery under a busy store gave {recovered:?}",
-                got.len(),
-                bytes.len()
-            ),
-            Err(e) => panic!("open.bin does not read: {e}; the recovery under a busy store gave {recovered:?}"),
-        }
+        assert!(recovered.is_ok(), "the release must wait for the busy store and the recovery must end Ok: {recovered:?}");
+        assert_eq!(pending, Ok(0), "the commit of the recovery must cover the log");
     }
 
     /// A writer of the branch `b` commits the file `t.bin` with `old`, then
@@ -5184,17 +5232,81 @@ mod tests {
     /// #847: the replay at the next start opens `t.bin` with `O_TRUNC`, and
     /// the put of the empty manifest page meets a busy store: two helpers
     /// keep both upload slots full, the open packs are at their object cap,
-    /// and no upload ends for the stall limit of the slot wait (1 s; the
-    /// replay has no hand-back). The disk is free at the give-up of that put,
-    /// so the later puts of the replay work. The replay must fail, so the
-    /// log stays. Before #847 it skipped the truncate, wrote the new bytes on
-    /// the old ones, and the commit of the replay kept the old size. The next
-    /// start replays the log and reads the new content.
+    /// and a put gives up at the slot stall (1 s; the replay has no
+    /// hand-back). Since Phase 71 the open waits on the retry while the store
+    /// makes progress (D-10). Here the disk stays held for the whole
+    /// recovery (no progress), so the open gives up at the stall limit of the
+    /// recovery (7 s). A truncate that did not replay must fail the replay,
+    /// so the log stays. Before #847 the replay skipped the truncate, wrote
+    /// the new bytes on the old ones, and the commit of the replay kept the
+    /// old size. The next start, with a free disk, replays the log and reads
+    /// the new content.
     #[test]
     fn a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content() {
+        const STALL: Duration = Duration::from_secs(1);
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let tuning = storage_engine::Tuning { pack_objects: 4, slot_stall: STALL, ..r4_tuning() };
+        let app = crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(tuning)
+            .backend(Arc::new(Arc::clone(&hook)))
+            .build()
+            .unwrap();
+        let (_dir, store) = r4_store(&app);
+        let (old, new) = (noise(64 << 10, 11), noise(3000, 12));
+        crash_with_a_logged_truncate(&app, &store, &clock, &old, &new);
+
+        let run = rel02_run_with(&app, &clock, &hook, &store, STALL_LIMIT, None, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(REL02_EVENT);
+        });
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "t.bin");
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        eprintln!(
+            "recovery with a busy truncate: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending {pending:?}; next start: {}",
+            match &content { Ok(c) => format!("{} bytes, new={}", c.len(), *c == new), Err(e) => e.clone() }
+        );
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery waited the slot stall: the store was not busy for the truncate");
+        // The data first: a replay that drops the truncate ends Ok on a free
+        // store, and its commit keeps the old size and the old tail (#847).
+        match &content {
+            Ok(got) => assert!(*got == new, "t.bin must hold the 3000 new bytes after the truncate: {} bytes read; the recovery gave {recovered:?}", got.len()),
+            Err(e) => panic!("t.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        assert_eq!(pending, Ok(2), "the failed recovery must keep the truncate and the write in the log");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail at the truncate: {recovered:?}") };
+        assert!(e.contains("write log replay failed: write log record 0 (truncate) did not replay: errno 5"), "the error must name the truncate: {e}");
+        assert!(e.contains("made no progress for 7 s") && e.contains("the write log stays as it was"), "the error must name the stall and keep the log: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
+            "the recovery must fail at the stall limit {STALL_LIMIT:?} (within one pause), not at the first busy result: {waited:?}"
+        );
+    }
+
+    /// D-10 check 1 (Phase 71): the rig of the #847 test, but the replay must
+    /// wait. The put of the empty manifest page of the `O_TRUNC` open meets a
+    /// busy store (two helpers keep both upload slots full, the open packs are
+    /// at their object cap, no hand-back) and gives up at the slot stall
+    /// (1 s). The disk is free at that give-up: store progress well before the
+    /// stall limit of the replay (7 s). So the replay tries the open again,
+    /// applies the truncate and the write, and the recovery ends `Ok`. On the
+    /// phase base the #847 rule fails the replay at the first busy result of
+    /// the open (no wait): the log stays, so no byte is lost.
+    #[test]
+    fn replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use storage_engine::Clock as _;
         const STALL: Duration = Duration::from_secs(1);
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
         const STEP: Duration = Duration::from_millis(10);
 
         // No unbounded wait: abort the process if the test does not end.
@@ -5202,7 +5314,7 @@ mod tests {
         std::thread::spawn(move || {
             // real time: watchdog: the real-time bound of a test that hangs
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = dog_rx.recv_timeout(Duration::from_secs(120)) {
-                eprintln!("a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content: no finish after 120 s");
+                eprintln!("replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits: no finish after 120 s");
                 std::process::abort();
             }
         });
@@ -5235,7 +5347,8 @@ mod tests {
             dirty: &args.dirty,
             header: opened.header.as_ref(),
             message: None,
-            stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+            stall_limit: STALL_LIMIT,
+            hook: None,
         };
 
         // Ends the hold and stops the helpers, also on a panic.
@@ -5279,16 +5392,13 @@ mod tests {
             let slot_waits = cs.busy_counters().snapshot().slot_wait;
             // The disk is free at an event: the put of the truncate gave up
             // (it counts one slot wait). The thread is a tracked loop of the
-            // clock: it looks at the count at each step, and the clock does
-            // not move while it frees the disk and waits for the held
-            // uploads to end. So each later put of the replay (the release
-            // at its end) finds a free slot (WR-04 of the #846 review: with
-            // the #847 fix undone, the replay then ends Ok, and the next
-            // start reads the old bytes). The end of the scope joins it.
+            // clock (as in the #847 test): the clock does not move while it
+            // frees the disk and waits for the held uploads to end, so the
+            // replay tries the open again on a store with free slots.
             let (hook, stop, cs, clock, freed) = (&hook, &stop, &cs, &clock, &freed);
             let (tracked_tx, tracked) = std::sync::mpsc::channel();
             s.spawn(move || {
-                let _track = clock.track("the free of the disk at the give-up of the truncate");
+                let _track = clock.track("the free of the disk at the give-up of the busy truncate");
                 tracked_tx.send(()).ok();
                 let start = clock.now();
                 while cs.busy_counters().snapshot().slot_wait == slot_waits && clock.now() - start < Duration::from_secs(60) {
@@ -5311,7 +5421,6 @@ mod tests {
                 let r = recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string());
                 (r, cs.busy_counters().snapshot().slot_wait - slot_waits)
             });
-            // A recovery that failed at the truncate ends before the free.
             clock.advance_until(STEP, Duration::from_secs(60), || freed.load(SeqCst));
             got
         });
@@ -5320,7 +5429,7 @@ mod tests {
         drop(cs);
         drop(io);
 
-        // The next start: it replays a log that stayed, and reads the file.
+        // The next start: it reads the file (a log that stayed replays first).
         let next = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
         let (content, ended) = match next {
             Ok(s) => {
@@ -5332,25 +5441,925 @@ mod tests {
         drop(dog);
 
         eprintln!(
-            "recovery with a busy truncate: {recovered:?}; slot waits {counted}; next start: {}",
+            "recovery with a busy truncate and a stall limit of {STALL_LIMIT:?}: {recovered:?}; slot waits {counted}; next start: {}",
             match &content { Ok(c) => format!("{} bytes, new={}", c.len(), *c == new), Err(e) => e.clone() }
         );
+        // The rig: the store was busy for the truncate of the recovery.
         assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
-        assert!(counted >= 1, "no put of the recovery waited the stall limit: the store was not busy for the truncate");
-        // The data first: a replay that drops the truncate ends Ok here (the
-        // store is free for the release), and its commit keeps the old size
-        // and the old tail (#847).
+        assert!(counted >= 1, "no put of the recovery waited the slot stall: the store was not busy for the truncate");
+        // The data: the new content, no old byte after it.
         match &content {
             Ok(got) => assert!(*got == new, "t.bin must hold the 3000 new bytes after the truncate: {} bytes read; the recovery gave {recovered:?}", got.len()),
             Err(e) => panic!("t.bin does not read: {e}; the recovery gave {recovered:?}"),
         }
-        assert!(
-            recovered.as_ref().is_err_and(|e| e.contains("write log replay failed: write log record 0 (truncate) did not replay: errno 5")
-                && e.contains("the write log stays as it was")),
-            "the recovery must fail at the truncate of the replay, with the errno: {recovered:?}"
-        );
         assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
         assert!(ended, "the final commit of the next start works");
+        // The behaviour of Phase 71: the busy open waited while the store
+        // made progress, and the recovery ended Ok.
+        assert!(recovered.is_ok(), "the recovery must wait for the busy truncate and end Ok: {recovered:?}");
+    }
+
+    // ── REL-02: a replay on a busy store waits (Phase 71, D-10 to D-13) ──
+
+    /// The hand-back of the replay thread of the REL-02 rig (as in the #793
+    /// test): a put that finds no slot gives the busy result after it.
+    const REL02_HAND_BACK: Duration = Duration::from_millis(100);
+    /// The step of the clock in the REL-02 rig.
+    const REL02_STEP: Duration = Duration::from_millis(10);
+    /// The most clock time of one wait of a disk script for an event.
+    const REL02_EVENT: Duration = Duration::from_secs(60);
+
+    /// What a disk script of the REL-02 rig can see and do. The script runs
+    /// on a tracked loop of the clock: the clock does not move while it
+    /// runs its pass.
+    struct Rel02Disk<'a> {
+        clock: &'a storage_engine::ManualClock,
+        hook: &'a ReplayHook,
+        cs: &'a chunk_store::ChunkStore,
+        /// The clock time at the start of the recovery.
+        start: Duration,
+        /// Set when `recover_pending` returned.
+        returned: &'a std::sync::atomic::AtomicBool,
+    }
+
+    impl Rel02Disk<'_> {
+        /// The puts of the store that ended busy at a slot wait (a give-up
+        /// of a hand-back or of the slot stall).
+        fn slot_waits(&self) -> u64 {
+            self.cs.busy_counters().snapshot().slot_wait
+        }
+
+        fn returned(&self) -> bool {
+            self.returned.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Sleep on the clock until `at` after the start of the recovery.
+        /// False when the recovery returned before that time.
+        fn sleep_until(&self, at: Duration) -> bool {
+            use storage_engine::Clock as _;
+            while self.clock.now() < self.start + at {
+                if self.returned() {
+                    return false;
+                }
+                self.clock.sleep(REL02_STEP);
+            }
+            !self.returned()
+        }
+
+        /// Wait on the clock until a put of the store ends busy after the
+        /// count `seen` of [`Self::slot_waits`]. The recovery then goes to a
+        /// pause (or returns). False when no busy put came before the
+        /// recovery returned, or for `REL02_EVENT`.
+        fn busy_try(&self, seen: u64) -> bool {
+            use storage_engine::Clock as _;
+            let from = self.clock.now();
+            loop {
+                if self.slot_waits() != seen {
+                    return true;
+                }
+                if self.returned() || self.clock.now() - from >= REL02_EVENT {
+                    return false;
+                }
+                self.clock.sleep(REL02_STEP);
+            }
+        }
+
+        /// One round of store progress (the model is `upload_round` of
+        /// `store_busy_tests.rs`): the held pack writes go on until an upload
+        /// ends, then the disk holds again, the helpers fill both upload
+        /// slots again and the open packs are at their object cap again. Call
+        /// it only while the recovery sleeps in a pause (after `busy_try`).
+        fn round(&self) -> Result<(), String> {
+            let before = self.cs.progress();
+            self.hook.hold_writes(false);
+            let t = std::time::Instant::now();
+            while self.cs.progress() == before {
+                if t.elapsed() >= HOLD_CAP {
+                    return Err("no held upload ended in a round".to_owned());
+                }
+                // real time: event poll: the upload ends of the store (no event)
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.hook.hold_writes(true);
+            if !self.hook.wait_parked(2) {
+                return Err("the helpers did not fill both upload slots again".to_owned());
+            }
+            let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+            fill_to_the_cap(self.cs)
+        }
+    }
+
+    /// What a run of the REL-02 rig saw.
+    struct Rel02Run {
+        /// The result of `recover_pending` (its line, or its error).
+        recovered: Result<String, String>,
+        /// The clock time from the start of the recovery to its return.
+        waited: Duration,
+        /// The puts that ended busy at a slot wait during the recovery.
+        slot_waits: u64,
+        /// A failure of the rig (not of the code under test).
+        rig: Option<String>,
+        /// The close of the chunk store after the recovery.
+        closed: Result<(), String>,
+        /// The records of the log that no commit covers, after the recovery.
+        pending: Result<usize, String>,
+        /// The type of the error of the recovery, read before its text.
+        typed: Typed,
+    }
+
+    /// What the chain of an error holds (owner answer Q2): `crate::is_busy_error`
+    /// (the CLI exits 75 when it is true) and the stall of the first
+    /// `MetaError::Busy` in the `source()` chain (`None`: no such error).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct Typed {
+        busy: bool,
+        meta_busy: Option<Option<Duration>>,
+    }
+
+    /// The [`Typed`] of the error `e`.
+    fn typed_of(e: &(dyn std::error::Error + 'static)) -> Typed {
+        let mut meta_busy = None;
+        let mut next = Some(e);
+        while let Some(e) = next {
+            if let Some(slicefs_traits::metadata::MetaError::Busy { stall, .. }) = e.downcast_ref::<slicefs_traits::metadata::MetaError>() {
+                meta_busy = Some(*stall);
+                break;
+            }
+            next = e.source();
+        }
+        Typed { busy: crate::is_busy_error(e), meta_busy }
+    }
+
+    /// The #793 rig for the REL-02 tests: the log of branch `b` of `store`
+    /// is in place. Two helpers keep both upload slots full in the held disk
+    /// of `hook`, the open packs are at their object cap, and the recovery
+    /// (`recover_pending` with the stall limit `stall_limit`) runs in a
+    /// `HandBack` scope of `REL02_HAND_BACK`: a put gives the busy result
+    /// before the engine stall (production replay has no hand-back, research
+    /// P11). `script` runs on a tracked loop of the clock from the start of
+    /// the recovery. After `script` returns, the disk is free: the helpers
+    /// stop, the hold ends, and the helpers end.
+    fn rel02_run(
+        app: &crate::App,
+        clock: &Arc<storage_engine::ManualClock>,
+        hook: &Arc<ReplayHook>,
+        store: &Path,
+        stall_limit: Duration,
+        script: impl FnOnce(&Rel02Disk<'_>) + Send,
+    ) -> Rel02Run {
+        rel02_run_with(app, clock, hook, store, stall_limit, Some(REL02_HAND_BACK), script)
+    }
+
+    /// [`rel02_run`] with the hand-back `hand_back` of the replay thread
+    /// (`None`: no hand-back, as the production replay; a put then gives
+    /// the busy result at the slot stall of the store).
+    fn rel02_run_with(
+        app: &crate::App,
+        clock: &Arc<storage_engine::ManualClock>,
+        hook: &Arc<ReplayHook>,
+        store: &Path,
+        stall_limit: Duration,
+        hand_back: Option<Duration>,
+        script: impl FnOnce(&Rel02Disk<'_>) + Send,
+    ) -> Rel02Run {
+        rel02_run_full(app, clock, hook, store, stall_limit, hand_back, true, script)
+    }
+
+    /// [`rel02_run_with`] that closes the chunk store after the recovery
+    /// only with `close`. With no close the store is dropped: a recovery
+    /// that failed keeps the lease of the branch at the drop (#849), and a
+    /// test can see it.
+    #[allow(clippy::too_many_arguments, reason = "the rig of rel02_run_with and one switch")]
+    fn rel02_run_full(
+        app: &crate::App,
+        clock: &Arc<storage_engine::ManualClock>,
+        hook: &Arc<ReplayHook>,
+        store: &Path,
+        stall_limit: Duration,
+        hand_back: Option<Duration>,
+        close: bool,
+        script: impl FnOnce(&Rel02Disk<'_>) + Send,
+    ) -> Rel02Run {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use storage_engine::Clock as _;
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let opened = check_writable(app, store).unwrap();
+        let (io, log) = open_branch_io(app, store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert!(state.pending >= 1, "the log holds the records of the test: {}", state.pending);
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: WalConfig::PerOp,
+            meta_cache_size: NODE_CACHE_BYTES,
+            zstd_level: args.zstd_level,
+            dirty: &args.dirty,
+            header: opened.header.as_ref(),
+            message: None,
+            stall_limit,
+            hook: None,
+        };
+
+        // Ends the hold and stops the helpers, also on a panic.
+        struct EndHold<'a>(&'a ReplayHook, &'a AtomicBool);
+        impl Drop for EndHold<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, SeqCst);
+                self.0.hold_writes(false);
+            }
+        }
+        // Counts down when a helper ends.
+        struct Alive<'a>(&'a AtomicUsize);
+        impl Drop for Alive<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let (stop, freed, returned) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
+        let alive = AtomicUsize::new(2);
+        let mut run = Rel02Run {
+            recovered: Err("the recovery did not run".to_owned()),
+            waited: Duration::ZERO,
+            slot_waits: 0,
+            rig: None,
+            closed: Ok(()),
+            pending: Err("the recovery did not run".to_owned()),
+            typed: Typed::default(),
+        };
+        std::thread::scope(|s| {
+            let _end = EndHold(hook, &stop);
+            hook.hold_writes(true);
+            // Two helpers put until each one has filled a pack: both uploads
+            // park in the held disk and take the two upload slots.
+            for h in 0..2u64 {
+                let (cs, stop, alive) = (&cs, &stop, &alive);
+                s.spawn(move || {
+                    let _alive = Alive(alive);
+                    // A short hand-back: a put of a helper that finds no slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | n));
+                        n += 1;
+                    }
+                });
+            }
+            if !hook.wait_parked(2) {
+                run.rig = Some("the two uploads of the helpers did not park".to_owned());
+                return;
+            }
+            let (hook, cs, clock, stop, freed, returned, alive) = (&**hook, &cs, &**clock, &stop, &freed, &returned, &alive);
+            let (recovered, typed, waited, slot_waits, rig) = clock.drive(REL02_STEP, Duration::from_secs(600), || {
+                // The fill and the recovery run on this thread, with the
+                // hand-back of the test. The fill is rig work: its busy put
+                // hands back, so it is no give-up of the store (plan 71-18:
+                // after a give-up with no progress since, a later wait ends
+                // at once, and the recovery would start in that state).
+                let filled = {
+                    let _fill = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    fill_to_the_cap(cs)
+                };
+                let _hand_back = storage_engine::HandBack::enter(hand_back);
+                if let Err(e) = filled {
+                    freed.store(true, SeqCst);
+                    return (Err("the recovery did not run".to_owned()), Typed::default(), Duration::ZERO, 0, Some(e));
+                }
+                // After the fill: its hand-backs count on `slot_wait` too.
+                let slot_waits = cs.busy_counters().snapshot().slot_wait;
+                let t = clock.now();
+                let (tracked_tx, tracked) = std::sync::mpsc::channel();
+                s.spawn(move || {
+                    let _track = clock.track("the disk script of a REL-02 test");
+                    tracked_tx.send(()).ok();
+                    script(&Rel02Disk { clock, hook, cs, start: t, returned });
+                    // The free of the disk. Still a tracked loop: the clock
+                    // does not move until the helpers have ended (each one
+                    // ends after its upload has ended) and `freed` is set.
+                    stop.store(true, SeqCst);
+                    hook.hold_writes(false);
+                    let t = std::time::Instant::now();
+                    while alive.load(SeqCst) > 0 && t.elapsed() < HOLD_CAP {
+                        // real time: event poll: the end of the helpers (no event)
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    freed.store(true, SeqCst);
+                });
+                // real time: watchdog: the script has its track before the clock moves
+                tracked.recv_timeout(Duration::from_secs(60)).expect("the disk script is tracked");
+                let r = recover_pending(store, &io, &log, &state, &opts).map(|r| r.line);
+                let typed = r.as_ref().err().map(|e| typed_of(&**e)).unwrap_or_default();
+                let r = r.map_err(|e| e.to_string());
+                let waited = clock.now() - t;
+                let counted = cs.busy_counters().snapshot().slot_wait - slot_waits;
+                returned.store(true, SeqCst);
+                while !freed.load(SeqCst) {
+                    clock.sleep(REL02_STEP);
+                }
+                (r, typed, waited, counted, None)
+            });
+            run.recovered = recovered;
+            run.typed = typed;
+            run.waited = waited;
+            run.slot_waits = slot_waits;
+            run.rig = rig;
+        });
+        run.pending = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).map(|s| s.pending).map_err(|e| e.to_string());
+        drop(log);
+        if close {
+            run.closed = clock.drive(REL02_STEP, Duration::from_secs(60), || cs.close()).map_err(|e| e.to_string());
+        }
+        drop(cs);
+        drop(io);
+        run
+    }
+
+    /// What [`rel02_read_back`] saw: the bytes of the file, its inode, and
+    /// whether the final commit of the start worked.
+    type Rel02ReadBack = (Result<Vec<u8>, String>, Option<u64>, bool);
+
+    /// A new start of branch `b` with `app` (a log that stayed replays
+    /// first): the bytes of the file `name`, its inode, and whether the final
+    /// commit of the start worked.
+    fn rel02_read_back(app: &crate::App, clock: &Arc<storage_engine::ManualClock>, store: &Path, name: &str) -> Rel02ReadBack {
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(app, store, &args, None)) {
+            Ok(s) => {
+                let ino = match handlers::handle_lookup(&s.fs, 1, name) {
+                    EntryResult::Ok(ino, _) => Some(ino),
+                    _ => None,
+                };
+                let content = try_read_file(&s.fs, name);
+                (content, ino, r4_end(clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), None, false),
+        }
+    }
+
+    /// The `App` of the REL-02 rig: packs of four objects (two parked uploads
+    /// take both upload slots) on `clock`, with the backend `hook`.
+    fn rel02_app(clock: &Arc<storage_engine::ManualClock>, hook: &Arc<ReplayHook>) -> crate::App {
+        let tuning = storage_engine::Tuning { pack_objects: 4, ..r4_tuning() };
+        crate::App::builder(crate::Config::default()).clock(clock.clone()).tuning(tuning).backend(Arc::new(Arc::clone(hook))).build().unwrap()
+    }
+
+    /// No unbounded wait: abort the process if the test `name` does not end
+    /// before the returned sender drops.
+    fn rel02_watchdog(name: &'static str) -> std::sync::mpsc::Sender<()> {
+        let (dog, dog_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // real time: watchdog: the real-time bound of a test that hangs
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = dog_rx.recv_timeout(Duration::from_secs(120)) {
+                eprintln!("{name}: no finish after 120 s");
+                std::process::abort();
+            }
+        });
+        dog
+    }
+
+    /// A writer of the branch `b` commits the file `s.bin` with `old`, then
+    /// logs a size change of it to `size` (the record of a `setattr`), syncs
+    /// the log and crashes. The record goes in with `log_op`, as the request
+    /// logs it: a live size change would store the new tail chunk, and the
+    /// test needs that chunk to be new at the replay.
+    fn crash_with_a_logged_size_change(app: &crate::App, store: &Path, clock: &storage_engine::ManualClock, old: &[u8], size: u64) {
+        use crate::oplog::{Op, Record};
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&fs, 1, "s.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create s.bin")
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, old), handlers::WriteResult::Ok(_)), "write s.bin");
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok), "release s.bin");
+        clock.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit of s.bin");
+        let op = Op::Setattr { ino, mode: None, uid: None, gid: None, size: Some(size), atime: None, mtime: None };
+        fs.meta().log_op(Record { time: (1_700_000_000, 0), op }.encode());
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+    }
+
+    /// D-10 check 2: the replay of a size change (`setattr` with a size)
+    /// puts the new tail chunk, so it can meet a busy store. The disk is held
+    /// past one hand-back and is free 59 s later (store progress, under the
+    /// stall limit of 60 s). The replay must wait and end `Ok`, and the file
+    /// must read as the first 3000 bytes. On the phase base the first busy
+    /// result fails the replay (`(setattr) did not replay`); the log stays.
+    #[test]
+    fn a_busy_setattr_size_in_a_replay_waits() {
+        const FREE_AT: Duration = Duration::from_secs(59);
+        let dog = rel02_watchdog("a_busy_setattr_size_in_a_replay_waits");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let old = noise(8000, 21);
+        crash_with_a_logged_size_change(&app, &store, &clock, &old, 3000);
+
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            disk.sleep_until(FREE_AT);
+        });
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "s.bin");
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, .. } = run;
+        eprintln!("busy setattr: {recovered:?} after {waited:?}; slot waits {slot_waits}; held {}; rig {rig:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the size change");
+        match &content {
+            Ok(got) => assert!(got[..] == old[..3000], "s.bin must hold the first 3000 bytes: {} bytes read; the recovery gave {recovered:?}", got.len()),
+            Err(e) => panic!("s.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        assert!(recovered.is_ok(), "the recovery must wait for the busy size change and end Ok: {recovered:?}");
+        assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
+    }
+
+    /// D-10 (`Op::Write`): the replay of a write of 256 KiB of noise to a new
+    /// file streams its chunks to the store during the record, so the
+    /// `Write` arm meets the busy store before the release at the end of the
+    /// log. The disk is held past one hand-back and is free 6 s later (store
+    /// progress under the stall limit of the recovery, 7 s here). The small
+    /// write and the short limit keep the work of the test small: with 4 MiB
+    /// and 60 s (57 tries) it passed the 120 s real-time bound of its
+    /// watchdog in a parallel suite run. A busy write applied nothing, so the replay
+    /// tries it again: the recovery must end `Ok` after the free, and the
+    /// file must read back in full. Before Plan 71-07 the first busy result
+    /// of the write failed the replay (`(write) did not replay`); the log
+    /// stayed.
+    #[test]
+    fn a_busy_write_in_a_replay_is_tried_again() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        const FREE_AT: Duration = Duration::from_secs(6);
+        let dog = rel02_watchdog("a_busy_write_in_a_replay_is_tried_again");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(256 << 10, 25);
+        crash_with_an_open_file(&app, &store, &bytes);
+
+        let run = rel02_run(&app, &clock, &hook, &store, STALL_LIMIT, |disk| {
+            disk.sleep_until(FREE_AT);
+        });
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        eprintln!("busy write: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending {pending:?}; held {}; rig {rig:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the write");
+        match &content {
+            Ok(got) => assert!(*got == bytes, "open.bin lost its bytes: {} bytes read, {} written; the recovery gave {recovered:?}", got.len(), bytes.len()),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        assert!(recovered.is_ok(), "the recovery must wait for the busy write and end Ok: {recovered:?}");
+        assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
+        assert_eq!(pending, Ok(0), "the commit of the recovery must cover the log");
+    }
+
+    /// A writer of the branch `b` logs the create of the symbolic link `l`
+    /// in the root to `target` (the record of a `symlink`, with a free inode
+    /// number), syncs the log and crashes. The record goes in with `log_op`:
+    /// a live symlink would store the target, and the test needs the target
+    /// to be new at the replay.
+    fn crash_with_a_logged_symlink(app: &crate::App, store: &Path, target: &str) {
+        use crate::oplog::{Op, Record};
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        let op = Op::Symlink { parent: 1, name: "l".into(), target: target.into(), uid: 501, gid: 20, ino: 1000 };
+        fs.meta().log_op(Record { time: (1_700_000_000, 0), op }.encode());
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+    }
+
+    /// D-10 (`Op::Symlink`): the replay of a symlink stores its target like
+    /// file content (a content chunk and a manifest page, before the entry:
+    /// #830), so it can meet a busy store. The disk is held past one
+    /// hand-back and is free 59 s later (store progress under the stall
+    /// limit of 60 s). A busy try made no entry, so the replay tries it
+    /// again: the recovery must end `Ok` after the free, and a new start
+    /// must read the target. Before Plan 71-07 the first busy result of the
+    /// symlink failed the replay (`(symlink) did not replay`); the log
+    /// stayed.
+    #[test]
+    fn a_busy_symlink_in_a_replay_is_tried_again() {
+        const FREE_AT: Duration = Duration::from_secs(59);
+        const TARGET: &str = "the/target/of/the/busy/symlink/of/the/replay";
+        let dog = rel02_watchdog("a_busy_symlink_in_a_replay_is_tried_again");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_logged_symlink(&app, &store, TARGET);
+
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            disk.sleep_until(FREE_AT);
+        });
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let (link, ended) = match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)) {
+            Ok(s) => {
+                let link = match handlers::handle_lookup(&s.fs, 1, "l") {
+                    EntryResult::Ok(ino, _) => match handlers::handle_readlink(&s.fs, ino) {
+                        DataResult::Ok(t) => Ok(t),
+                        DataResult::Error(e) => Err(format!("readlink l: errno {e}")),
+                    },
+                    EntryResult::Error(e) => Err(format!("lookup l: errno {e}")),
+                };
+                (link, r4_end(&clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        };
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        eprintln!("busy symlink: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending {pending:?}; held {}; rig {rig:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the symlink");
+        assert_eq!(link, Ok(TARGET.as_bytes().to_vec()), "a new start must read the target of l; the recovery gave {recovered:?}");
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        assert!(recovered.is_ok(), "the recovery must wait for the busy symlink and end Ok: {recovered:?}");
+        assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
+        assert_eq!(pending, Ok(0), "the commit of the recovery must cover the log");
+    }
+
+    /// REL-02 (D-12): a replay on a busy store waits while the store makes
+    /// progress. The file of the log (20000 bytes) must be put by the replay.
+    /// A script gives one round of store progress every `ROUND` for five
+    /// rounds (each in a pause of the recovery, with both slots full again
+    /// before its next try), then frees the disk. `ROUND` is 58 s: a round
+    /// comes at most one pause and one hand-back after its time, so the
+    /// progress of the store is never 60 s (the stall limit) apart. The
+    /// recovery must end `Ok` after the free (6 x 58 s, more than 5 x 59 s
+    /// of the plan), and the file must read back in full. On the phase base
+    /// the first busy result fails the replay.
+    #[test]
+    fn rel02_a_replay_waits_on_a_busy_store_through_five_rounds() {
+        const ROUND: Duration = Duration::from_secs(58);
+        const ROUNDS: u32 = 5;
+        const FREE_AT: Duration = Duration::from_secs(58 * 6);
+        let dog = rel02_watchdog("rel02_a_replay_waits_on_a_busy_store_through_five_rounds");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(20000, 22);
+        crash_with_an_open_file(&app, &store, &bytes);
+
+        let rounds = std::sync::atomic::AtomicU32::new(0);
+        let round_error = Mutex::new(None::<String>);
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            for k in 1..=ROUNDS {
+                if !disk.sleep_until(ROUND * k) || !disk.busy_try(disk.slot_waits()) {
+                    return;
+                }
+                if let Err(e) = disk.round() {
+                    *round_error.lock().unwrap() = Some(e);
+                    return;
+                }
+                rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            disk.sleep_until(FREE_AT);
+        });
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, .. } = run;
+        let rounds = rounds.into_inner();
+        let round_error = round_error.into_inner().unwrap();
+        eprintln!("busy replay with rounds: {recovered:?} after {waited:?}; rounds {rounds}; slot waits {slot_waits}; held {}; rig {rig:?} {round_error:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert_eq!(round_error, None, "a round of the disk script failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
+        match &content {
+            Ok(got) => assert!(*got == bytes, "open.bin lost its bytes: {} bytes read, {} written; the recovery gave {recovered:?}", got.len(), bytes.len()),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        assert!(recovered.is_ok(), "the recovery must wait while the store makes progress and end Ok: {recovered:?}");
+        assert_eq!(rounds, ROUNDS, "the recovery did not wait through all the rounds");
+        assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
+    }
+
+    /// The rig of the two stall tests (REL-02 D-11, WR-05 D-13): the log has
+    /// `open.bin` (3000 bytes, so the release at the end of the replay makes
+    /// the puts), the disk stays held with no progress until the recovery
+    /// returns, and the recovery has the stall limit `stall_limit`. Returns
+    /// the run, the bytes, and what a new start with a free store reads.
+    fn rel02_stall_run(name: &'static str, stall_limit: Duration) -> (Rel02Run, Vec<u8>, Rel02ReadBack, usize) {
+        let dog = rel02_watchdog(name);
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(3000, 23);
+        crash_with_an_open_file(&app, &store, &bytes);
+        let run = rel02_run(&app, &clock, &hook, &store, stall_limit, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(REL02_EVENT);
+        });
+        let next = rel02_read_back(&app, &clock, &store, "open.bin");
+        drop(dog);
+        (run, bytes, next, hook.held())
+    }
+
+    /// REL-02 (D-11): with no store progress the replay fails at the stall
+    /// limit (7 s here), not at the first busy result. The error names the
+    /// inode and the reason, and the first run marks nothing as replayed: a
+    /// new start with a free store reads the file back in full. On the phase
+    /// base the error comes at about one hand-back, with the text "did not
+    /// replay: errno 5".
+    #[test]
+    fn rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let (run, bytes, (content, ino, ended), held) = rel02_stall_run("rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log", STALL_LIMIT);
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        // The create and the write of `open.bin`: no commit covers them.
+        assert_eq!(pending, Ok(2), "the failed recovery must keep the whole log");
+        eprintln!("busy replay with no progress: {recovered:?} after {waited:?}; slot waits {slot_waits}; held {held}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(held >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
+        match &content {
+            Ok(got) => assert!(*got == bytes, "open.bin lost its bytes: {} bytes read, {} written; the recovery gave {recovered:?}", got.len(), bytes.len()),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        let ino = ino.expect("the inode of open.bin");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
+        assert!(e.contains(&format!("inode {ino}")), "the error must name the inode {ino}: {e}");
+        assert!(e.contains("made no progress for"), "the error must name the stall: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
+            "the recovery must fail at the stall limit {STALL_LIMIT:?} (within one pause): it failed after {waited:?}"
+        );
+    }
+
+    /// REL-02 (D-11, D-12): the log leaves two files open, so the end of
+    /// the replay releases two handles. With no store progress the first
+    /// release gives up at the stall limit (7 s here). The replay fails
+    /// then: the other handle is only detached, so the recovery fails at one
+    /// stall limit, not at one for each handle. A new start with a free
+    /// store reads both files back in full.
+    #[test]
+    fn rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let (a, b) = (noise(3000, 26), noise(3000, 27));
+        crash_with_open_files(&app, &store, &[("a.bin", &a), ("b.bin", &b)]);
+        let run = rel02_run(&app, &clock, &hook, &store, STALL_LIMIT, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(4 * STALL_LIMIT);
+        });
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let (content, ended) = match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)) {
+            Ok(s) => {
+                let content = (try_read_file(&s.fs, "a.bin"), try_read_file(&s.fs, "b.bin"));
+                (content, r4_end(&clock, s))
+            }
+            Err(e) => ((Err(format!("the next start failed: {e}")), Err(String::new())), false),
+        };
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        eprintln!("busy replay of two open files: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending {pending:?}; held {}; rig {rig:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
+        assert_eq!(pending, Ok(4), "the failed recovery must keep the whole log (two creates, two writes)");
+        assert_eq!(content, (Ok(a), Ok(b)), "a new start must read both files in full; the recovery gave {recovered:?}");
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
+        assert!(e.contains("made no progress for 7 s"), "the error must name the stall: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
+            "the recovery must fail at one stall limit {STALL_LIMIT:?} (within one pause), not one for each handle: it failed after {waited:?}"
+        );
+    }
+
+    /// D-11 (M10), the rule of `replay_log` itself: a replay that gives up
+    /// at the end of the log (the release of `open.bin` meets a busy store
+    /// with no progress for the stall limit, 2 s here) marks nothing as
+    /// replayed (`note_replayed`). So a commit of the same file system after
+    /// the free of the store does not cover the log: both records stay. The
+    /// mount never makes that commit (`recover_pending` returns the error
+    /// and drops the file system: a commit would also put the half replay in
+    /// the head, and the next start could not replay the create again), so
+    /// only this test sees the mark. The busy store is the REL-02 rig: two
+    /// helpers keep both upload slots full in the held disk, and the replay
+    /// thread hands back after `REL02_HAND_BACK`.
+    #[test]
+    fn a_failed_replay_marks_nothing_as_replayed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use storage_engine::Clock as _;
+        const STALL_LIMIT: Duration = Duration::from_secs(2);
+        let dog = rel02_watchdog("a_failed_replay_marks_nothing_as_replayed");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_an_open_file(&app, &store, &noise(3000, 28));
+
+        // The steps of `recover_pending` up to the replay.
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let opened = check_writable(&app, &store).unwrap();
+        let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert_eq!(state.pending, 2, "the log holds the create and the write");
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: WalConfig::PerOp,
+            meta_cache_size: NODE_CACHE_BYTES,
+            zstd_level: args.zstd_level,
+            dirty: &args.dirty,
+            header: opened.header.as_ref(),
+            message: None,
+            stall_limit: STALL_LIMIT,
+            hook: None,
+        };
+        let meta = open_meta(&store, &io, &log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None).unwrap();
+        let fs = recovery_fs(meta, &io, &store, &opts);
+
+        // Ends the hold and stops the helpers, also on a panic.
+        struct EndHold<'a>(&'a ReplayHook, &'a AtomicBool);
+        impl Drop for EndHold<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, SeqCst);
+                self.0.hold_writes(false);
+            }
+        }
+        let (stop, alive) = (AtomicBool::new(false), AtomicUsize::new(2));
+        let replayed = std::thread::scope(|s| {
+            let _end = EndHold(&hook, &stop);
+            hook.hold_writes(true);
+            for h in 0..2u64 {
+                let (cs, stop, alive) = (&cs, &stop, &alive);
+                s.spawn(move || {
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | n));
+                        n += 1;
+                    }
+                    alive.fetch_sub(1, SeqCst);
+                });
+            }
+            assert!(hook.wait_parked(2), "the two uploads of the helpers did not park");
+            clock.drive(REL02_STEP, Duration::from_secs(60), || {
+                let r = {
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    fill_to_the_cap(&cs).map(|()| crate::oplog::replay_log(&fs, &log))
+                };
+                // The free of the disk, on a tracked thread: the clock does
+                // not move until the helpers have ended (each one ends after
+                // its upload ended in real time), as in `rel02_run`.
+                std::thread::scope(|f| {
+                    f.spawn(|| {
+                        let _track = clock.track("the free of the disk of the M10 test");
+                        stop.store(true, SeqCst);
+                        hook.hold_writes(false);
+                        let t = std::time::Instant::now();
+                        while alive.load(SeqCst) > 0 && t.elapsed() < HOLD_CAP {
+                            // real time: event poll: the end of the helpers (no event)
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                });
+                r
+            })
+        });
+        let replayed = replayed.expect("the fill of the open packs");
+        let Err(e) = &replayed else { panic!("the replay must give up at the release: {replayed:?}") };
+        assert!(e.starts_with("the release of inode ") && e.contains("made no progress for 2 s"), "the give-up of the release: {e}");
+        let committed = clock.drive(REL02_STEP, Duration::from_secs(60), || fs.meta().begin_commit_with(None).and_then(|p| fs.meta().finish_commit_outcome(p)));
+        assert!(committed.is_ok(), "the commit after the failed replay: {committed:?}");
+        let pending = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap().pending;
+        let _ = fs.meta().shutdown_wal();
+        drop(fs);
+        drop(log);
+        assert!(clock.drive(REL02_STEP, Duration::from_secs(60), || cs.close()).is_ok(), "the chunk store closes");
+        drop(cs);
+        drop(io);
+        drop(dog);
+        assert_eq!(pending, 2, "a failed replay must mark nothing as replayed: a commit after it covered the log");
+    }
+
+    /// REL-02 (D-12, pitfall 5): a stop ends the replay at once and keeps
+    /// the log. The disk is held. In the first pause of the recovery (after
+    /// its first busy put) the script sets the process part of the stop flag
+    /// of the `App` (the path of a first stop signal; it reaches the store of
+    /// the recovery file system). The recovery must fail with the stop text
+    /// and with no clock move after the stop. The process part never resets,
+    /// so a new `App` on the same clock, backend and folder reads the file
+    /// back in full. On the phase base the text differs, and the error comes
+    /// before any pause.
+    #[test]
+    fn rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log() {
+        use storage_engine::Clock as _;
+        let dog = rel02_watchdog("rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(3000, 24);
+        crash_with_an_open_file(&app, &store, &bytes);
+
+        // (set before the stop, set after it, the clock at the stop)
+        let seen = Mutex::new(None::<(bool, bool, Duration)>);
+        // The recovery returned while the script still held the clock.
+        let returned_in_hold = std::sync::atomic::AtomicBool::new(false);
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            if !disk.busy_try(disk.slot_waits()) {
+                return;
+            }
+            let before = disk.cs.stop_flag().is_set();
+            app.stop_flag().stop_process();
+            let after = disk.cs.stop_flag().is_set();
+            *seen.lock().unwrap() = Some((before, after, disk.clock.now()));
+            // Still a tracked loop: the clock does not move while this
+            // waits for the return of the recovery. The bound is below the
+            // settle cap of the clock (60 s), so a replay that does not stop
+            // fails at the assert below, not at a panic of the clock.
+            let t = std::time::Instant::now();
+            while !disk.returned() && t.elapsed() < Duration::from_secs(30) {
+                // real time: event poll: the return of the recovery (no event)
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            returned_in_hold.store(disk.returned(), std::sync::atomic::Ordering::SeqCst);
+        });
+        // A new `App`: the process part of the stop flag of `app` stays set.
+        let next_app = rel02_app(&clock, &hook);
+        let (content, _, ended) = rel02_read_back(&next_app, &clock, &store, "open.bin");
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        assert_eq!(pending, Ok(2), "the stopped recovery must keep the whole log");
+        let seen = seen.into_inner().unwrap();
+        let returned_in_hold = returned_in_hold.into_inner();
+        eprintln!("busy replay with a stop: {recovered:?} after {waited:?}; stop {seen:?}; returned in the hold of the clock {returned_in_hold}; slot waits {slot_waits}; held {}; rig {rig:?}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(!next_app.stop_flag().is_set(), "the stop of one App reached a new App: the process part must belong to one App");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
+        let Some((before, after, stopped_at)) = seen else { panic!("the script did not stop the process: no busy put of the recovery") };
+        assert!(!before, "the stop flag of the store was set before the stop");
+        assert!(after, "the process part of the stop flag of the App must reach the store of the recovery");
+        match &content {
+            Ok(got) => assert!(*got == bytes, "open.bin lost its bytes: {} bytes read, {} written; the recovery gave {recovered:?}", got.len(), bytes.len()),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        let Err(e) = &recovered else { panic!("the recovery with a stop must fail: {recovered:?}") };
+        assert!(e.contains("the replay was stopped; the write log replays at the next mount"), "the error must name the stop: {e}");
+        assert!(returned_in_hold, "the recovery did not return while the clock stayed at the stop ({stopped_at:?}): the stop did not end the replay at once");
+    }
+
+    /// REL-02 WR-05 (D-13): `recover_pending` gives its stall limit
+    /// (`RecoverOpts::stall_limit`, 7 s here) to the waits of the replay. The
+    /// replay on a held disk with no progress fails at 7 s after the start,
+    /// not at 60 s (the default). On the phase base the error comes at about
+    /// one hand-back.
+    #[test]
+    fn rel02_recover_pending_waits_with_the_configured_stall_limit() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let (run, bytes, (content, _, ended), held) = rel02_stall_run("rel02_recover_pending_waits_with_the_configured_stall_limit", STALL_LIMIT);
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, .. } = run;
+        eprintln!("replay with a stall limit of {STALL_LIMIT:?}: {recovered:?} after {waited:?}; slot waits {slot_waits}; held {held}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(held >= 2, "no pack write was held: the disk was not slow");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
+        match &content {
+            Ok(got) => assert!(*got == bytes, "open.bin lost its bytes: {} bytes read, {} written; the recovery gave {recovered:?}", got.len(), bytes.len()),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        assert!(recovered.is_err(), "the recovery on a held disk must fail: {recovered:?}");
+        assert!(waited >= STALL_LIMIT, "the recovery failed after {waited:?}, before the configured stall limit {STALL_LIMIT:?}");
+        assert!(
+            waited < STALL_LIMIT + crate::retry::PAUSE_MAX && waited < crate::config::STALL_LIMIT_DEFAULT,
+            "the recovery failed after {waited:?}: not at the configured stall limit {STALL_LIMIT:?} (the default is {:?})",
+            crate::config::STALL_LIMIT_DEFAULT
+        );
     }
 
     // ── A store read error of the inode in a replay (#846 review CR-02, WR-03) ──
@@ -5537,6 +6546,547 @@ mod tests {
         eprintln!("read error in a replayed removexattr: first={:?} reads_failed={}; next start user.k: {:?}", case.first, case.reads_failed, case.seen);
         assert_eq!(case.seen.clone(), Ok(None), "a later start must not see the removed xattr");
         assert_cold_start_stopped(&case, "removexattr");
+    }
+
+    // ── REL-03: the commit after a replay on a busy store (Phase 71, D-14) ──
+
+    /// A new start of branch `b` with `app` (a log that stayed replays
+    /// first): the xattr `user.ok` of the root, and whether the final commit
+    /// of the start worked.
+    fn rel03_read_back(app: &crate::App, clock: &Arc<storage_engine::ManualClock>, store: &Path) -> (Result<Option<Vec<u8>>, String>, bool) {
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(app, store, &args, None)) {
+            Ok(s) => {
+                let seen = root_ok(&s.fs);
+                (Ok(seen), r4_end(clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        }
+    }
+
+    /// REL-03 / SC3 (D-14, D-20): the log has one change that puts nothing
+    /// at its replay (a small xattr of the root), so the replay ends, and
+    /// the commit after it meets the held disk (the REL-02 rig: helpers hold
+    /// both upload slots, the open packs are at their cap, and the recovery
+    /// thread hands back after 100 ms). The disk ends its held writes in
+    /// three rounds of 58 s, each while the retry pauses (a round comes up
+    /// to one pause and one hand-back after its time, so the progress is
+    /// never 60 s apart), and is then free. `recover_pending` ends `Ok`, the
+    /// log is covered, and a new start sees the change. On the plan start
+    /// the recovery fails at the first busy result of the commit.
+    #[test]
+    fn rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds() {
+        const ROUND: Duration = Duration::from_secs(58);
+        const ROUNDS: u32 = 3;
+        const FREE_AT: Duration = Duration::from_secs(58 * 4);
+        let dog = rel02_watchdog("rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+
+        let rounds = std::sync::atomic::AtomicU32::new(0);
+        let round_error = Mutex::new(None::<String>);
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            for k in 1..=ROUNDS {
+                if !disk.sleep_until(ROUND * k) || !disk.busy_try(disk.slot_waits()) {
+                    return;
+                }
+                if let Err(e) = disk.round() {
+                    *round_error.lock().unwrap() = Some(e);
+                    return;
+                }
+                rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            disk.sleep_until(FREE_AT);
+        });
+        let (seen, ended) = rel03_read_back(&app, &clock, &store);
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending, .. } = run;
+        let rounds = rounds.into_inner();
+        let round_error = round_error.into_inner().unwrap();
+        eprintln!("busy commit after a replay with rounds: {recovered:?} after {waited:?}; rounds {rounds}; slot waits {slot_waits}; pending {pending:?}; rig {rig:?} {round_error:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert_eq!(round_error, None, "a round of the disk script failed");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the commit");
+        if let Err(e) = &recovered {
+            assert!(e.starts_with("commit after replay failed: "), "the rig: the replay itself failed, not the commit after it: {e}");
+        }
+        assert!(recovered.is_ok(), "the commit after the replay must wait while the store makes progress and end Ok: {recovered:?}");
+        assert_eq!(rounds, ROUNDS, "the commit did not wait through all the rounds");
+        assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
+        assert_eq!(pending, Ok(0), "the commit covers the log");
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert_eq!(seen, Ok(Some(vec![1])), "a new start sees the change of the log");
+        assert!(ended, "the final commit of the next start works");
+    }
+
+    /// REL-03 / SC3 (D-14, D-18, D-20, #849): the commit after a replay on a
+    /// store with no progress (the rig of
+    /// `rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds`,
+    /// with the disk held until the recovery returns), stall limit 7 s. The
+    /// start fails at the stall limit (within one pause), with the text of
+    /// `MetaError::Busy` that names the limit and the `LEASE_STAYS` end. The
+    /// log is not covered, the lease of the branch stays at the drop of the
+    /// front, and a new start with a free store replays the log. On the plan
+    /// start the recovery fails at the first busy result (one hand-back).
+    #[test]
+    fn rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let run = rel02_run_full(&app, &clock, &hook, &store, STALL_LIMIT, Some(REL02_HAND_BACK), false, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(REL02_EVENT);
+        });
+        let lease = lease_writer(&app, &store, "b");
+        let (seen, ended) = rel03_read_back(&app, &clock, &store);
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, pending, .. } = run;
+        eprintln!("busy commit after a replay with no progress: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending {pending:?}; lease {lease:?}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the commit");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
+        assert!(e.starts_with("commit after replay failed: "), "the commit after the replay must fail, not the replay: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
+            "the commit after the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause): it failed after {waited:?}"
+        );
+        assert!(e.contains("the store is busy: it made no progress for 7 s") && e.contains("try the call again"), "the text of MetaError::Busy with the stall limit: {e}");
+        assert!(e.ends_with(crate::filesystem::LEASE_STAYS), "the text ends with LEASE_STAYS: {e}");
+        assert_eq!(pending, Ok(1), "the failed commit must keep the whole log");
+        assert!(lease.is_some(), "the lease of the branch stays at the drop of the front (#849)");
+        assert_eq!(seen, Ok(Some(vec![1])), "a new start with a free store replays the log that stayed");
+        assert!(ended, "the final commit of the next start works");
+    }
+
+    // ── Plan 71-15: a busy own writer of a recovery (the recovery hook) ──
+
+    /// The helpers that a recovery hook starts on the chunk store of a
+    /// recovery (see [`busy_recovery`]).
+    #[derive(Default)]
+    struct HookHelpers {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+        /// The hook made the store busy (it does it once).
+        armed: std::sync::atomic::AtomicBool,
+        /// A failure of the rig in the hook.
+        rig: Mutex<Option<String>>,
+    }
+
+    impl HookHelpers {
+        /// Stop the helpers, end the hold of `hook` and wait (real time,
+        /// bounded) until the helpers ended: each one ends after its upload
+        /// ended.
+        fn free(&self, hook: &ReplayHook) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            hook.hold_writes(false);
+            let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+            let t = std::time::Instant::now();
+            while !threads.iter().all(std::thread::JoinHandle::is_finished) {
+                assert!(t.elapsed() < HOLD_CAP, "the helpers of the recovery hook did not end");
+                // real time: event poll: the end of the helpers (no event)
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for t in threads {
+                t.join().expect("a helper of the recovery hook panicked");
+            }
+        }
+    }
+
+    /// A recovery hook that makes the store of the recovery busy at the
+    /// first point `at`, as the rig of [`rel02_run`] does it, but on the own
+    /// writer of the recovery: the pack writes of `hook` wait, two helpers
+    /// put until both upload slots wait in the held disk, and the open packs
+    /// are at their object cap. The disk stays held until `helpers.free`.
+    fn busy_recovery(hook: &Arc<ReplayHook>, at: crate::RecoveryPoint, helpers: &Arc<HookHelpers>) -> crate::RecoveryHook {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (hook, helpers) = (Arc::clone(hook), Arc::clone(helpers));
+        Arc::new(move |p, cs| {
+            if p != at || helpers.armed.swap(true, SeqCst) {
+                return;
+            }
+            hook.hold_writes(true);
+            for h in 0..2u64 {
+                let (cs, stop) = (Arc::clone(cs), Arc::clone(&helpers.stop));
+                helpers.threads.lock().unwrap().push(std::thread::spawn(move || {
+                    // A short hand-back: a put of a helper that finds no slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | (1 << 50) | n));
+                        n += 1;
+                    }
+                }));
+            }
+            if !hook.wait_parked(2) {
+                *helpers.rig.lock().unwrap() = Some("the two uploads of the helpers did not park".to_owned());
+                return;
+            }
+            let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+            if let Err(e) = fill_to_the_cap(cs) {
+                *helpers.rig.lock().unwrap() = Some(e);
+            }
+        })
+    }
+
+    /// The `App` of the recovery-hook tests: the `App` of [`rel02_app`],
+    /// with `mount.stall_limit` `stall` and the recovery hook `rec`.
+    fn hook_app(clock: &Arc<storage_engine::ManualClock>, hook: &Arc<ReplayHook>, stall: Duration, rec: crate::RecoveryHook) -> crate::App {
+        let tuning = storage_engine::Tuning { pack_objects: 4, ..r4_tuning() };
+        let config = crate::Config::builder().mount_stall_limit(stall.as_secs()).build().unwrap();
+        crate::App::builder(config).clock(clock.clone()).tuning(tuning).backend(Arc::new(Arc::clone(hook))).recovery_hook(rec).build().unwrap()
+    }
+
+    /// Verification gap of Phase 71 (D-12, owner answer Q2), end to end: a
+    /// mount start whose own writer is busy for the replay of the write log
+    /// (the recovery hook holds both upload slots of that writer, with no
+    /// progress) fails at the stall limit with the typed busy error: the
+    /// CLI exits 75 for it (`is_busy_error`, which `cmd::exit_code` uses),
+    /// and the error is `MetaError::Busy` in the chain. The log stays: a
+    /// later start with a free store replays it and reads the file back.
+    #[test]
+    fn a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log() {
+        const STALL: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let helpers = Arc::new(HookHelpers::default());
+        let app = hook_app(&clock, &hook, STALL, busy_recovery(&hook, crate::RecoveryPoint::BeforeReplay, &helpers));
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(3000, 41);
+        crash_with_an_open_file(&app, &store, &bytes);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let t0 = storage_engine::Clock::now(&*clock);
+        let started = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
+        let waited = storage_engine::Clock::now(&*clock) - t0;
+        helpers.free(&hook);
+        let rig = helpers.rig.lock().unwrap().clone();
+        let e = match started {
+            Ok(s) => {
+                r4_end(&clock, s);
+                panic!("a start whose replay meets a stalled store must fail (rig: {rig:?})");
+            }
+            Err(e) => e,
+        };
+        let typed = typed_of(&*e);
+        let text = e.to_string();
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
+        drop(dog);
+        eprintln!("a start with a busy replay: {text} after {waited:?}; typed {typed:?}; held {}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(typed.busy, "the start error is not busy for the CLI (exit 75): {text}");
+        assert!(matches!(typed.meta_busy, Some(Some(_))), "no MetaError::Busy of a stall in the chain: {typed:?}: {text}");
+        assert!(text.contains("made no progress for") && text.contains("write log replay failed"), "the text: {text}");
+        assert!(waited >= STALL, "the start failed after {waited:?}, before the stall limit {STALL:?}");
+        assert_eq!(content, Ok(bytes), "a later start replays the kept log and reads the file back");
+        assert!(ended, "the final commit of the later start works");
+    }
+
+    /// Review WR-02 (owner answer Q2): `recover_pending_log` (the recovery
+    /// of `root commit` and `root keep` on a store that no mount holds)
+    /// keeps the type of a busy close of the chunk store. The recovery hook
+    /// makes the store busy after the replay and its commit, before the
+    /// close: the close (a flush of the open pack) meets full upload slots
+    /// and no progress, and ends busy at the engine stall. The error is busy
+    /// for the CLI (exit 75), and its text stays. Before, the close error
+    /// became text and the command exited 1.
+    #[test]
+    fn a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type() {
+        const STALL: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let helpers = Arc::new(HookHelpers::default());
+        let app = hook_app(&clock, &hook, STALL, busy_recovery(&hook, crate::RecoveryPoint::BeforeClose, &helpers));
+        let (_dir, store) = r4_store(&app);
+        crash_with_an_open_file(&app, &store, &noise(3000, 42));
+        let opened = check_writable(&app, &store).unwrap();
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let opts = crate::mount_target::RecoverOpts::of_app(&app, &dirty, opened.header.as_ref(), None);
+        let r = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || crate::mount_target::recover_pending_log(&app, &store, "b", &opts).map(|r| r.map(|r| r.line)));
+        helpers.free(&hook);
+        drop(dog);
+        let rig = helpers.rig.lock().unwrap().clone();
+        assert_eq!(rig, None, "the rig failed");
+        let e = match r {
+            Ok(line) => panic!("a recovery whose close meets a stalled store must fail: {line:?}"),
+            Err(e) => e,
+        };
+        let text = e.to_string();
+        eprintln!("a recovery with a busy close: {text}; held {}", hook.held());
+        assert!(text.starts_with("closing the chunk store failed: "), "the text: {text}");
+        assert!(crate::is_busy_error(&*e), "the busy close lost its type (exit 1, not 75): {e:?}");
+    }
+
+    // ── Owner answer Q2 (Phase 71): the typed busy reply of `root commit` ──
+
+    /// What the client of a test request saw of its error: the text, the
+    /// busy fact (`crate::is_busy_error`), and the `MetaError` that is the
+    /// source of the error, if there is one. A `Box<dyn Error>` is not
+    /// `Send`, so the client thread sends these.
+    type SentError = (String, bool, Option<String>);
+
+    /// The parse of a `Duration` in its `Debug` form ("7s", "7.05s", "150ms",
+    /// "3µs", "0ns"), as `ManualClock::describe` prints it.
+    fn debug_duration(s: &str) -> Option<Duration> {
+        let s = s.trim();
+        let (num, scale) = if let Some(n) = s.strip_suffix("ns") {
+            (n, 1e-9)
+        } else if let Some(n) = s.strip_suffix("µs") {
+            (n, 1e-6)
+        } else if let Some(n) = s.strip_suffix("ms") {
+            (n, 1e-3)
+        } else {
+            (s.strip_suffix('s')?, 1.0)
+        };
+        num.parse::<f64>().ok().map(|v| Duration::from_secs_f64(v * scale))
+    }
+
+    /// True when the thread `name` waits on `clock` now: a sleep or a slice
+    /// wait of it whose deadline is after the time of the clock, in one read of
+    /// `ManualClock::describe`. A slice record whose deadline passed stays
+    /// until the next slice of the thread, and the thread can run then, so it
+    /// does not count. A test moves the clock for a thread that is not a clock
+    /// thread only while this is true (else the clock can run past the thread).
+    fn waits_on_clock(clock: &storage_engine::ManualClock, name: &str) -> bool {
+        let d = clock.describe();
+        let Some(now) = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration) else { return false };
+        let key = format!("{name} until ");
+        d.match_indices(&key).any(|(i, _)| {
+            let rest = &d[i + key.len()..];
+            let end = rest.find([';', ']']).unwrap_or(rest.len());
+            debug_duration(&rest[..end]).is_some_and(|deadline| deadline > now)
+        })
+    }
+
+    /// The rig check of [`waits_on_clock`]: the `Debug` forms of a
+    /// `Duration`, and a thread that sleeps on the clock counts only until
+    /// its deadline passed.
+    #[test]
+    fn waits_on_clock_sees_a_sleep_of_the_named_thread_only_before_its_deadline() {
+        assert_eq!(debug_duration("7s"), Some(Duration::from_secs(7)));
+        assert_eq!(debug_duration("7.25s"), Some(Duration::from_millis(7250)));
+        assert_eq!(debug_duration("150ms"), Some(Duration::from_millis(150)));
+        assert_eq!(debug_duration("3µs"), Some(Duration::from_micros(3)));
+        assert_eq!(debug_duration("0ns"), Some(Duration::ZERO));
+        assert_eq!(debug_duration("soon"), None);
+        let clock = storage_engine::ManualClock::new();
+        assert!(!waits_on_clock(&clock, "rig-sleeper"));
+        let c = Arc::clone(&clock);
+        let t = std::thread::Builder::new().name("rig-sleeper".into()).spawn(move || storage_engine::Clock::sleep(&*c, Duration::from_secs(5))).unwrap();
+        let start = std::time::Instant::now();
+        // real time: event-wait: the sleeper thread starts its sleep on the clock
+        while !waits_on_clock(&clock, "rig-sleeper") {
+            assert!(start.elapsed() < Duration::from_secs(10), "the sleep is not seen: {}", clock.describe());
+            std::thread::yield_now();
+        }
+        assert!(!waits_on_clock(&clock, "rig"), "only the whole name before ' until' counts as the same thread here");
+        clock.advance(Duration::from_secs(5));
+        t.join().unwrap();
+        assert!(!waits_on_clock(&clock, "rig-sleeper"), "{}", clock.describe());
+    }
+
+    /// The [`SentError`] of the error `e`.
+    fn sent_error(e: &(dyn std::error::Error + 'static)) -> SentError {
+        let source = e.source().and_then(|s| s.downcast_ref::<slicefs_traits::metadata::MetaError>()).map(|m| format!("{m:?}"));
+        (e.to_string(), crate::is_busy_error(e), source)
+    }
+
+    /// Owner answer Q2, A9: `root commit` through the control socket of a
+    /// started mount on a store with no progress gets the typed busy reply.
+    /// The rig of `rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit`
+    /// (busy-store rig rule): helpers hold both upload slots in the held
+    /// backend, the open pack is full and a dirty file keeps the objects of
+    /// the commit in it, so the pre-gate sync of the commit waits in the
+    /// slot wait of the flush (the stall limit is 7 s). The request runs on
+    /// the request thread of the mount (`slicefs-ctl`); `ctl::send` runs on a
+    /// thread of the test. The test thread moves the clock only after the
+    /// request thread waits on the clock, and only until the retry gave up
+    /// (`busy_limit`); then it waits in real time for the reply. The error
+    /// of the client prints the text of the server (it names the stall
+    /// limit), and its chain holds `MetaError::Busy`, so the CLI exits 75. On
+    /// the plan start the reply is a plain text.
+    #[cfg(not(loom))]
+    #[test]
+    fn root_commit_on_a_busy_mount_gives_a_typed_busy_reply() {
+        use crate::patient_wait_tests::{fill_open_pack, rel03_mount, rt, seeded, Helpers, REL03_STALL, STEP};
+        use storage_engine::Clock as _;
+        let m = rel03_mount(None);
+        let started = m.start();
+        let fs = Arc::clone(&started.fs);
+        let (ino, fh) = fs.test_create(1, "stuck", 0o644, 0, 0, 0).unwrap();
+        let data = seeded(84, 16 << 10);
+        assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+        let mut helpers = Helpers::start(&m, &fs);
+        m.manual.drive(STEP, crate::config::STALL_LIMIT_DEFAULT, || fill_open_pack(&fs, 84));
+        let before = fs.busy_counters().snapshot();
+        let t0 = m.manual.now();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<crate::ctl::Reply, SentError>>();
+        let (app, store) = (m.app.clone(), m.store.clone());
+        let client = std::thread::spawn(move || {
+            let op = crate::ctl::Op::Commit { sel: None, message: None, snapshot: false, name: None };
+            let _ = tx.send(crate::ctl::send(&app, &store, op).map(|(r, _)| r).map_err(|e| sent_error(&*e)));
+        });
+        // The request thread (`slicefs-ctl`) is not a clock thread. Before
+        // each step the clock waits (real time) until that thread waits on
+        // the clock (the slot wait of its pre-gate sync, or a pause of the
+        // retry) or its retry gave up (`busy_limit`).
+        let gave_up = || fs.busy_counters().snapshot().busy_limit > before.busy_limit;
+        m.manual.advance_until(STEP, 4 * REL03_STALL, || {
+            // real time: event-wait: the request thread waits on the clock again, or it gave up
+            rt::until_with("the request thread of the mount waits on the clock or gave up", || m.manual.describe(), || gave_up() || waits_on_clock(&m.manual, "slicefs-ctl"));
+            gave_up()
+        });
+        let waited = m.manual.now() - t0;
+        // real time: event-wait: the reply goes through the spool files and the 200 ms poll of the client, with no clock wait
+        let reply = rt::within(&rx).expect("the client got the reply of the mount");
+        client.join().expect("the client thread");
+        let after = fs.busy_counters().snapshot();
+        helpers.free();
+        let released = fs.test_release(ino, fh);
+        drop(fs);
+        let committed = m.unmount(started);
+        let (text, busy, source) = match reply {
+            Err(e) => e,
+            Ok(r) => panic!("the root commit gave {r:?} on a store with no progress"),
+        };
+        assert!(busy, "the error of the client has no MetaError::Busy in its chain (exit code 75 needs it): {text}");
+        assert!(matches!(source.as_deref(), Some(s) if s.starts_with("Busy")), "the source of the error is not MetaError::Busy: {source:?}");
+        assert!(text.starts_with("commit failed: ") && text.contains("the store is busy: it made no progress for 7 s"), "the client prints the text of the server, which names the stall limit: {text}");
+        assert!(waited >= REL03_STALL, "the request gave up after {waited:?}, before the stall limit {REL03_STALL:?}");
+        assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+        assert!(after.slot_wait > before.slot_wait, "the busy try did not end at a slot wait");
+        assert_eq!(released, Ok(()), "the release");
+        assert!(committed, "the unmount commits");
+    }
+
+    /// Owner answer Q2, D-11, #849: a replay that gives up at the stall
+    /// limit with no store progress (the rig of
+    /// `rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log`,
+    /// stall limit 7 s) gives an error of `recover_pending` whose chain holds
+    /// `MetaError::Busy` with the stall limit, so `root commit` offline and a
+    /// mount start exit 75. The text keeps the words of D-11 and the
+    /// `LEASE_STAYS` end, the log stays, and the lease of the branch stays at
+    /// the drop of the front. On the plan start the error is a text.
+    #[test]
+    fn recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(3000, 25);
+        crash_with_an_open_file(&app, &store, &bytes);
+        let run = rel02_run_full(&app, &clock, &hook, &store, STALL_LIMIT, Some(REL02_HAND_BACK), false, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(REL02_EVENT);
+        });
+        let lease = lease_writer(&app, &store, "b");
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
+        drop(dog);
+
+        let Rel02Run { recovered, typed, waited, slot_waits, rig, pending, .. } = run;
+        eprintln!("typed replay give-up: {recovered:?} ({typed:?}) after {waited:?}; slot waits {slot_waits}; pending {pending:?}; lease {lease:?}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
+        assert!(e.starts_with("write log replay failed: ") && e.contains("made no progress for"), "the replay must give up at the stall (the words of D-11): {e}");
+        assert!(typed.busy, "the error of the replay give-up has no busy error in its chain (exit code 75 needs it): {e}");
+        assert_eq!(typed.meta_busy, Some(Some(STALL_LIMIT)), "the chain holds MetaError::Busy with the stall limit of the recovery: {e}");
+        assert!(e.ends_with(crate::filesystem::LEASE_STAYS), "the text ends with LEASE_STAYS: {e}");
+        assert_eq!(pending, Ok(2), "the failed recovery must keep the whole log");
+        assert!(lease.is_some(), "the lease of the branch stays at the drop of the front (#849)");
+        assert!(matches!(&content, Ok(got) if *got == bytes), "a new start with a free store reads open.bin back: {:?}", content.as_ref().map(Vec::len));
+        assert!(ended, "the final commit of the next start works");
+    }
+
+    /// Owner answer Q2, D-12, #849: the commit after a replay that gives up
+    /// at the stall limit with no store progress (the rig of
+    /// `rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log`)
+    /// gives an error of `recover_pending` whose chain holds `MetaError::Busy`
+    /// with the stall limit. The text and the kept log and lease do not
+    /// change. On the plan start the error is a text.
+    #[test]
+    fn recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let run = rel02_run_full(&app, &clock, &hook, &store, STALL_LIMIT, Some(REL02_HAND_BACK), false, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(REL02_EVENT);
+        });
+        let lease = lease_writer(&app, &store, "b");
+        let (seen, ended) = rel03_read_back(&app, &clock, &store);
+        drop(dog);
+
+        let Rel02Run { recovered, typed, waited, slot_waits, rig, pending, .. } = run;
+        eprintln!("typed commit-after-replay give-up: {recovered:?} ({typed:?}) after {waited:?}; slot waits {slot_waits}; pending {pending:?}; lease {lease:?}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the commit");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
+        assert!(e.starts_with("commit after replay failed: ") && e.contains("the store is busy: it made no progress for 7 s"), "the commit after the replay must give up at the stall: {e}");
+        assert!(typed.busy, "the error of the commit give-up has no busy error in its chain (exit code 75 needs it): {e}");
+        assert_eq!(typed.meta_busy, Some(Some(STALL_LIMIT)), "the chain holds MetaError::Busy with the stall limit: {e}");
+        assert!(e.ends_with(crate::filesystem::LEASE_STAYS), "the text ends with LEASE_STAYS: {e}");
+        assert_eq!(pending, Ok(1), "the failed commit must keep the whole log");
+        assert!(lease.is_some(), "the lease of the branch stays at the drop of the front (#849)");
+        assert_eq!(seen, Ok(Some(vec![1])), "a new start with a free store replays the log that stayed");
+        assert!(ended, "the final commit of the next start works");
+    }
+
+    /// T-71-21, D-12: a stop during a busy replay (the rig of
+    /// `rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log`) is not busy:
+    /// the error of `recover_pending` has no busy error in its chain, so the
+    /// exit code stays 1. A guard: on the plan start the error is a text, so
+    /// it passes there; mutation M40 is its red record.
+    #[test]
+    fn recover_pending_after_a_stop_gives_no_busy_type() {
+        let dog = rel02_watchdog("recover_pending_after_a_stop_gives_no_busy_type");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_an_open_file(&app, &store, &noise(3000, 26));
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            if !disk.busy_try(disk.slot_waits()) {
+                return;
+            }
+            app.stop_flag().stop_process();
+            stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Still a tracked loop: the clock does not move while this
+            // waits for the return of the recovery.
+            let t = std::time::Instant::now();
+            while !disk.returned() && t.elapsed() < Duration::from_secs(30) {
+                // real time: event poll: the return of the recovery (no event)
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        drop(dog);
+
+        let Rel02Run { recovered, typed, rig, pending, .. } = run;
+        eprintln!("replay with a stop: {recovered:?} ({typed:?}); pending {pending:?}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(stopped.into_inner(), "the script did not stop the process: no busy put of the recovery");
+        let Err(e) = &recovered else { panic!("the recovery with a stop must fail: {recovered:?}") };
+        assert!(e.contains("the replay was stopped; the write log replays at the next mount"), "the error must name the stop: {e}");
+        assert_eq!(typed, Typed { busy: false, meta_busy: None }, "a stop is not busy: no busy error in the chain of {e}");
+        assert_eq!(pending, Ok(2), "the stopped recovery must keep the whole log");
     }
 
     // ── The lease after an unmount that left a write log (#846 review IN-05) ──
@@ -5895,6 +7445,101 @@ mod join_tests {
         assert_eq!(end.error, Some(final_commit_failed()));
         destroy(&a);
         a.stop();
+    }
+
+    /// `ctl::join` of a mount at `/m/b` against a store process of the test
+    /// (`ctl::tests::held_server`): `serve` answers the request; then `end`
+    /// (when it is given) becomes the `.end` record of the mount, and the
+    /// lock of the mount is freed. The result of the client.
+    fn join_served(serve: impl FnOnce(ctl::Responder), end: Option<ctl::MountEnd>) -> Result<ctl::Joined, Box<dyn std::error::Error + Send>> {
+        let (tmp, ctl_dir, server) = ctl::tests::held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let r = ctl::join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {}).map_err(|e| SendError(e.to_string(), crate::is_busy_error(&*e)));
+            let _ = tx.send(r);
+        });
+        ctl::tests::wait_for_request(&ctl_dir);
+        let mut lock = None;
+        let mut serve = Some(serve);
+        ctl::serve_once(&ctl_dir, || false, |_, r| {
+            if end.is_some() {
+                lock = Some(ctl::take_mount_lock(&app(), &store, &ctl::tests::mid('a'), Path::new("/m/b")).unwrap());
+            }
+            (serve.take().unwrap())(r);
+        });
+        if let Some(end) = &end {
+            ctl::write_mount_end(&app(), &store, &ctl::tests::mid('a'), end).unwrap();
+        }
+        if let Some(l) = lock {
+            l.release();
+        }
+        // real time: watchdog: the client thread polls the lock of the mount on real time
+        let r = rx.recv_timeout(Duration::from_secs(10)).expect("the join ended");
+        drop(server);
+        r.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)
+    }
+
+    /// The error of the client of [`join_served`], with its busy fact read
+    /// on the client thread.
+    #[derive(Debug)]
+    struct SendError(String, bool);
+
+    impl std::fmt::Display for SendError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for SendError {}
+
+    /// Owner answer Q2, D-12 (Plan 71-12): the start of a joined root that
+    /// gave up on a busy store (the typed error of `recover_pending`) goes
+    /// to the client as a busy reply, so its error has `MetaError::Busy` in
+    /// its chain (the client exits 75) and the text of the store process. A
+    /// start error that is not busy stays a plain error. The unit form of
+    /// the plan: a join rig whose replay meets a held disk needs a
+    /// `ChunkStore` of the test in the store process.
+    #[test]
+    fn a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error() {
+        let text = "write log replay failed: the store made no progress for 7 s; the write log stays as it was, and the next mount replays it again";
+        let busy: Box<dyn std::error::Error> = Box::new(RecoveryFailed { text: text.to_owned(), source: Box::new(slicefs_traits::metadata::MetaError::busy(Some(Duration::from_secs(7)), None)) });
+        let f = start_failure(&*busy);
+        let e = join_served(move |r| r.answer_failed(Err(f), Vec::new()), None).expect_err("a failed start is an error");
+        let got = e.downcast_ref::<SendError>().expect("the error of the client");
+        assert_eq!(got.0, text, "the client prints the text of the store process");
+        assert!(got.1, "the error of a busy joined start has no busy type: {got:?}");
+        let plain: Box<dyn std::error::Error> = "cannot open the branch".into();
+        let f = start_failure(&*plain);
+        let e = join_served(move |r| r.answer_failed(Err(f), Vec::new()), None).expect_err("a failed start is an error");
+        let got = e.downcast_ref::<SendError>().expect("the error of the client");
+        assert!(!got.1, "a start error that is not busy must not be busy: {got:?}");
+    }
+
+    /// Owner answer Q2, D-17 (Plan 71-12): a joined root whose final unit
+    /// gave up on a busy store. The store process builds the end failure from
+    /// its stop (`end_result` with the busy kind), the `.end` record says
+    /// busy, and the client (`joined_result`, what `run_joined` returns)
+    /// gives an error with `MetaError::Busy` in its chain and the text of the
+    /// stop report. The same end with no busy kind gives a plain error. The
+    /// unit form of the plan (see the start test above).
+    #[test]
+    fn a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error() {
+        let text = format!("the store is busy: it made no progress for 7 s (no pack upload ended); {}", final_commit_failed());
+        let report = StopReport { temp: None, final_commit_failed: true, failure: Some(text.clone()) };
+        for busy in [true, false] {
+            let end = ctl::MountEnd::new(end_failure(Ok(()), end_result(&report, busy)), vec![out(UNMOUNTED_LINE)]);
+            let mounted = |r: ctl::Responder| r.answer(Ok(ctl::Reply::Mounted { mount_id: ctl::tests::mid('a'), lines: Vec::new() }), Vec::new());
+            let joined = join_served(mounted, Some(end)).expect("the join reads its end");
+            assert_eq!(joined.lines, vec![out(UNMOUNTED_LINE)]);
+            let e = joined_result(joined).expect_err("a failed final commit is an error");
+            assert_eq!(e.to_string(), text, "the client prints the text of the stop report");
+            assert_eq!(crate::is_busy_error(&*e), busy, "busy kind {busy}: the error of the joined mount: {e:?}");
+        }
+        // A session error is never busy, also with a busy stop.
+        let served = end_failure(Err(std::io::Error::other("the session failed")), end_result(&report, true)).expect("an error");
+        assert!(!ctl::MountEnd::new(Some(served), Vec::new()).busy, "a session error is not busy");
     }
 
     fn given(name: &str, value: &str) -> ctl::StoreOption {

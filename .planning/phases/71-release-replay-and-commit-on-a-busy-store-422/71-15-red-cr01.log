@@ -1,0 +1,51 @@
+# HEAD 9b1a9582609607ee2a23f3da8c20008814588911 + working tree (helpers with the old map, test added)
+# red: unit, cargo test -p metadata --lib busy_map_tests
+
+running 4 tests
+... 3/4
+busy_map_tests::a_busy_head_write_of_a_commit_is_busy --- FAILED
+
+failures:
+
+---- busy_map_tests::a_busy_head_write_of_a_commit_is_busy stdout ----
+
+thread 'busy_map_tests::a_busy_head_write_of_a_commit_is_busy' (137026128) panicked at crates/metadata/src/busy_map_tests.rs:88:51:
+a busy head write gave Corrupted("commit: head write failed: write log I/O error: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    busy_map_tests::a_busy_head_write_of_a_commit_is_busy
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p metadata --lib`
+
+# red: integration, cargo test -p slicefs --lib cr01_
+running 2 tests
+patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit --- FAILED
+patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy --- FAILED
+
+failures:
+
+---- patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit stdout ----
+[t=1798563338.959][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+
+thread 'patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit' (137037725) panicked at crates/slicefs/src/patient_wait_tests.rs:5101:5:
+the root commit got Err("commit failed: corrupted data: commit: head write failed: write log I/O error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)") at 3s: a busy head write must be followed by a new whole commit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy stdout ----
+[t=1798563338.958][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+
+thread 'patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy' (137037726) panicked at crates/slicefs/src/patient_wait_tests.rs:5158:18:
+not MetaError::Busy: Corrupted("commit: head write failed: write log I/O error: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)")
+
+
+failures:
+    patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit
+    patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 947 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `-p slicefs --lib`

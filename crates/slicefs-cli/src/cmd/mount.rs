@@ -6,7 +6,7 @@ use crate::lease::LeaseSetup;
 use crate::mount::{MountOptions, StartArgs};
 use crate::{mount, unmount};
 
-use super::fail;
+use super::{exit_code, fail};
 
 /// Runs `mount` or `unmount` on the services of `app`. The mount takes the
 /// keys of `config.mount` for the flags that the user did not give
@@ -16,12 +16,15 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match with_config(command, &config.mount) {
         Cmd::Unmount { mountpoint, store } => {
             if let Err(e) = unmount::run_unmount(app, &mountpoint, store.as_deref()) {
-                fail(json, "unmount", &e, 1);
+                // The unmount client reads no final-commit result: its
+                // errors are never busy, so its codes stay. The daemon
+                // (`slicefs mount`) exits 75 for a busy final commit.
+                fail(json, "unmount", &e, exit_code(&*e, 1));
             }
         }
         command @ Cmd::Mount { .. } => {
             if let Err(e) = mount::run_mount(app, &options(command, config, json)) {
-                fail(json, "mount", &e, 1);
+                fail(json, "mount", &e, exit_code(&*e, 1));
             }
         }
         other => unreachable!("not a mount command: {other:?}"),
@@ -122,6 +125,19 @@ mod tests {
     fn mount_cmd(extra: &[&str]) -> Cmd {
         let args: Vec<&str> = ["slicefs", "mount", "/mnt", "--store", "/s"].into_iter().chain(extra.iter().copied()).collect();
         Cli::try_parse_from(args).unwrap().command
+    }
+
+    /// Owner answer Q2, D-17, R3-W18: `slicefs mount` exits 75 when its final
+    /// unit gave up on a busy store (the end result with the busy kind), and
+    /// 1 for the same failure with no busy kind.
+    #[test]
+    fn exit_code_of_a_busy_mount_end_is_75() {
+        let text = "the store is busy: it made no progress for 60 s (no pack upload ended); the final commit at the unmount failed; the next mount replays a write log that the mount left";
+        let report = crate::mount::StopReport { temp: None, final_commit_failed: true, failure: Some(text.to_owned()) };
+        let busy = crate::mount::end_result(&report, true).unwrap_err();
+        assert_eq!(super::super::exit_code(&*busy, 1), 75, "{busy}");
+        let plain = crate::mount::end_result(&report, false).unwrap_err();
+        assert_eq!(super::super::exit_code(&*plain, 1), 1, "{plain}");
     }
 
     /// No key: the values of clap stay.

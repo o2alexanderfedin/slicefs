@@ -314,14 +314,21 @@ pub struct Tuning {
     /// backend: a test that makes `pack_bytes` small makes the small packs
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
-    /// The stall limit of a put that waits for a free upload slot. The put
-    /// gives [`crate::Error::Busy`] only when no pack upload of the store
-    /// ends for this time. An upload of any writer of the store counts. So a
-    /// put on a slow disk or link waits while uploads end. Default 60 s, the
-    /// same as `mount.stall_limit` of slicefs. In a slicefs `App`, a store
-    /// takes `mount.stall_limit`, unless the program set another value here.
-    /// This value replaces the fixed wait of `slot_wait` of earlier releases.
-    /// `flush` does not use it: it waits until its packs are durable.
+    /// The stall limit of every wait of the engine for uploads: a put that
+    /// waits for a free upload slot, and the waits of `Writer::flush` for a
+    /// free slot and for its sealed packs. So the limit also applies to
+    /// `sync` and `close` of a chunk-store front, and to each commit that
+    /// flushes. Such a wait gives [`crate::Error::Busy`] only when no pack
+    /// upload of the store ends for this time. An upload of any writer of the
+    /// store counts. So a wait on a slow disk or link goes on while uploads
+    /// end. After such a give-up, a later wait of the store that starts
+    /// while no upload ended since gives `Busy` at once (plan 71-18, see
+    /// [`Store::note_give_up`]). Default 60 s, the same as
+    /// `mount.stall_limit` of slicefs. In a
+    /// slicefs `App`, a store takes `mount.stall_limit`, unless the program
+    /// set another value here. This value replaces the fixed wait of
+    /// `slot_wait` of earlier releases. The limit does not apply to one
+    /// backend call: a write that never returns is not bounded by it.
     pub slot_stall: Duration,
     /// The zstd level of the stored objects. A level that zstd does not know
     /// makes each put fail with `BadInput`.
@@ -664,6 +671,54 @@ impl Store {
             stop: StopFlag::default(),
             siblings: None,
         }
+    }
+
+    /// The activity count of this store (plan 71-18): the pack writes that
+    /// returned plus the ends of uploads that the engine counted
+    /// (`progress`). Both only go up, so the sum changes at each of them. A
+    /// write that returned is progress before its end is counted (the gap
+    /// of #851): the upload thread notes it at once. The waits of the engine
+    /// for uploads observe this count, and a give-up records it.
+    #[doc(hidden)]
+    pub fn activity(&self) -> u64 {
+        // The writes first: a write is noted before its end is counted, so
+        // this order never sees a counted end whose write is not seen.
+        let writes = self.stop.writes_ended();
+        writes.wrapping_add(self.progress.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// A pack write of this store returned (ok or error): the upload thread
+    /// notes it right after the write, before it counts the end. Public for
+    /// the tests of the workspace (a write in the gap of #851).
+    #[doc(hidden)]
+    pub fn note_write_ended(&self) {
+        self.stop.note_write_ended();
+    }
+
+    /// A wait on this store gave up busy at its stall limit: the activity
+    /// count `seen` ([`Store::activity`]) did not change for that whole
+    /// limit (plan 71-18). Until the count changes, a later wait for an
+    /// upload of this store that starts with this count ends busy at once
+    /// (see [`Store::in_give_up_at`]). The mark is in the own part of
+    /// [`Store::stop`], which the clones of this `Store` share.
+    #[doc(hidden)]
+    pub fn note_give_up(&self, seen: u64) {
+        self.stop.gave_up().note(self.progress_id(), seen);
+    }
+
+    /// True when a wait that read the activity count `seen` starts in the
+    /// state of an earlier give-up (plan 71-18): a wait gave up at the count
+    /// `seen`, and the count is still `seen` after the read of the mark. The
+    /// caller read `seen` before this call (a snapshot with its clock).
+    #[doc(hidden)]
+    pub fn in_give_up_at(&self, seen: u64) -> bool {
+        self.stop.gave_up().holds(self.progress_id(), seen) && self.activity() == seen
+    }
+
+    /// The identity of the progress counter of this store: the address of
+    /// its `Arc`, the same for each clone.
+    fn progress_id(&self) -> usize {
+        Arc::as_ptr(&self.progress) as usize
     }
 
     /// A proof for a new lease `id` from [`Store::lease_home`], and the flock

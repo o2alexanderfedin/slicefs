@@ -1,0 +1,17 @@
+# 71-17 loops of the committed tests (fix bf6e56f7), debug build, macOS host with load average 37-53 on 32 cores
+## seed_on_a_busy_store_exits_75: 300 runs, 12 in parallel
+exit 0: 300
+ 300 after 7s, 4 waits
+## Four loops at the same time (more load)
+### seed
+runs:      200  failed:        0
+ 200 after 7s
+### import
+runs:      150  failed:        0
+ 300 after 7s
+### tarview
+runs:      150  failed:        0
+ 150 after 7s
+### root
+runs:       60  failed:        0
+  60 after 7s

@@ -1,0 +1,116 @@
+# 71-17 Linux: scripts/docker-linux-test/run.sh cli-test busy_exit_codes --nocapture, 15 runs on 518f448c (SLICEFS_TARGET_VOL=slicefs-target-4026934643, debug build, OrbStack Linux VM; each run starts the 4 tests in parallel)
+=== linux run 1
+running 4 tests
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+[03:31:14.282][FUSE] commit: the chunk store stayed busy for 7.0 s (0 new tries); it gives up (Stalled) with the last error
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+=== linux run 2
+running 4 tests
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+[03:32:03.708][FUSE] commit: the chunk store stayed busy for 7.0 s (0 new tries); it gives up (Stalled) with the last error
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+=== linux run 3
+running 4 tests
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+.the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+[03:35:33.070][FUSE] commit: the chunk store stayed busy for 7.0 s (0 new tries); it gives up (Stalled) with the last error
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+=== linux run 4
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+=== linux run 5
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+=== linux run 6
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+=== linux run 7
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+=== linux run 8
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+=== linux run 9
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+=== linux run 10
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+=== linux run 11
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+=== linux run 12
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+=== linux run 13
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+.the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+=== linux run 14
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+=== linux run 15
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up
+the seed on a busy store: exit 75 after 7s, 4 waits gave up
+.the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+
+## Summary
+runs: 15; test results ok: 15
+seed lines: 15

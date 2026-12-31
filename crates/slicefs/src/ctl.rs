@@ -245,6 +245,13 @@ pub(crate) enum Reply {
 pub(crate) enum Outcome {
     Ok(Reply),
     Error(String),
+    /// The request gave up on a busy store (`MetaError::Busy`): the text of
+    /// the server, which names the stall limit. The client gives an error
+    /// with `MetaError::Busy` as its source, so the CLI exits 75 (owner
+    /// answer Q2 of Phase 71). An additive value (decision A9): the schema
+    /// stays 1. An older client fails to parse it and exits 1, as it exits
+    /// 1 for a busy commit.
+    Busy(String),
 }
 
 /// One response.
@@ -532,18 +539,77 @@ pub(crate) fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The error of a request on the server: the text for the client, and
+/// whether the request gave up on a busy store. A busy failure goes to the
+/// client as [`Outcome::Busy`], every other one as [`Outcome::Error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failed {
+    text: String,
+    busy: bool,
+}
+
+impl Failed {
+    /// The failure of the error `e`: its text, and busy when its chain says
+    /// that the store is busy (`crate::is_busy_error`).
+    pub(crate) fn of(e: &(dyn Error + 'static)) -> Failed {
+        Failed { text: e.to_string(), busy: crate::is_busy_error(e) }
+    }
+
+    /// The text of this failure.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The reply value of this failure.
+    fn outcome(self) -> Outcome {
+        if self.busy { Outcome::Busy(self.text) } else { Outcome::Error(self.text) }
+    }
+}
+
+impl From<String> for Failed {
+    /// A failure that is not busy.
+    fn from(text: String) -> Failed {
+        Failed { text, busy: false }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A commit of `root commit` that did not work: `commit failed: <error>`,
+/// with the error of the commit as its source, so a busy give-up
+/// (`MetaError::Busy`) stays visible to [`Failed::of`].
+#[derive(Debug)]
+struct CommitFailed(slicefs_traits::metadata::MetaError);
+
+impl std::fmt::Display for CommitFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "commit failed: {}", self.0)
+    }
+}
+
+impl Error for CommitFailed {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// Run one request on the mount `fs` of `store`, with the services of `app`.
-/// The notes go with the reply and with an error.
-pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
+/// The notes go with the reply and with an error. A request that gave up on
+/// a busy store gives a busy [`Failed`] (owner answer Q2 of Phase 71).
+pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, Failed>, Vec<String>) {
     match op {
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
             let r = commit(app, fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
-            (r.map_err(|e| e.to_string()), notes)
+            (r.map_err(|e| Failed::of(&*e)), notes)
         }
         // This server serves one session (a program that embeds SliceFS
         // through `start()` serves its own): it adds no mount.
-        Op::Mount { .. } => (Err(no_more_mounts(store)), Vec::new()),
+        Op::Mount { .. } => (Err(no_more_mounts(store).into()), Vec::new()),
         Op::Stats => (Ok(Reply::Stats { live: crate::stats::LiveStats::of(&fs.busy_counters()) }), Vec::new()),
     }
 }
@@ -568,9 +634,10 @@ pub(crate) const ENDING: &str = "the mount is ending; its final commit holds the
 /// 3. the kind: a branch or a temporary branch;
 /// 4. the mounted branch: with no change (no uncommitted change and no open
 ///    file with a write since its last stamp, research F3), its head and no
-///    write; else the commit of the commit timer and the unmount
-///    ([`commit_timer::commit_now`]), which returns after the sync. Another
-///    ref: its head, no write;
+///    write; else the commit of the commit timer and the unmount on the
+///    busy retry ([`commit_timer::commit_retrying`]: a busy store makes it
+///    try a whole commit again while the store makes progress), which
+///    returns after the sync. Another ref: its head, no write;
 /// 5. `snapshot`: the tag at the commit of step 4, in the same request
 ///    (research F5). The expiry pass runs before step 2, and its notes go
 ///    with the reply (research F10).
@@ -607,7 +674,17 @@ fn commit(
     };
     crate::roots::committable(&info)?;
     let (commit, new) = if mine == Some(info.id) && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
-        match commit_timer::commit_now(fs, &fs.commit_gate(), message, &head).map_err(|e| format!("commit failed: {e}"))? {
+        // The head lock is the one lock that the retry may hold in a pause
+        // (D-03): it keeps the commit the head of the branch up to the tag.
+        let opts = crate::handlers::RetryOpts { allow_ranks: &[chunk_store::sync::Rank::Head], ..crate::handlers::RetryOpts::default() };
+        // D-15: the cut of each try hands back at once (zero): the
+        // sustained-writes test ends with success in 3 of 3 runs with a gate
+        // hold of 0 for each try, and `SLOT_YIELD` would block all requests
+        // for up to 10 s. The retry keeps the next free slot for its next cut
+        // (review WR-01, plan 71-16: `storage_engine::SlotReservation`), so
+        // writers that fill the slots again cannot keep the commit busy.
+        let hand_back = Some(std::time::Duration::ZERO);
+        match commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, hand_back, opts).map_err(CommitFailed)? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }
@@ -679,9 +756,15 @@ impl Responder {
 
     /// Answer the request with `result` and `notes`.
     pub(crate) fn answer(self, result: Result<Reply, String>, notes: Vec<String>) {
+        self.answer_failed(result.map_err(Failed::from), notes);
+    }
+
+    /// Answer the request with `result` of [`handle`] and `notes`: a busy
+    /// failure is [`Outcome::Busy`].
+    pub(crate) fn answer_failed(self, result: Result<Reply, Failed>, notes: Vec<String>) {
         let outcome = match result {
             Ok(reply) => Outcome::Ok(reply),
-            Err(e) => Outcome::Error(e),
+            Err(e) => e.outcome(),
         };
         self.write(outcome, notes);
     }
@@ -1658,12 +1741,19 @@ pub(crate) struct MountEnd {
     pub error: Option<String>,
     /// The lines of the end (the line of a removed temp ref).
     pub lines: Vec<Line>,
+    /// The error of the end is a final unit that gave up on a busy store and
+    /// left the write log (owner answer Q2 of Phase 71: the client exits
+    /// 75). An additive field: the schema stays 1, and a record with no
+    /// such field (an older store process) reads as not busy.
+    #[serde(default)]
+    pub busy: bool,
 }
 
 impl MountEnd {
-    /// An end with `error` and `lines`.
-    pub(crate) fn new(error: Option<String>, lines: Vec<Line>) -> Self {
-        MountEnd { schema: END_SCHEMA, error, lines }
+    /// An end with the failure `error` and `lines`.
+    pub(crate) fn new(error: Option<Failed>, lines: Vec<Line>) -> Self {
+        let busy = error.as_ref().is_some_and(|f| f.busy);
+        MountEnd { schema: END_SCHEMA, error: error.map(|f| f.text), lines, busy }
     }
 }
 
@@ -1686,6 +1776,8 @@ pub(crate) struct Joined {
     pub lines: Vec<Line>,
     /// The error of the end (a failed final commit).
     pub error: Option<String>,
+    /// The error of the end is busy ([`MountEnd::busy`]).
+    pub busy: bool,
 }
 
 /// The client of a later `slicefs mount` (D1, D2 of Phase 60): send
@@ -1751,7 +1843,7 @@ pub(crate) fn join(
     if read.schema != END_SCHEMA {
         return Err(format!("{} has schema {}; this client takes schema {END_SCHEMA}", end.display(), read.schema).into());
     }
-    Ok(Joined { mount_id, lines: read.lines, error: read.error })
+    Ok(Joined { mount_id, lines: read.lines, error: read.error, busy: read.busy })
 }
 
 /// The error of [`join`] when the server of the store is not a store process
@@ -1972,7 +2064,41 @@ fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Erro
             }
             Err(e.into())
         }
+        Outcome::Busy(text) => {
+            for note in &r.notes {
+                eprintln!("{note}");
+            }
+            Err(Box::new(BusyReply { text, busy: slicefs_traits::metadata::MetaError::busy_unknown() }))
+        }
     }))
+}
+
+/// The error of a busy reply ([`Outcome::Busy`]): it prints the text of the
+/// server (it names the stall limit), and its source is `MetaError::Busy`,
+/// so the CLI exits 75 for it (owner answer Q2 of Phase 71).
+#[derive(Debug)]
+struct BusyReply {
+    text: String,
+    busy: slicefs_traits::metadata::MetaError,
+}
+
+/// A busy error with the text `text` ([`BusyReply`]): its source is
+/// `MetaError::Busy`. The end of a mount that gave up on a busy store
+/// (`mount::end_result`, the `.end` record of a joined mount) uses it.
+pub(crate) fn busy_error(text: String) -> Box<dyn Error + Send + Sync> {
+    Box::new(BusyReply { text, busy: slicefs_traits::metadata::MetaError::busy_unknown() })
+}
+
+impl std::fmt::Display for BusyReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Error for BusyReply {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.busy)
+    }
 }
 
 /// Parse and check the reply `body` of `id`.
@@ -1985,7 +2111,7 @@ fn parse_response(body: &[u8], id: &RefId) -> Result<Response, Box<dyn Error>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -2250,7 +2376,7 @@ mod tests {
 
     /// A store with a `ctl/` folder whose `server.lock` the test holds (a
     /// live server that serves only when the test calls `serve_once`).
-    fn held_server() -> (tempfile::TempDir, PathBuf, File) {
+    pub(crate) fn held_server() -> (tempfile::TempDir, PathBuf, File) {
         let tmp = tempfile::TempDir::new().unwrap();
         let ctl = tmp.path().join(CTL_DIR);
         std::fs::create_dir(&ctl).unwrap();
@@ -2271,7 +2397,7 @@ mod tests {
     }
 
     /// Wait until `ctl` has a request file; fail after 10 s.
-    fn wait_for_request(ctl: &Path) {
+    pub(crate) fn wait_for_request(ctl: &Path) {
         let t = Instant::now();
         while !std::fs::read_dir(ctl).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "req")) {
             assert!(t.elapsed() < Duration::from_secs(10), "the client wrote no request");
@@ -2400,7 +2526,7 @@ mod tests {
     }
 
     /// A mount ID made of the digit `c`.
-    fn mid(c: char) -> String {
+    pub(crate) fn mid(c: char) -> String {
         c.to_string().repeat(32)
     }
 
@@ -2500,11 +2626,52 @@ mod tests {
         });
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(10)).expect("the mount started"), (mid('c'), start));
         let end = vec![Line { stream: Stream::Out, text: "temp branch x removed".into() }];
-        write_mount_end(&app(), &store, &mid('c'), &MountEnd::new(Some("the final commit failed".into()), end.clone())).unwrap();
+        write_mount_end(&app(), &store, &mid('c'), &MountEnd::new(Some(Failed::from("the final commit failed".to_owned())), end.clone())).unwrap();
         lock.unwrap().release();
         let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
-        assert_eq!(joined, Joined { mount_id: mid('c'), lines: end, error: Some("the final commit failed".into()) });
+        assert_eq!(joined, Joined { mount_id: mid('c'), lines: end, error: Some("the final commit failed".into()), busy: false });
         assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)], "join removed .end");
+        drop(server);
+    }
+
+    /// Owner answer Q2 (Plan 71-12): the `.end` record of a joined mount
+    /// carries the busy fact. A busy failure writes `busy: true`, and the
+    /// record round-trips. A record of the old shape (schema 1 with no
+    /// `busy` field) parses as not busy. The client (`join`) gives the busy
+    /// fact of the record it reads.
+    #[test]
+    fn a_mount_end_record_carries_the_busy_fact() {
+        let text = "the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed";
+        let busy = Failed::of(&slicefs_traits::metadata::MetaError::busy(Some(Duration::from_secs(7)), None));
+        let end = MountEnd::new(Some(Failed { text: text.to_owned(), busy: busy.busy }), Vec::new());
+        assert!(end.busy, "a busy failure must give a busy record: {end:?}");
+        assert_eq!(end.error.as_deref(), Some(text));
+        let body = serde_json::to_vec(&end).unwrap();
+        assert_eq!(serde_json::from_slice::<MountEnd>(&body).unwrap(), end, "the busy record round-trips");
+        let plain = MountEnd::new(Some(Failed::from(text.to_owned())), Vec::new());
+        assert!(!plain.busy, "a failure that is not busy gives no busy record");
+        let old = br#"{"schema":1,"error":"the final commit failed","lines":[]}"#;
+        let read: MountEnd = serde_json::from_slice(old).expect("a record of the old shape (no busy field) must parse");
+        assert_eq!(read, MountEnd { schema: END_SCHEMA, error: Some("the final commit failed".to_owned()), lines: Vec::new(), busy: false });
+
+        // The client reads the busy fact from the `.end` of its mount.
+        let (tmp, ctl, server) = held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {}).map_err(|e| e.to_string()));
+        });
+        wait_for_request(&ctl);
+        let mut lock = None;
+        serve_once(&ctl, || false, |_, r| {
+            lock = Some(take_mount_lock(&app(), &store, &mid('f'), Path::new("/m/b")).unwrap());
+            r.answer(Ok(Reply::Mounted { mount_id: mid('f'), lines: Vec::new() }), Vec::new());
+        });
+        write_mount_end(&app(), &store, &mid('f'), &end).unwrap();
+        lock.unwrap().release();
+        let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
+        assert_eq!(joined, Joined { mount_id: mid('f'), lines: Vec::new(), error: Some(text.to_owned()), busy: true });
         drop(server);
     }
 
@@ -2533,7 +2700,7 @@ mod tests {
         write_mount_end(&app(), &store, &mid('e'), &MountEnd::new(None, Vec::new())).unwrap();
         drop(server);
         let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
-        assert_eq!(joined, Joined { mount_id: mid('e'), lines: Vec::new(), error: None });
+        assert_eq!(joined, Joined { mount_id: mid('e'), lines: Vec::new(), error: None, busy: false });
         drop(lock);
     }
 
@@ -2952,5 +3119,42 @@ mod tests {
         std::os::unix::fs::FileExt::write_all_at(&prepared.mounted.as_ref().unwrap().0, b"4242", 0).unwrap();
         assert_eq!(mount_pid(&app(), tmp.path()), None);
         drop(prepared);
+    }
+
+    /// Owner answer Q2, A9: a busy reply of the server (`"busy"` on the
+    /// wire, schema 1) gives an error whose text is the text of the server
+    /// (the line that the CLI prints names the stall limit) and whose source
+    /// is `MetaError::Busy`, so the CLI exits 75. The notes of the reply do
+    /// not go into the error.
+    #[test]
+    fn a_busy_reply_keeps_the_text_of_the_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(41);
+        let text = "commit failed: the store is busy: it made no progress for 60 s (no pack upload ended); try the call again";
+        write_reply(dir, &a, Outcome::Busy(text.to_owned()), vec!["note: an ended ref was removed".to_owned()]);
+        let body = std::fs::read_to_string(dir.join(format!("{a}.res"))).unwrap();
+        assert!(body.contains(r#""busy":"#) && body.contains(r#""schema":1"#), "the wire form: {body}");
+        let e = match take_response(&dir.join(format!("{a}.res")), &a).unwrap() {
+            Some(Err(e)) => e,
+            Some(Ok(r)) => panic!("an error, not {r:?}"),
+            None => panic!("no reply"),
+        };
+        assert_eq!(e.to_string(), text, "the error prints the text of the server");
+        assert!(crate::is_busy_error(&*e), "the error has no MetaError::Busy in its chain: {e:?}");
+        let source = e.source().expect("the busy error has a source");
+        assert!(
+            matches!(source.downcast_ref::<slicefs_traits::metadata::MetaError>(), Some(slicefs_traits::metadata::MetaError::Busy { .. })),
+            "the source is not MetaError::Busy: {source:?}"
+        );
+        // An error reply stays a plain text with no busy fact.
+        let b = id(42);
+        write_reply(dir, &b, Outcome::Error("commit failed: no such ref".to_owned()), Vec::new());
+        let plain = match take_response(&dir.join(format!("{b}.res")), &b).unwrap() {
+            Some(Err(e)) => e,
+            other => panic!("an error, not {:?}", other.map(|r| r.map(|(reply, _)| reply))),
+        };
+        assert_eq!(plain.to_string(), "commit failed: no such ref");
+        assert!(!crate::is_busy_error(&*plain), "a plain error reply is not busy");
     }
 }

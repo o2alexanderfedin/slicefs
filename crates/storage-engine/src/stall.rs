@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -54,6 +54,9 @@ pub struct Stall {
     seen: u64,
     since: Duration,
     limit: Duration,
+    /// The wait started in the state of an earlier give-up (see
+    /// [`Stall::given_up`]): it is stalled until the count changes.
+    over: bool,
 }
 
 /// What [`Stall::check`] says.
@@ -70,21 +73,35 @@ pub enum StallVerdict {
 impl Stall {
     /// A wait that starts at `now` with the count `progress`.
     pub fn new(progress: u64, now: Duration, limit: Duration) -> Stall {
-        Stall { seen: progress, since: now, limit }
+        Stall { seen: progress, since: now, limit, over: false }
     }
 
-    /// True when the count did not change for `limit`. A change of the count
+    /// A wait that starts at `now` with the count `progress` in the state of
+    /// an earlier give-up of the same count (see [`crate::Store::note_give_up`]): the store
+    /// made no progress for a whole limit before this wait, and none since.
+    /// It is stalled at once. A change of the count ends that state, and
+    /// the wait then has the whole `limit` from the change.
+    pub fn given_up(progress: u64, now: Duration, limit: Duration) -> Stall {
+        Stall { over: true, ..Stall::new(progress, now, limit) }
+    }
+
+    /// True when the count did not change for `limit` (or, for a wait of
+    /// [`Stall::given_up`], did not change at all). A change of the count
     /// (any change, not only an increase) starts the time again at `now`.
     pub fn observe(&mut self, progress: u64, now: Duration) -> bool {
         if progress != self.seen {
             self.seen = progress;
             self.since = now;
+            self.over = false;
         }
-        now.saturating_sub(self.since) >= self.limit
+        self.over || now.saturating_sub(self.since) >= self.limit
     }
 
     /// The time to the stall, if the count does not change from `now`.
     pub fn left(&self, now: Duration) -> Duration {
+        if self.over {
+            return Duration::ZERO;
+        }
         self.limit.saturating_sub(now.saturating_sub(self.since))
     }
 
@@ -96,6 +113,74 @@ impl Stall {
         }
         if self.observe(progress, now) { StallVerdict::Stalled } else { StallVerdict::Wait }
     }
+}
+
+/// The give-up mark of a store (plan 71-18): the progress count at which a
+/// wait on the store gave up busy at its stall limit.
+///
+/// The rule: when a wait gives up because the store made no progress for
+/// the whole stall limit, the store is in a "no progress since then" state.
+/// A later wait on the same store (the same progress count) that starts in
+/// that state ends busy at once: a second stall limit with no progress could
+/// only wait. The first change of the count (an upload end) ends the state,
+/// and the next wait has the whole stall limit again. A wait that started
+/// before the give-up keeps its own stall from its own start.
+///
+/// The mark holds the count of the give-up, not a flag: a wait is in the
+/// state only when its own snapshot of the count is that count. So no code
+/// has to clear it at an upload end, and a mark that came late matches
+/// nothing. Two give-ups keep the higher count (the count only goes up). The
+/// mark also holds the identity of the progress counter (`counter`, the
+/// address of its `Arc`): a mark never matches the count of another counter,
+/// also when two stores share the mark. A caller reads the count, then the
+/// mark, then the count again ([`crate::Store::in_give_up_at`]), so a mark
+/// that a give-up noted after an old count was read cannot pair with that
+/// old count.
+///
+/// It lives in the own part of the [`StopFlag`] of the store: the clones of
+/// one `Store` share it, as they share `Store::progress`. So `Store` keeps
+/// its fields (plan 71-18: a new field would break a program that builds a
+/// `Store` with a struct expression).
+#[derive(Debug, Default)]
+pub(crate) struct GiveUpMark(Mutex<Mark>);
+
+/// The value of a [`GiveUpMark`]: the counter and its count + 1 (0: no
+/// give-up yet).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mark {
+    counter: usize,
+    count: u64,
+}
+
+impl GiveUpMark {
+    /// A wait gave up busy with the count `progress` of the counter
+    /// `counter`, which did not change for its whole stall limit.
+    pub(crate) fn note(&self, counter: usize, progress: u64) {
+        let mut m = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = progress.saturating_add(1);
+        if m.counter != counter {
+            *m = Mark { counter, count };
+        } else {
+            m.count = m.count.max(count);
+        }
+    }
+
+    /// True when the mark says: the counter `counter` has had the count
+    /// `progress` since a give-up.
+    pub(crate) fn holds(&self, counter: usize, progress: u64) -> bool {
+        let m = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        m.count != 0 && m.counter == counter && m.count == progress.saturating_add(1)
+    }
+}
+
+/// The own part of a [`StopFlag`]: the stop of one store, the give-up mark
+/// of that store, and the count of the pack writes of the store that
+/// returned (see `Store::activity`).
+#[derive(Debug, Default)]
+struct Own {
+    stopped: AtomicBool,
+    gave_up: GiveUpMark,
+    writes_ended: std::sync::atomic::AtomicU64,
 }
 
 /// The stop flag of a store: two levels behind one handle.
@@ -111,13 +196,13 @@ impl Stall {
 #[derive(Clone, Debug, Default)]
 pub struct StopFlag {
     process: Arc<AtomicBool>,
-    own: Arc<AtomicBool>,
+    own: Arc<Own>,
 }
 
 impl StopFlag {
     /// True when the process part or the own part is set.
     pub fn is_set(&self) -> bool {
-        self.process.load(Ordering::Acquire) || self.own.load(Ordering::Acquire)
+        self.process.load(Ordering::Acquire) || self.own.stopped.load(Ordering::Acquire)
     }
 
     /// The first stop signal: every store that shares the process part stops.
@@ -127,18 +212,73 @@ impl StopFlag {
 
     /// The end of one mount: only the handles that share this own part stop.
     pub fn stop_own(&self) {
-        self.own.store(true, Ordering::Release);
+        self.own.stopped.store(true, Ordering::Release);
+    }
+
+    /// The give-up mark of the store of this handle (plan 71-18), in the
+    /// own part.
+    pub(crate) fn gave_up(&self) -> &GiveUpMark {
+        &self.own.gave_up
+    }
+
+    /// A pack write of the store returned (ok or error), before the engine
+    /// counts the end of its upload (plan 71-18).
+    pub(crate) fn note_write_ended(&self) {
+        self.own.writes_ended.fetch_add(1, Ordering::Release);
+    }
+
+    /// The pack writes of the store that returned so far.
+    pub(crate) fn writes_ended(&self) -> u64 {
+        self.own.writes_ended.load(Ordering::Acquire)
     }
 
     /// A handle with the same process part and a new own part.
     pub fn for_store(&self) -> StopFlag {
-        StopFlag { process: Arc::clone(&self.process), own: Arc::new(AtomicBool::new(false)) }
+        StopFlag { process: Arc::clone(&self.process), own: Arc::default() }
     }
 }
 
 thread_local! {
     /// The hand-back of the calling thread (see [`HandBack`]).
     static HAND_BACK: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// The own stall of the calling thread (see [`OwnStall`]).
+    static OWN_STALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A thread scope in which each wait for an upload has its own stall limit,
+/// also when it starts in the state of an earlier give-up of the store (plan
+/// 71-18, see `Store::note_give_up`). For a step whose wait can still change
+/// the result: the final commit at the unmount of a mount, which is the last
+/// chance to keep the changes when no write log can give them back. A store
+/// that makes progress within that stall limit then keeps them.
+///
+/// The scope is RAII: its drop gives back the value before it, also at a
+/// panic. Scopes nest. A scope stays on its thread.
+#[doc(hidden)]
+#[must_use = "the drop of the scope ends the own stall"]
+pub struct OwnStall {
+    /// The value of the thread before this scope.
+    before: bool,
+    /// The value is a value of the thread: the scope stays on its thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl OwnStall {
+    /// Start a scope of own stalls on the calling thread.
+    pub fn enter() -> OwnStall {
+        OwnStall { before: OWN_STALL.with(|c| c.replace(true)), _thread: PhantomData }
+    }
+
+    /// True when the calling thread is in a scope of own stalls.
+    pub fn current() -> bool {
+        OWN_STALL.with(Cell::get)
+    }
+}
+
+impl Drop for OwnStall {
+    fn drop(&mut self) {
+        OWN_STALL.with(|c| c.set(self.before));
+    }
 }
 
 /// The hand-back of a put that waits for a free upload slot: after this

@@ -14,7 +14,7 @@ use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetaError;
 
 use crate::store::{for_each_referenced, Ref};
-use crate::store_io::{to_id, NodeReader};
+use crate::store_io::{busy_or, to_id, NodeReader};
 
 /// The closure check of a raw-hash ref (protocol C step 3, phase 32): every
 /// object that a GC mark of `commit` would keep exists. That is the commit
@@ -70,9 +70,11 @@ fn walk_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey, ever
 /// The view of the commit `commit`, from its object. A read I/O error stays
 /// `MetaError::Io`.
 fn view_of(cs: &ChunkStore, commit: &ObjectKey) -> Result<Option<crate::commit::View>, MetaError> {
-    let bytes = crate::store_io::get_object(cs, commit).map_err(|e| match e {
-        chunk_store::Error::Io(e) => MetaError::Io(e),
-        e => MetaError::Corrupted(format!("commit {}: {e}", commit.to_hex())),
+    let bytes = crate::store_io::get_object(cs, commit).map_err(|e| {
+        busy_or(e, |e| match e {
+            chunk_store::Error::Io(e) => MetaError::Io(e),
+            e => MetaError::Corrupted(format!("commit {}: {e}", commit.to_hex())),
+        })
     })?;
     let c = crate::commit::Commit::decode(&bytes).map_err(|e| MetaError::Corrupted(format!("commit {}: {e}", commit.to_hex())))?;
     Ok(c.view)
@@ -83,8 +85,10 @@ fn check_object(present: &mut Present<'_>, key: &ObjectKey) -> Result<(), MetaEr
     match present(&to_id(key)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(MetaError::Corrupted(format!("object {} is missing", key.to_hex()))),
-        Err(chunk_store::Error::Io(e)) => Err(MetaError::Io(e)),
-        Err(e) => Err(MetaError::Corrupted(format!("object {}: {e}", key.to_hex()))),
+        Err(e) => Err(busy_or(e, |e| match e {
+            chunk_store::Error::Io(e) => MetaError::Io(e),
+            e => MetaError::Corrupted(format!("object {}: {e}", key.to_hex())),
+        })),
     }
 }
 
@@ -125,11 +129,13 @@ fn check_value(cs: &ChunkStore, key: &ObjectKey, present: &mut Present<'_>) -> R
         }
     })
     .and_then(|()| failed.map_or(Ok(()), Err))
-    .map_err(|e| match e {
-        // A read I/O error (or a store wait timeout), also one of the index,
+    .map_err(|e| {
+        // A busy store is `Busy`. A read I/O error, also one of the index,
         // is not a lost object.
-        chunk_store::Error::Io(e) => MetaError::Io(e),
-        e => MetaError::Corrupted(format!("object {}: {e}", key.to_hex())),
+        busy_or(e, |e| match e {
+            chunk_store::Error::Io(e) => MetaError::Io(e),
+            e => MetaError::Corrupted(format!("object {}: {e}", key.to_hex())),
+        })
     })?;
     match missing {
         Some(id) => Err(MetaError::Corrupted(format!("object {id:?} of value {} is missing", key.to_hex()))),

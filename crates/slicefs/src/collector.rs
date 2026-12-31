@@ -265,8 +265,29 @@ pub fn run_rounds_checked(
     say: &mut dyn FnMut(&str),
     check: GuardCheck<'_>,
 ) -> Result<Collected> {
-    let start = store.clock.now();
     let mut all = Collected::default();
+    run_rounds_into(collector, store, opts, stay, say, check, &mut all)?;
+    Ok(all)
+}
+
+/// [`run_rounds_checked`] that adds the sums to `all`, so the caller keeps
+/// the sums of the rounds before an error (`slicefs gc`: a failed index step
+/// of an earlier round wins over a busy round, the gc decision of Plan 71-12).
+///
+/// # Errors
+///
+/// As [`run_rounds_checked`]. `all` then has the sums of the rounds before
+/// the error.
+pub(crate) fn run_rounds_into(
+    collector: &dyn Collector,
+    store: &Store,
+    opts: &CollectOptions,
+    stay: Duration,
+    say: &mut dyn FnMut(&str),
+    check: GuardCheck<'_>,
+    all: &mut Collected,
+) -> Result<()> {
+    let start = store.clock.now();
     let mut rounds = 0;
     loop {
         rounds += 1;
@@ -289,15 +310,15 @@ pub fn run_rounds_checked(
                 all.tombstones += c.tombstones;
                 all.skipped += c.skipped;
                 (all.damaged, all.missing) = (c.damaged, c.missing);
-                add_index(&mut all, &c);
+                add_index(all, &c);
                 !worked(&c)
             }
         };
         let within = store.clock.now().saturating_sub(start) < stay;
         match (idle, within) {
-            (true, false) => return Ok(all),
+            (true, false) => return Ok(()),
             (true, true) => store.clock.sleep(store.t.poll),
-            (false, false) if rounds >= MOST_ROUNDS => return Ok(all),
+            (false, false) if rounds >= MOST_ROUNDS => return Ok(()),
             (false, _) => {}
         }
     }

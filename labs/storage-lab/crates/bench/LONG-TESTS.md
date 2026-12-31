@@ -35,7 +35,7 @@ They are NOT RUN too.
 Every command starts with this text:
 
 ```sh
-cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-bench -- run --candidate stub --backend mem --scale full --rev "$REV"
+cargo +1.101.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-bench -- run --candidate stub --backend mem --scale full --rev "$REV"
 ```
 
 and goes on with the text of its row. The whole command is on one line.

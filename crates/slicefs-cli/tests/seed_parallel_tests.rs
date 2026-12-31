@@ -199,6 +199,13 @@ fn ref_names(app: &slicefs::App, store: &Path) -> Vec<String> {
     slicefs_cli::open::ref_map(app, store).unwrap().list_all().unwrap().into_iter().map(|r| r.engine_name).collect()
 }
 
+/// The keys of the lease records of `store`.
+fn leases(app: &slicefs::App, store: &Path) -> Vec<String> {
+    use slicefs::StoreOpener;
+    let bare = app.open_store(&slicefs::Location::Dir(store.to_path_buf()), &slicefs::OpenMode::bare()).unwrap();
+    bare.values.list(storage::Space::Lease, "", None, 1000).unwrap().into_iter().map(|(k, _)| k).collect()
+}
+
 #[test]
 fn a_slow_file_holds_at_most_2n_in_flight() {
     let _dog = common::watchdog("a_slow_file_holds_at_most_2n_in_flight", LIMIT);
@@ -277,6 +284,9 @@ fn a_file_error_stops_the_seed() {
         let err = seed::run_seed_opts(&app, store, &src, opts).expect_err("the seed stops").to_string();
         assert!(err.contains(&src.join("f07").display().to_string()) && err.contains("the file went away"), "the error names the file: {err}");
         assert_eq!(ends.load(Ordering::SeqCst), JOBS + 1, "the walk thread and every worker ended");
+        // A failed build does not close its front (Plan 71-17): the drop of
+        // the front gives the lease back.
+        assert!(leases(&app, store).is_empty(), "the failed seed left a lease record: {:?}", leases(&app, store));
     };
 
     // A new store (made by `store create`): no ref.

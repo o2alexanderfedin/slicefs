@@ -332,3 +332,34 @@ fn gc_with_no_collector_ends_after_one_idle_round_and_still_ends_a_pin() {
     assert!(gone(&before, &after).is_empty(), "no pack goes: {:?}\n{report}", gone(&before, &after));
     assert_eq!(after.len(), before.len(), "the pack count is unchanged:\n{report}");
 }
+
+/// A collector whose rounds give up on a busy store: the engine error `Busy`,
+/// as a flush of the copied objects gives it after the stall limit with no
+/// upload end.
+struct BusyRounds;
+
+impl Collector for BusyRounds {
+    fn collect(&self, _step: &CollectStep<'_>, _opts: &CollectOptions) -> storage_engine::Result<Collected> {
+        Err(storage_engine::Error::Busy(Duration::from_secs(60)))
+    }
+}
+
+/// Owner answer Q2 of Phase 71: `slicefs gc` whose round gives up on a busy
+/// store ends with an error that the CLI maps to exit status 75 ("the store
+/// is busy, try again"). The round error keeps its engine type through the
+/// gc run; before, gc made text of it and exited 1. The text stays the same.
+#[test]
+fn gc_whose_round_gives_up_on_a_busy_store_exits_75() {
+    let _dog = common::watchdog("gc_whose_round_gives_up_on_a_busy_store_exits_75", LIMIT);
+    let clock = ManualClock::new();
+    let (app, calls, _) = app_around(&clock, Arc::new(BusyRounds));
+    let dir = TempDir::new().unwrap();
+    let store = seeded_on(&app, dir.path());
+    let calls_before = calls.load(Ordering::SeqCst);
+
+    let e = clock.drive(STEP, LIMIT, || gc_report(&app, &store, &GcOptions::default())).unwrap_err();
+    assert_eq!(e.to_string(), "gc: all upload slots stayed busy for 60000 ms");
+    assert!(slicefs::is_busy_error(&*e), "the busy round lost its type: {e:?}");
+    assert_eq!(slicefs_cli::cmd::exit_code(&*e, 1), slicefs_cli::cmd::EX_TEMPFAIL, "{e:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1, "gc stops at the first busy round");
+}

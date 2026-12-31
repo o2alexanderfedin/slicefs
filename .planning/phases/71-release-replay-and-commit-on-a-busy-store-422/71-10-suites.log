@@ -1,0 +1,140 @@
+# HEAD 29721035c132ea9d4e43274febe4cc0dfa9278fb
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# suite: -p slicefs-cli --test crash_inproc
+   Compiling slicefs-cli v2.9.2 (<repo>/crates/slicefs-cli)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.81s
+     Running tests/crash_inproc/main.rs (target/debug/deps/crash_inproc-e0c8dfba5ad030f8)
+
+running 57 tests
+test content::tests::same_tag_same_offset_same_bytes ... ok
+test content::tests::two_tags_differ ... ok
+test content::tests::bytes_do_not_depend_on_block_size ... ok
+test check::tests::clean_fails_when_hi_has_no_d_record ... ok
+test check::tests::pass_at_lo ... ok
+test check::tests::fail_when_a_synced_change_is_missing ... ok
+test check::tests::fail_on_a_folder_in_place_of_a_file ... ok
+test halted_host_rounds_child ... ignored, runs as the child of a_halted_host_settles_the_clock_and_ends, with CRASH_INPROC_HALTED_CHILD set
+test journal::tests::a_bad_head_or_a_torn_line_is_refused ... ok
+test journal::tests::a_bad_record_before_the_cut_one_is_still_refused ... ok
+test journal::tests::a_cut_last_record_counts_as_absent ... ok
+test check::tests::model_out_of_a_partial_pass_is_the_tree ... ok
+test journal::tests::a_gap_in_the_s_numbers_is_refused ... ok
+test check::tests::clean_fails_on_the_model_before_hi ... ok
+test check::tests::in_flight_write_cut_before_the_old_end ... ok
+test journal::tests::a_good_journal_parses ... ok
+test journal::tests::a_record_of_an_operation_that_did_not_start_is_refused ... ok
+test journal::tests::an_e_record_must_be_the_last_record ... ok
+test load::tests::bucket_wait_is_the_missing_bytes_over_the_rate ... ok
+test model::tests::invalid_operations_are_refused ... ok
+test model::tests::op_text_round_trips ... ok
+test model::tests::rename_of_a_file_over_a_file_replaces_it ... ok
+test model::tests::rename_of_a_folder_moves_every_path_below_it ... ok
+test check::tests::pass_between_lo_and_hi ... ok
+test the_env_values_parse_strictly ... ok
+test check::tests::fail_on_a_path_that_no_operation_made ... ok
+test load::tests::generator_is_seeded ... ok
+test check::tests::in_flight_write_with_nothing_written ... ok
+test check::tests::in_flight_write_cut_at_4096 ... ok
+test check::tests::clean_passes_on_the_model_at_hi ... ok
+test check::tests::fail_on_a_partial_write_of_an_operation_that_is_not_the_last ... ok
+test check::tests::manifest_is_stable_and_names_the_changed_file ... ok
+test check::tests::a_cut_last_record_passes_crashed_and_is_refused_clean ... ok
+test check::tests::fail_on_one_changed_byte ... ok
+test check::tests::fail_on_an_eio_record ... ok
+test check::tests::fail_on_a_size_that_no_operation_made ... ok
+test check::tests::pass_at_hi ... ok
+test check::tests::in_flight_write_cut_one_byte_short ... ok
+test check::tests::clean_fails_on_any_e_record ... ok
+test journal::tests::the_writer_gives_a_journal_that_parses ... ok
+test check::tests::pass_on_a_last_e_record_of_a_lost_connection ... ok
+test check::tests::fail_on_a_part_of_a_write_that_is_not_a_prefix ... ok
+test model::tests::file_ops_match_a_byte_vector ... ok
+test the_fixed_seeds_hit_every_kind_of_stop ... ok
+01a2bff9-5818-7b0d-8c18-347c949e38e6
+01a2bff9-583f-7ad1-8ef7-629b7dc6c4b2
+01a2bff9-5839-7ac7-a185-5aa4df347781
+01a2bff9-585f-7cc8-a0aa-f37cd7b36d62
+01a2bff9-5865-782b-9b59-42d5f89ea9a4
+01a2bff9-5866-7439-959a-1db84c0a2f51
+01a2bff9-5868-7bd4-b85d-e440d1f05aff
+01a2bff9-5868-793f-9ed1-2fd6a49a1ee4
+01a2bff9-586a-7478-a9f7-eb39e7432df3
+01a2bff9-5869-7fff-8f58-42ad8ef7907f
+01a2bff9-5868-7f93-8bee-41e3781da27c
+01a2bff9-586a-7733-8336-62ba3af0089f
+01a2bff9-586b-7a67-9050-d36397ec482e
+01a2bff9-586a-793e-b409-26465a196295
+01a2bff9-5871-7cbe-8b70-9c4e9d6b7ca8
+01a2bff9-587c-7919-a1c5-947c58654e89
+test load::tests::generator_draws_valid_operations_in_the_caps ... ok
+test a_live_host_a_keeps_the_branch_busy_for_host_b ... ok
+test one_seed ... ok
+01a2bff9-5b87-7935-b1d0-c3ea5e063d70
+01a2bff9-5ecb-7c3d-a9ad-0ba1f0a4642b
+test load::tests::exec_gives_the_model_tree ... ok
+01a2bff9-5fdc-760d-9ff2-6c675392a91d
+test a_halted_host_a_is_taken_over_by_host_b ... ok
+01a2bff9-6048-7841-ab2c-ddace98db85e
+01a2bff9-6192-7f82-b1af-fb1851b4449a
+01a2bff9-63bf-73f1-98c1-53095010b81b
+01a2bff9-64ec-7d1e-8da9-bca43faa8b26
+01a2bff9-64f5-74a5-b675-5455196bc39f
+test a_seed_replays_the_same_round ... ok
+01a2bff9-6732-73e7-b0b3-4b750b4e7015
+01a2bff9-6739-7d4c-b145-555319bcf96b
+01a2bff9-6856-727b-a414-c6f77a9ff324
+01a2bff9-6a6f-7267-bbbb-e8c20e6755f0
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... ok
+test crash_rounds ... ok
+01a2bff9-7259-7e07-bc37-c8f0f0c7f737
+01a2bff9-7286-7267-a129-5504ac34c5b3
+01a2bff9-7342-7ac8-b8cc-d265897e5f1e
+01a2bff9-7349-72a9-903f-02e308765a06
+test a_halt_inside_a_store_call_is_taken_over ... ok
+test commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try ... ok
+01a2bff9-7bea-75be-b8ea-c64d0504ca91
+01a2bff9-7bf1-7630-ae15-6bdae5cf098c
+01a2bff9-81dd-7967-a654-1e693fba31e0
+01a2bff9-81e3-749e-877c-41e821a5452c
+test two_roots_replay_their_own_logs ... ok
+test gc_between_the_crash_and_the_remount_of_a ... ok
+test a_halted_host_settles_the_clock_and_ends has been running for over 60 seconds
+test a_halted_host_settles_the_clock_and_ends ... ok
+
+test result: ok. 56 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 70.80s
+
+exit=0
+SUITES runs=1 failed=0

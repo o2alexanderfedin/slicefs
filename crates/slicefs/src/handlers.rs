@@ -116,8 +116,9 @@ pub enum LockResult {
 // ── Results at the request deadline ─────────────────────────────────────────
 
 /// A result that says "this request failed with `errno`". `serve` returns
-/// it, with no handler call, when the request deadline has passed before it
-/// got the commit gate (`SliceFsFilesystem::gate_shared_bounded`).
+/// it, with no handler call, when its wait for the commit gate ended before
+/// it got the gate (`SliceFsFilesystem::gate_shared_bounded`: the request
+/// deadline, `stall_limit` with no progress, or the stop flag).
 pub trait Fails {
     /// The failed result of a request, with `errno`.
     fn fails(errno: i32) -> Self;
@@ -327,9 +328,12 @@ pub fn handle_open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> OpenResult {
     }
 }
 
-/// Handle `release`: finalize write state for `fh` of inode `ino`. Only the
-/// release that finalized the cell (the last write handle) appends a
-/// `Release` record, in its last cell hold; it is written out here.
+/// Handle `release`: finalize write state for `fh` of inode `ino`. One try
+/// of both steps of a release (`SliceFsFilesystem::release_logged`): the
+/// detach of the handle, then the finalize of its cell. A busy store gives
+/// EIO, and the dirty cell stays in the map. Only the release that
+/// finalized the cell (the last write handle) appends a `Release` record,
+/// in its last cell hold; it is written out here.
 pub fn handle_release(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
     let l = logged();
     let (r, lsn) = fs.release_logged(ino, fh, Some(l.time));
@@ -604,17 +608,62 @@ pub enum Retried<T> {
 /// ticks the watchdog of the request pool. Phase 71 maps
 /// `GaveUp { why: Stalled }` of a commit to its typed busy error.
 pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> T, failed: impl Fn(&T) -> bool) -> Retried<T> {
+    retry_busy_with(fs, what, RetryOpts::default(), &mut attempt, failed)
+}
+
+/// The options of [`retry_busy_with`] (D-04). The default is the rule of
+/// [`retry_busy`].
+#[derive(Clone, Copy, Debug)]
+pub struct RetryOpts {
+    /// A set stop flag of the store ends the retry and its pause
+    /// (`GiveUp::Stopped`). Default: true.
+    pub heed_stop: bool,
+    /// A shut-down file system ends the retry (`GiveUp::ShutDown`).
+    /// Default: true.
+    pub heed_shutdown: bool,
+    /// A result is busy when `failed` says so, with no read of the busy mark
+    /// of the thread (a typed busy error, `MetaError::Busy`). Default: false
+    /// (busy is `failed` and the busy mark).
+    pub busy_by_result: bool,
+    /// The lock ranks that this thread may hold in a pause (each held rank
+    /// must be in this list). Default: none.
+    pub allow_ranks: &'static [chunk_store::sync::Rank],
+}
+
+impl Default for RetryOpts {
+    fn default() -> Self {
+        RetryOpts { heed_stop: true, heed_shutdown: true, busy_by_result: false, allow_ranks: &[] }
+    }
+}
+
+/// [`retry_busy`] with the options `opts` (D-04). [`retry_busy`] is this
+/// with `RetryOpts::default()`. The options change four rules, and only
+/// these:
+/// - `heed_stop: false`: the stop flag of the store ends neither the retry
+///   nor a pause (the `Patience` of `Patience::start_retry` with `heed_stop` false), so the
+///   retry ends only at the stall (or a shut down, a deadline);
+/// - `heed_shutdown: false`: a shut-down file system does not end it;
+/// - `busy_by_result: true`: a result is busy when `failed` says so, with
+///   no read of the busy mark of the thread (a typed busy error such as
+///   `MetaError::Busy`, whose busy mark can be gone or on another thread);
+/// - `allow_ranks`: the locks that the thread may hold in a pause. Each
+///   rank that the thread holds must be in the list (D-03: the head lock of
+///   `root commit`).
+#[doc(hidden)]
+pub fn retry_busy_with<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, mut attempt: impl FnMut() -> T, failed: impl Fn(&T) -> bool) -> Retried<T> {
     let clock = fs.clock();
     let start = clock.now();
     // The stall starts before the first attempt.
-    let mut p = Patience::start(fs.content(), fs.stall_limit(), crate::request::deadline());
+    // A retry that starts after a give-up of the store with no progress
+    // since then gives up after its first attempt (plan 71-18).
+    let mut p = Patience::start_retry(fs.content(), fs.stall_limit(), crate::request::deadline(), opts.heed_stop);
     let nap = SyncWait::default();
     let busy = fs.busy_counters();
     let mut pause = crate::retry::PAUSE_MIN;
     let mut tries = 0u32;
     // The reason to give up now, if any; it counts the exit.
     let give_up = |p: &mut Patience| {
-        if fs.is_shut_down() {
+        if opts.heed_shutdown && fs.is_shut_down() {
             return Some(GiveUp::ShutDown);
         }
         match p.check(NO_PART) {
@@ -625,6 +674,9 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
                 Some(GiveUp::Deadline)
             }
             Verdict::Stalled => {
+                // The tries met a busy store and no upload ended for the
+                // stall limit: the give-up state of the store (plan 71-18).
+                p.note_give_up();
                 busy.busy_limit.fetch_add(1, Ordering::Relaxed);
                 Some(GiveUp::Stalled)
             }
@@ -633,7 +685,8 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
     loop {
         clear_store_busy();
         let r = attempt();
-        if !(failed(&r) && take_store_busy()) {
+        let is_busy = if opts.busy_by_result { failed(&r) } else { failed(&r) && take_store_busy() };
+        if !is_busy {
             return Retried::Done(r);
         }
         let mut why = give_up(&mut p);
@@ -644,9 +697,10 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
                 eprintln!("[{}][FUSE] {what}: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress", ts());
             }
             debug_assert!(
-                chunk_store::sync::rank::held().is_empty(),
-                "a {what} pause with a lock held: {:?}",
-                chunk_store::sync::rank::held()
+                chunk_store::sync::rank::held().iter().all(|(rank, _)| opts.allow_ranks.contains(rank)),
+                "a {what} pause with a lock held: {:?} (allowed: {:?})",
+                chunk_store::sync::rank::held(),
+                opts.allow_ranks
             );
             pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| pause_ends(&p));
             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
@@ -688,9 +742,15 @@ fn pause_ends(p: &Patience) -> bool {
 /// up (see `retry_busy`), the last EIO goes to the caller. Any other result
 /// goes to the caller at once.
 pub fn handle_write_retrying(fs: &SliceFsFilesystem, attempt: impl FnMut() -> WriteResult) -> WriteResult {
-    match retry_busy(fs, "write", attempt, |r| matches!(r, WriteResult::Error(libc::EIO))) {
+    match write_retried(fs, "write", attempt) {
         Retried::Done(r) | Retried::GaveUp { last: r, .. } => r,
     }
+}
+
+/// [`handle_write_retrying`] that keeps the typed outcome: the replay of a
+/// `Write` record names the reason of a give-up (D-11).
+pub(crate) fn write_retried(fs: &SliceFsFilesystem, what: &str, attempt: impl FnMut() -> WriteResult) -> Retried<WriteResult> {
+    retry_busy(fs, what, attempt, |r| matches!(r, WriteResult::Error(libc::EIO)))
 }
 
 /// [`retry_busy`] for a request with an `EmptyResult` (`handle_flush`, so
@@ -1353,6 +1413,86 @@ mod tests {
         assert_eq!(fs.store_busy_retries(), before, "no pause");
     }
 
+    /// Plan 71-18 (owner decision): a busy retry that gave up at the stall
+    /// limit puts the store in the "no progress since the give-up" state. A
+    /// later retry on the same store whose attempt is busy gives up at once,
+    /// after its first attempt, while no progress came. After one progress
+    /// of the store a retry waits its whole stall limit again. The attempts
+    /// here make no engine wait: the give-up of the first retry is its own
+    /// (as a retry whose tries hand back).
+    #[test]
+    fn a_retry_after_a_give_up_with_no_progress_gives_up_after_its_first_attempt() {
+        let limit = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let progress = Arc::clone(&store.progress);
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+        fs.test_set_stall_limit(limit);
+        let retry = |n: &mut u32| {
+            manual.drive(DRIVE_STEP, 3 * limit, || {
+                retry_busy(&fs, "flush", || {
+                    *n += 1;
+                    busy_eio()
+                }, is_eio)
+            })
+        };
+        let mut n = 0;
+        let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the first retry did not give up") };
+        assert_eq!((why, waited), (GiveUp::Stalled, limit), "the first retry gives up at the stall limit");
+        assert!(fs.content().in_give_up(), "the give-up of the retry is the give-up mark of the store: a later engine wait ends at once");
+        let before = fs.busy_counters().snapshot();
+        let mut n = 0;
+        let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the second retry did not give up") };
+        assert_eq!(why, GiveUp::Stalled);
+        assert_eq!(waited, std::time::Duration::ZERO, "a retry after a give-up with no progress since then must give up at once");
+        assert_eq!(n, 1, "the second retry makes its first attempt and no other");
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "the at-once give-up counts one busy_limit");
+        progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(!fs.content().in_give_up(), "progress ends the state");
+        let mut n = 0;
+        let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the third retry did not give up") };
+        assert_eq!((why, waited), (GiveUp::Stalled, limit), "after progress a retry waits its whole stall limit");
+        assert!(n > 1, "after progress the retry tries again ({n} attempts)");
+    }
+
+    /// Plan 71-18 (the gap of #851): a pack write that returned is progress
+    /// of the store for a busy retry too, before the engine counts the end of
+    /// its upload. A write returns at 9 s (the count does not move): the retry
+    /// does not give up at the stall limit (10 s), and its give-up comes one
+    /// stall limit after that write.
+    #[test]
+    fn a_write_that_returned_is_progress_for_a_busy_retry() {
+        let limit = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let engine = store.clone();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+        fs.test_set_stall_limit(limit);
+        let clock = fs.clock();
+        let mut returned = false;
+        let r = manual.drive(DRIVE_STEP, 4 * limit, || {
+            retry_busy(&fs, "flush", || {
+                if !returned && clock.now() >= std::time::Duration::from_secs(9) {
+                    engine.note_write_ended();
+                    returned = true;
+                }
+                busy_eio()
+            }, is_eio)
+        });
+        let Retried::GaveUp { why, waited, .. } = r else { panic!("the retry did not give up: {r:?}") };
+        assert_eq!(why, GiveUp::Stalled);
+        assert!(returned, "the rig: no write returned");
+        assert!(waited >= std::time::Duration::from_secs(19), "the retry gave up after {waited:?}: a write returned at 9 s, so the store made progress then");
+    }
+
     /// The last pause is cut to the time left, so the give-up is at exactly
     /// the stall limit, not at the limit plus a pause.
     #[test]
@@ -1396,6 +1536,100 @@ mod tests {
         let Retried::GaveUp { last, why, .. } = r else { panic!("the commit did not give up: {r:?}") };
         assert_eq!(why, GiveUp::Stalled);
         assert_eq!(last, Err("busy".to_string()));
+    }
+
+    // ── retry_busy_with (Plan 71-08, D-04) ───────────────────────────────────
+
+    /// An attempt that is busy (busy mark and EIO) `busy` times, then `Ok`.
+    fn busy_then_ok(n: &mut u32, busy: u32) -> EmptyResult {
+        *n += 1;
+        if *n <= busy { busy_eio() } else { EmptyResult::Ok }
+    }
+
+    /// With `heed_stop: false` a set stop flag ends neither the retry nor its
+    /// pause: two busy results, then `Ok`. With the defaults (the rule of
+    /// `retry_busy`) the stop ends the retry after the first attempt.
+    #[test]
+    fn retry_busy_with_heed_stop_false_goes_on_after_a_stop() {
+        let limit = std::time::Duration::from_secs(10);
+        let (fs, manual, _dir) = manual_fs(limit);
+        fs.stop_flag().stop_own();
+        let heedless = RetryOpts { heed_stop: false, ..RetryOpts::default() };
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "commit", heedless, || busy_then_ok(&mut n, 2), is_eio));
+        assert!(matches!(r, Retried::Done(EmptyResult::Ok)), "a retry that does not read the stop flag goes on: {r:?}");
+        assert_eq!(n, 3, "three attempts");
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "commit", RetryOpts::default(), || busy_then_ok(&mut n, 2), is_eio));
+        assert!(matches!(r, Retried::GaveUp { why: GiveUp::Stopped, .. }), "the defaults keep the old rule: {r:?}");
+        assert_eq!(n, 1, "one attempt before the stop ends the retry");
+    }
+
+    /// With `heed_shutdown: false` a shut-down file system does not end the
+    /// retry: two busy results, then `Ok` (the final unit of `shutdown`,
+    /// which sets the flag before its retry, Plan 71-09). With the defaults
+    /// the shut down ends the retry after the first attempt.
+    #[test]
+    fn retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down() {
+        let limit = std::time::Duration::from_secs(10);
+        let (fs, manual, _dir) = manual_fs(limit);
+        assert!(manual.drive(DRIVE_STEP, 3 * limit, || fs.shutdown()), "the shutdown of the rig commits");
+        assert!(fs.is_shut_down());
+        let on = RetryOpts { heed_shutdown: false, ..RetryOpts::default() };
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "final commit", on, || busy_then_ok(&mut n, 2), is_eio));
+        assert!(matches!(r, Retried::Done(EmptyResult::Ok)), "a retry that does not read the shut-down flag goes on: {r:?}");
+        assert_eq!(n, 3, "three attempts");
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "final commit", RetryOpts::default(), || busy_then_ok(&mut n, 2), is_eio));
+        assert!(matches!(r, Retried::GaveUp { why: GiveUp::ShutDown, .. }), "the defaults keep the old rule: {r:?}");
+        assert_eq!(n, 1, "one attempt before the shut down ends the retry");
+    }
+
+    /// D-03: a pause of the retry asserts on the locks that the thread holds.
+    /// With the head lock held, a pause passes when `allow_ranks` has
+    /// `Rank::Head`, and panics with the defaults (no lock in a pause).
+    #[cfg(debug_assertions)]
+    #[test]
+    fn retry_busy_with_allows_only_the_given_ranks_in_a_pause() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let limit = std::time::Duration::from_secs(10);
+        let (fs, manual, _dir) = manual_fs(limit);
+        let head = fs.hold_head();
+        let allowed = RetryOpts { allow_ranks: &[chunk_store::sync::Rank::Head], ..RetryOpts::default() };
+        let mut n = 0;
+        let with_head = manual.drive(DRIVE_STEP, 3 * limit, || {
+            catch_unwind(AssertUnwindSafe(|| matches!(retry_busy_with(&fs, "commit", allowed, || busy_then_ok(&mut n, 1), is_eio), Retried::Done(EmptyResult::Ok))))
+        });
+        let mut n = 0;
+        let defaults = manual.drive(DRIVE_STEP, 3 * limit, || {
+            catch_unwind(AssertUnwindSafe(|| matches!(retry_busy_with(&fs, "commit", RetryOpts::default(), || busy_then_ok(&mut n, 1), is_eio), Retried::Done(_))))
+        });
+        drop(head);
+        assert!(matches!(with_head, Ok(true)), "a pause with the head lock held and Rank::Head allowed must pass and end with Ok: {with_head:?}");
+        assert!(defaults.is_err(), "a pause with the head lock held and no rank allowed must panic");
+    }
+
+    /// With `busy_by_result: true` a result is busy when `failed` says so,
+    /// also with no busy mark on the thread (a typed busy error): it is tried
+    /// again. With the defaults the same result is `Done` at once.
+    #[test]
+    fn retry_busy_with_busy_by_result_retries_with_no_thread_mark() {
+        let limit = std::time::Duration::from_secs(10);
+        let (fs, manual, _dir) = manual_fs(limit);
+        let typed = |n: &mut u32| -> Result<u32, String> {
+            *n += 1;
+            if *n <= 2 { Err("busy".to_string()) } else { Ok(7) }
+        };
+        let by_result = RetryOpts { busy_by_result: true, ..RetryOpts::default() };
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "commit", by_result, || typed(&mut n), Result::is_err));
+        assert!(matches!(r, Retried::Done(Ok(7))), "a typed busy result with no thread mark is tried again: {r:?}");
+        assert_eq!(n, 3);
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "commit", RetryOpts::default(), || typed(&mut n), Result::is_err));
+        assert!(matches!(r, Retried::Done(Err(_))), "the defaults need the busy mark: {r:?}");
+        assert_eq!(n, 1);
     }
 
     // ── handle_getattr ────────────────────────────────────────────────────────

@@ -1,0 +1,147 @@
+# HEAD 53d49787570f3281ebbd775f1bc08c7a3ef0bdba
+# changed vs base: crates/slicefs/src/mount.rs 
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 12s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 5 tests
+01a2ba96-7707-7649-a641-a169368299ae
+01a2ba96-7707-7089-9d54-2a8fb69c84ac
+01a2ba96-7708-75e8-ad24-c372903f5682
+01a2ba96-7708-7c40-8725-3388bbd11b7d
+01a2ba96-7708-7404-bfcb-24b62e7bb172
+01a2ba96-7710-7523-b6e8-0712ab5cd08d
+01a2ba96-7710-7159-845c-c9db0716d784
+01a2ba96-7710-701c-90e2-fd5b66a5f345
+01a2ba96-7710-7bca-8640-8bc34bf5333c
+01a2ba96-7711-7146-898e-67aa4e6f386d
+01a2ba96-7719-788f-aa50-5e6ce655b948
+01a2ba96-7719-7e9a-b2ae-2cdeecce8129
+01a2ba96-7719-7546-8d8b-4ae851fc1cc6
+01a2ba96-7719-7784-aabb-b8123c0c9e45
+01a2ba96-7719-7740-8aab-c6e450457655
+test mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log ... FAILED
+test mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit ... FAILED
+test mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds ... FAILED
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... FAILED
+test mount::tests::a_busy_setattr_size_in_a_replay_waits ... FAILED
+
+failures:
+
+---- mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log stdout ----
+01a2ba96-76eb-7fd2-ab30-831ac22a69f2 base
+[02:59:13.443][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+Replayed 2 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[02:59:13.958][FUSE] destroy: ENTRY
+[02:59:14.057][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[02:59:14.057][FUSE] destroy: pools: compress hits=7 misses=1 returns=8 dropped=0 held=1 decompress hits=11 misses=1 returns=12 dropped=0 held=1 buffers hits=37 misses=2 returns=39 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[02:59:14.057][FUSE] destroy: EXIT — commit_ok=true
+busy replay with a stop: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; stop Some((false, true, 310ms)); returned in the hold of the clock true; slot waits 1; held 2; rig None
+
+thread 'mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log' (113095719) panicked at crates/slicefs/src/mount.rs:6041:9:
+the error must name the stop: write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit stdout ----
+01a2ba96-76eb-785f-a695-517bcdd41b21 base
+[02:59:13.464][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+Replayed 2 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[02:59:13.994][FUSE] destroy: ENTRY
+[02:59:14.100][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[02:59:14.100][FUSE] destroy: pools: compress hits=35 misses=2 returns=37 dropped=0 held=2 decompress hits=35 misses=1 returns=36 dropped=0 held=1 buffers hits=98 misses=2 returns=100 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[02:59:14.100][FUSE] destroy: EXIT — commit_ok=true
+replay with a stall limit of 7s: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; slot waits 1; held 2; rig None
+
+thread 'mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit' (113095720) panicked at crates/slicefs/src/mount.rs:6067:9:
+the recovery failed after 100ms, before the configured stall limit 7s
+
+---- mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds stdout ----
+01a2ba96-76eb-71a0-9c3b-2c4ab656e733 base
+[02:59:13.463][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+Replayed 2 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[02:59:13.994][FUSE] destroy: ENTRY
+[02:59:14.100][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[02:59:14.100][FUSE] destroy: pools: compress hits=37 misses=2 returns=39 dropped=0 held=2 decompress hits=35 misses=1 returns=36 dropped=0 held=1 buffers hits=98 misses=2 returns=100 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[02:59:14.100][FUSE] destroy: EXIT — commit_ok=true
+busy replay with rounds: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; rounds 0; slot waits 1; held 2; rig None None
+
+thread 'mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds' (113095717) panicked at crates/slicefs/src/mount.rs:5915:9:
+the recovery must wait while the store makes progress and end Ok: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+
+---- mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log stdout ----
+01a2ba96-76eb-78e1-8c82-01e57c3d18b5 base
+[02:59:13.464][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+Replayed 2 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[02:59:14.102][FUSE] destroy: ENTRY
+[02:59:14.207][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[02:59:14.207][FUSE] destroy: pools: compress hits=35 misses=2 returns=37 dropped=0 held=2 decompress hits=35 misses=1 returns=36 dropped=0 held=1 buffers hits=98 misses=2 returns=100 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[02:59:14.207][FUSE] destroy: EXIT — commit_ok=true
+busy replay with no progress: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; slot waits 1; held 2; rig None
+
+thread 'mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log' (113095718) panicked at crates/slicefs/src/mount.rs:5967:9:
+the error must name the stall: write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+
+---- mount::tests::a_busy_setattr_size_in_a_replay_waits stdout ----
+01a2ba96-76eb-7efa-9621-17f0e1da6622 base
+[t=1798426753.152][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798426753.464][commit-cut] finish_ms=0 commit=1ee872e07017f293bd7a6deb5ced82309c15881836541a053f68112b07a663a5ae parent=1ef175854034d1733fd83b6fcfbf6ba7a089f04fed8f9517ad87e2daa5cae308e6
+[02:59:13.605][FUSE] setattr size: content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+Replayed 1 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[02:59:14.211][FUSE] destroy: ENTRY
+[02:59:14.237][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[02:59:14.237][FUSE] destroy: pools: compress hits=42 misses=2 returns=44 dropped=0 held=2 decompress hits=35 misses=1 returns=36 dropped=0 held=1 buffers hits=112 misses=2 returns=114 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=2 kept=2 evicted=0 held=0 held_bytes=0 waits=0
+[02:59:14.237][FUSE] destroy: EXIT — commit_ok=true
+busy setattr: Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 3, mode: None, uid: None, gid: None, size: Some(3000), atime: None, mtime: None }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; slot waits 1; held 2; rig None
+
+thread 'mount::tests::a_busy_setattr_size_in_a_replay_waits' (113095716) panicked at crates/slicefs/src/mount.rs:5855:9:
+the recovery must wait for the busy size change and end Ok: Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 3, mode: None, uid: None, gid: None, size: Some(3000), atime: None, mtime: None }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+
+
+failures:
+    mount::tests::a_busy_setattr_size_in_a_replay_waits
+    mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds
+    mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log
+    mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log
+    mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit
+
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 855 filtered out; finished in 1.53s
+
+error: test failed, to rerun pass `-p slicefs --lib`

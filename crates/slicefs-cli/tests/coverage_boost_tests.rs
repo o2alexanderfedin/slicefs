@@ -197,10 +197,15 @@ fn test_meta_error_to_fuse_errno_all_variants() {
     assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&MetaError::IsADirectory(0))), libc::EISDIR);
     assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&MetaError::NotEmpty(0))), libc::ENOTEMPTY);
     assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&MetaError::InvalidName("x".into()))), libc::EINVAL);
+    assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&MetaError::NameTooLong(300))), libc::ENAMETOOLONG);
     assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&MetaError::Corrupted("x".into()))), libc::EIO);
     // MetaError::Io wraps std::io::Error
     let io_err = MetaError::Io(std::io::Error::other("test io error"));
     assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&io_err)), libc::EIO);
+    // A1 of Phase 71: a busy store is EIO (no errno means "busy").
+    assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&MetaError::busy_unknown())), libc::EIO);
+    let busy = MetaError::busy(Some(std::time::Duration::from_secs(60)), None);
+    assert_eq!(errno_to_i32(meta_error_to_fuse_errno(&busy)), libc::EIO);
 }
 
 #[test]
@@ -211,10 +216,52 @@ fn test_meta_error_to_errno_all_variants() {
     assert_eq!(meta_error_to_errno(&MetaError::IsADirectory(0)), libc::EISDIR);
     assert_eq!(meta_error_to_errno(&MetaError::NotEmpty(0)), libc::ENOTEMPTY);
     assert_eq!(meta_error_to_errno(&MetaError::InvalidName("x".into())), libc::EINVAL);
+    assert_eq!(meta_error_to_errno(&MetaError::NameTooLong(300)), libc::ENAMETOOLONG);
     assert_eq!(meta_error_to_errno(&MetaError::Corrupted("x".into())), libc::EIO);
     // MetaError::Io wraps std::io::Error
     let io_err = MetaError::Io(std::io::Error::other("test io error"));
     assert_eq!(meta_error_to_errno(&io_err), libc::EIO);
+    // A1 of Phase 71: a busy store is EIO (no errno means "busy").
+    assert_eq!(meta_error_to_errno(&MetaError::busy_unknown()), libc::EIO);
+    let busy = MetaError::busy(Some(std::time::Duration::from_secs(60)), None);
+    assert_eq!(meta_error_to_errno(&busy), libc::EIO);
+}
+
+/// One value of each variant of `MetaError` (owner answer Q1 of Phase 71).
+/// A new variant must be added here: `MetaError` is non-exhaustive, so the
+/// compiler of this crate cannot name a missing one.
+fn every_meta_error_variant() -> Vec<MetaError> {
+    vec![
+        MetaError::NotFound(0),
+        MetaError::AlreadyExists(0),
+        MetaError::NotADirectory(0),
+        MetaError::IsADirectory(0),
+        MetaError::NotEmpty(0),
+        MetaError::InvalidName("x".into()),
+        MetaError::NameTooLong(300),
+        MetaError::Corrupted("x".into()),
+        MetaError::Io(std::io::Error::other("x")),
+        MetaError::busy_unknown(),
+        MetaError::busy(Some(std::time::Duration::from_secs(60)), Some(std::io::Error::other(chunk_store::test_busy_error(std::time::Duration::from_secs(60), true)))),
+    ]
+}
+
+/// Owner answer Q1 of Phase 71: no variant of `MetaError` falls into the
+/// wildcard arm of the two errno functions (in a debug build that arm
+/// panics), and only `NotFound` is ENOENT: the replay of a write and the
+/// FUSE open take ENOENT as a gone inode, so a busy store that gave ENOENT
+/// would drop a replayed write. No variant is ENODATA (the getxattr errno of
+/// a missing name).
+#[test]
+fn every_meta_error_variant_has_its_own_errno_arm() {
+    let variants = every_meta_error_variant();
+    assert_eq!(variants.len(), 11, "one value of each variant, two of Busy");
+    for e in &variants {
+        let (errno, fuse) = (meta_error_to_errno(e), errno_to_i32(meta_error_to_fuse_errno(e)));
+        assert_eq!(errno, fuse, "the two errno functions differ for {e:?}");
+        assert_eq!(errno == libc::ENOENT, matches!(e, MetaError::NotFound(_)), "{e:?} gives errno {errno}");
+        assert_ne!(errno, libc::ENODATA, "{e:?}");
+    }
 }
 
 // ── test_write: error paths ───────────────────────────────────────────────────

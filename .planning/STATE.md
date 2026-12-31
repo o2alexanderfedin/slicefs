@@ -4,18 +4,18 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
-status: planning
-stopped_at: Phase 70 complete, ready to plan Phase 71
-last_updated: "2026-12-26T17:07:49.067Z"
-last_activity: 2026-12-26
-last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: 92856d84c15bed1f8c05ca1e4a24ca4a0368a6ca
+status: phase-complete
+stopped_at: "Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)"
+last_updated: "2026-12-30T01:16:51.532Z"
+last_activity: 2026-12-30
+last_activity_desc: Phase 71 complete (71-18 after 71-16 and the 71-17 seed flake fix: a later wait on a store with no progress since a give-up ends at once)
+state_head: b7ca69a71a3fe102a905a92e458dfd915aae2613
 progress:
   total_phases: 7
-  completed_phases: 1
-  total_plans: 22
-  completed_plans: 22
-  percent: 14
+  completed_phases: 5
+  total_plans: 39
+  completed_plans: 39
+  percent: 71
 ---
 
 # Project State
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 71 — Release, replay and commit on a busy store (#422)
-Plan: Not started
-Status: Ready to plan
-Last activity: 2026-12-26 — Phase 70 complete, transitioned to Phase 71
+Phase: 71 (Release, replay and commit on a busy store (#422)) — COMPLETE
+Plan: 18 (71-18: a later wait on a store with no progress since a give-up ends at once; 71-17 was the seed flake fix with no plan file)
+Status: Phase complete; branch gsd/phase-71-busy-store, not pushed, no PR
+Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnStall for the final commit of the unmount, the activity count (#851 gap); all gates on the final head ed5985ed (rebased onto develop 9295e7b9)
 
 
 ## Performance Metrics
@@ -157,6 +157,7 @@ Last activity: 2026-12-26 — Phase 70 complete, transitioned to Phase 71
 | Phase 70 P05 | 80min | 3 tasks | 8 files |
 | Phase 70 P06 | 75min | 3 tasks | 11 files |
 | Phase 70 P07 | 85min | 4 tasks | 12 files |
+| Phase 71 P16 | 3h20m | 8 tasks | 16 files |
 
 ## Accumulated Context
 
@@ -355,6 +356,10 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-06: M38 needs a new test (WINDOW free in wait_slot_event after a try that found no slot); the 70-01 test sees the pre-wait only
 - [Phase 70]: 70-07: the slow-link floor in limits.md uses the pack size of the code (32 MiB default, up to 64 MiB), not the 8-16 MiB of the plan context
 - [Phase 70]: 70-07: config.md says apart that the stop signal does not end the slot wait (D-04)
+- [Phase 71]: 71-16: the root commit retry keeps the next free upload slot for its cut (storage_engine::SlotReservation) in place of the growing hand-back of 71-15; the cut hands back at once at each try (D-15 again); the reservation ends at the made cut, at every end of the retry and at the close of the front
+- [Phase 71]: 71-18: after a wait gives up at its stall limit, a later wait on the same store ends busy at once until a pack write returns (engine rule; the mark lives in the own part of StopFlag, Store keeps its fields)
+- [Phase 71]: 71-18: the final commit at the unmount keeps its own stall limit (storage_engine::OwnStall): with no write log it is the last chance to keep the changes (owner question)
+- [Phase 71]: 71-18: a pack write that returned is progress before its end is counted (the activity count; the gap of #851)
 
 ### Pending Todos
 
@@ -449,8 +454,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T14:08:22.163Z
-Stopped at: Phase 70 complete, ready to plan Phase 71
+Last session: 2026-12-29T22:27:03.578Z
+Stopped at: Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)
 Resume file: None
 
 ## Operator Next Steps

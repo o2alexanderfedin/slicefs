@@ -61,6 +61,9 @@ pub(crate) struct RecoverOpts<'a> {
     /// `mount.stall_limit` of the mount (`HostPlaces::stall_limit`): the
     /// waits of the replay read it.
     pub(crate) stall_limit: Duration,
+    /// The test hook of the recovery (`HostPlaces::recovery_hook`; `None`:
+    /// no hook).
+    pub(crate) hook: Option<crate::RecoveryHook>,
 }
 
 impl<'a> RecoverOpts<'a> {
@@ -80,6 +83,7 @@ impl<'a> RecoverOpts<'a> {
             header,
             message,
             stall_limit: app.stall_limit(),
+            hook: app.recovery_hook(),
         }
     }
 }
@@ -121,9 +125,14 @@ pub(crate) fn recover_pending_log(app: &(impl StoreOpener + HostPlaces + Hashers
         Err(e) => Err(e),
     };
     drop(log);
+    if let Some(hook) = &opts.hook {
+        hook(crate::RecoveryPoint::BeforeClose, &cs);
+    }
     let closed = cs.close();
     let recovered = recovered?;
-    closed.map_err(|e| format!("closing the chunk store failed: {e}"))?;
+    // The store error stays the source (review WR-02): a busy close keeps
+    // its type, and the CLI exits 75.
+    closed.map_err(|e| crate::roots::caused(format!("closing the chunk store failed: {e}"), e))?;
     Ok(recovered)
 }
 
