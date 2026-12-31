@@ -149,7 +149,7 @@ The code of `b61701cc` is the code of `505814f7` (the last code commit); `b61701
 
 | Gate | Result |
 |------|--------|
-| up to date | `origin/develop` 9295e7b9 is an ancestor (`71-18-gates.log`, step 0; `git ls-remote` again before the push) |
+| up to date | `origin/develop` 9295e7b9 was current when the gates ran and is an ancestor (`71-18-gates.log`, step 0). Before the push, develop moved to `82056ca3` (#906, Rust 1.101.0). This head does not contain it (`git merge-tree` with it: no conflict). All gates here ran on toolchain 1.100.0. Before the merge: a rebase onto develop and the gates again on 1.101.0 (owner call) |
 | clippy (`scripts/safety/clippy.sh`, 1.100.0, `-D warnings`) | `CLIPPY result=ok`, `UNSAFE files=38 tokens=184 result=ok` (`71-18-gates.log`) |
 | `cargo check --workspace --all-targets` | exit 0 |
 | loom (`scripts/safety/model.sh`) | `MODEL ok`: chunk-store 1, slicefs 15, storage-engine 4 |
