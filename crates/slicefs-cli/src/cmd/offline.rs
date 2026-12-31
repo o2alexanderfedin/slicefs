@@ -47,7 +47,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                         "merged": report.merged, "input_bytes": report.input_bytes, "output_bytes": report.output_bytes
                     })),
                     Ok(report) => println!("store index: compacted {} deltas, {} input bytes, {} output bytes", report.merged, report.input_bytes, report.output_bytes),
-                    Err(e) => fail(json, "gc --index-only", &e, 1),
+                    Err(e) => fail(json, "gc --index-only", &e, exit_code(&*e, 1)),
                 }
                 return;
             }
