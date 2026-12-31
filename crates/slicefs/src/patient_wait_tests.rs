@@ -7233,6 +7233,41 @@ fn cr01_a_read_error_in_the_empty_file_rule_of_the_destroy_keeps_the_file() {
     assert!(failure.as_deref().is_some_and(|f| f.contains(&format!("inode {ino} "))), "the failure names the file: {failure:?}");
 }
 
+/// The e2e case of the test above, on a mount with the default write log
+/// (`per-op`), for the text of whats-new (plan 72-10). A file with committed
+/// content is open for writing at the unmount, with no write, and the store
+/// reads fail. The unmount fails: the final unit gives false, the stop report
+/// is an error that is not busy (so the mount exits with code 1, not 75),
+/// and the error names the file. No empty manifest is stored: the next
+/// mount reads the old content.
+#[test]
+fn review72_cr01_an_unmount_with_a_read_error_of_an_open_file_fails_and_keeps_the_file() {
+    let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+    let m = slow_mount_built(crate::Config::default(), tuning, None, None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "u", 0o644, 0, 0, 0).unwrap();
+    let old = seeded(35, CR01_OLD);
+    assert_eq!(fs.test_write(fh, 0, &old), Ok(CR01_OLD as u32));
+    fs.test_release(ino, fh).unwrap();
+    m.manual.drive(STEP, LIMIT, || fs.commit_cut()).expect("the commit of the file");
+    let _fh = fs.test_open(ino, libc::O_RDWR).unwrap().0;
+    m.slow.mem.fail_reads(true);
+    let ok = m.manual.drive(STEP, LIMIT, || fs.shutdown());
+    let failure = fs.final_failure();
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    m.slow.mem.fail_reads(false);
+    let result = crate::mount::end_result(&report, busy).map_err(|e| (crate::is_busy_error(&*e), e.to_string()));
+    eprintln!("cr01 unmount: ok {ok}; busy {busy}; failure {failure:?}; result {result:?}");
+    let content = m.read_back("u");
+    assert!(!ok, "a failed manifest read of an open file fails the unmount");
+    assert!(!busy, "a read error is not a busy store");
+    assert!(result.as_ref().is_err_and(|(busy, _)| !busy), "the mount ends with an error that is not busy: {result:?}");
+    assert!(failure.as_deref().is_some_and(|f| f.contains(&format!("inode {ino} "))), "the failure names the file: {failure:?}");
+    assert!(content == old, "the next mount reads the old content: {} bytes, want {}", content.len(), old.len());
+}
+
 // ── Plan 72-09 (WR-01 of the Phase 72 review): no stripe is held while a cell is awaited ──
 
 /// A request of another file, run on its own thread by the WR-01 test.
