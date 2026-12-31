@@ -24,7 +24,37 @@ pub const STEP_TRIES: usize = 16;
 pub const STEP_FALLBACK_AFTER_DEFAULT: u32 = 3;
 
 /// What the write does with its next step.
+///
+/// The enum is `#[non_exhaustive]`: a later version can add a decision. A
+/// program that embeds SliceFS and matches it outside this crate needs a
+/// wildcard arm:
+///
+/// ```
+/// use slicefs::step_policy::StepDecision;
+/// fn locked(d: StepDecision) -> bool {
+///     match d {
+///         StepDecision::Locked => true,
+///         _ => false,
+///     }
+/// }
+/// assert!(locked(StepDecision::Locked));
+/// assert!(!locked(StepDecision::GiveUp));
+/// ```
+///
+/// A match with no wildcard arm does not compile outside this crate:
+///
+/// ```compile_fail,E0004
+/// use slicefs::step_policy::StepDecision;
+/// fn code(d: StepDecision) -> u8 {
+///     match d {
+///         StepDecision::Unlocked => 0,
+///         StepDecision::Locked => 1,
+///         StepDecision::GiveUp => 2,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StepDecision {
     /// Run the step with the cell unlocked, as before.
     Unlocked,

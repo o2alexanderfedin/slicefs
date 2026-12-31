@@ -122,7 +122,36 @@ pub struct WriteConfig {
 
 /// The value of `write.step_fallback`: what a write does after it has dropped
 /// steps in a row.
+///
+/// The enum is `#[non_exhaustive]`: a later version can add a value. A
+/// program that embeds SliceFS and matches it outside this crate needs a
+/// wildcard arm:
+///
+/// ```
+/// use slicefs::StepFallback;
+/// fn after(f: StepFallback) -> Option<u32> {
+///     match f {
+///         StepFallback::After(k) => Some(k),
+///         _ => None,
+///     }
+/// }
+/// assert_eq!(after(StepFallback::After(3)), Some(3));
+/// assert_eq!(after(StepFallback::Off), None);
+/// ```
+///
+/// A match with no wildcard arm does not compile outside this crate:
+///
+/// ```compile_fail,E0004
+/// use slicefs::StepFallback;
+/// fn after(f: StepFallback) -> Option<u32> {
+///     match f {
+///         StepFallback::After(k) => Some(k),
+///         StepFallback::Off => None,
+///     }
+/// }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StepFallback {
     /// `off`: the old rule. A write tries its step again with the cell
     /// unlocked, and gives EIO after 16 dropped steps in a row.
