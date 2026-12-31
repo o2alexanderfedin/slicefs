@@ -9,7 +9,7 @@ requires:
     provides: "the seed.rs fixes (failed_at, no close of a failed build) and the busy-front rig of busy_exit_codes.rs"
 provides:
   - "the give-up state of a store: after a wait gave up at the stall limit, a later wait on the same store ends busy at once until an upload ends"
-  - "storage_engine::OwnStall: the final commit of an unmount keeps its own stall limit"
+  - "storage_engine::OwnStall: with no write log that can replay, the whole final step of an unmount (each finalize and the final commit) keeps its own stall limit"
   - "loom models of the slot reservation of 71-16 (storage-engine joins scripts/safety/model.sh)"
 affects: [phase-71-pr]
 tech-stack:
@@ -38,6 +38,7 @@ key-files:
     - crates/slicefs/src/app.rs
     - crates/slicefs/src/mount.rs
     - crates/slicefs/src/patient_wait_tests.rs
+    - crates/metadata/src/store.rs
     - crates/slicefs-cli/tests/busy_exit_codes.rs
     - crates/slicefs-cli/tests/upload_slot_waits.rs
     - crates/storage-engine/tests/upload_slots.rs
@@ -49,22 +50,22 @@ key-files:
 key-decisions:
   - "The give-up state is the progress count at the give-up plus the identity of the counter, kept in the own part of the StopFlag of the store; Store keeps its fields (coordinator: no API break)"
   - "Only the two engine stall exits and the Stalled give-up of retry_busy_with record a give-up; a hand-back and the stall of a step, gate or park wait do not"
-  - "The final commit at the unmount keeps its own stall limit (OwnStall): with no write log it is the last chance to keep the changes (owner question)"
+  - "With no write log that can replay (no-wal or a failed append; DictMetadataStore::log_can_replay), the whole final step of the unmount keeps its own stall limit (OwnStall): each finalize and the final commit (owner decision, option b); with a log that can replay, the 71-18 rule holds"
   - "An at-once end counts on busy.slot_wait like the stall exit"
 metrics:
-  duration: "about 26 h (2026-12-29 evening to 2026-12-30 evening); most of it gate runs under a host load of 65-260 from other projects"
+  duration: "about 30 h (2026-12-29 evening to 2026-12-30 night); most of it gate runs under a host load of 65-260 from other projects"
   completed: 2026-12-30
 actuals:
-  tokens: 29957    # chars/4 of the crates, docs, scripts and Cargo.lock diff d375fcd1..HEAD
-  tasks: 7
-  commits: 23      # git rev-list --count d375fcd1..HEAD before this summary commit
+  tokens: 31415    # chars/4 of the crates, docs, scripts and Cargo.lock diff d375fcd1..HEAD
+  tasks: 8
+  commits: 27      # git rev-list --count d375fcd1..HEAD before this summary commit
 plan_head_before: d375fcd1a22bd29e9b287adbdb42bdc95bab381a    # f60922b8 before the rebase
-plan_head_after: 98f8d1ae    # the final gate-log commit; the summary commit follows it
+plan_head_after: b61701cc2d715ff53ccbe9e90e3cb1c002f42c3b    # the final gated head; this summary commit follows it
 ---
 
 # Phase 71 Plan 18: after a give-up with no store progress, a later wait ends at once
 
-**When a wait on a store gives up because no pack upload ended for the stall limit, every later wait on the same store ends busy at once until an upload ends (a pack write that returns counts at once, before the engine counts the end under its slot lock). The cure is in the engine (`slot_turn`, `flush_turn`) and in the blocking retry (`retry_busy_with`), not in each command. So `root commit` with a replay of a write log and `root keep` now give up after 7 s (one stall limit), not 14 s, with exit 75. A program that puts, gets `Busy` and then calls `close` gets `Busy` from the close at once. One exception: the final commit at the unmount keeps its own stall limit, because with `no-wal` it is the last chance to keep the changes. `Store` keeps its fields. All gates ran on one final head, `ed5985ed` (after a rebase onto develop 9295e7b9).**
+**When a wait on a store gives up because no pack upload ended for the stall limit, every later wait on the same store ends busy at once until an upload ends (a pack write that returns counts at once, before the engine counts the end under its slot lock). The cure is in the engine (`slot_turn`, `flush_turn`) and in the blocking retry (`retry_busy_with`), not in each command. So `root commit` with a replay of a write log and `root keep` now give up after 7 s (one stall limit), not 14 s, with exit 75. A program that puts, gets `Busy` and then calls `close` gets `Busy` from the close at once. One exception: at the unmount, when no write log can give the changes back (`no-wal` or a failed append), the whole final step (each finalize and the final commit) keeps its own stall limit, because it is the last chance to keep the changes. `Store` keeps its fields. The last gates ran on the final head `b61701cc` (after a rebase onto develop 9295e7b9).**
 
 ## Commits
 
@@ -87,6 +88,10 @@ The branch was rebased onto `origin/develop` 9295e7b9 (#898) before the final ga
 | `f4befffe`, `b252d6d3`, `3f2ec918`, `c59fac98` | gate logs; no home or temp path in the logs; the summary draft, STATE and ROADMAP |
 | `349d2093` | red: a pack write that returned is progress for a busy retry too (advisor finding: the retry stall counted only the counted ends, its record used the activity count) |
 | `d581f2b8` | the cure: `Patience` compares the activity count too |
+| `98f8d1ae`, `f78ab68c`, `ed5985ed` | the gate logs on `ed5985ed`, the summary, STATE |
+| `2a5c533e` | red: a `no-wal` unmount after a busy release must wait its own limit and keep the bytes (owner decision: option b of the owner question) |
+| `505814f7` | the extension: `DictMetadataStore::log_can_replay`; one `OwnStall` scope over the whole final step of the unmount when the log cannot replay (the commit-only scope is gone); release note and design paragraph |
+| `b61701cc` | mutations U1-U3 and G9 of the extension; the `ed5985ed` gate logs keep their head in the name |
 
 ## Design (final)
 
@@ -96,7 +101,7 @@ The branch was rebased onto `origin/develop` 9295e7b9 (#898) before the final ga
 - **Who records.** The two engine stall exits, and the `Stalled` give-up of `retry_busy_with` (its tries met a busy store; a retry whose tries hand back gives up with no engine stall). Not a hand-back, and not the stall of a step, gate or park wait (that can come on a store with no upload in flight).
 - **`Patience` (the slicefs waits)** compares the activity count too, so a returned write is progress for a busy retry, a park, a step and a gate wait, and a retry give-up never records a count that a returned write already passed.
 - **Who honours.** The first turn of `slot_turn` and `flush_turn`, and the start of `retry_busy_with` (`Patience::start_retry`: it gives up at the check after its first try). The park, step and gate waits of a request keep their own stall; their engine waits end at once.
-- **Exception: the final commit at the unmount** runs in a scope of `storage_engine::OwnStall` and waits its own stall limit. With `no-wal` or a write log with a failed append it is the last chance to keep the changes, and a store that recovers within the limit keeps them (the destroy tests of #846 CR-01/WR-01 show it; mutations G9, P2).
+- **Exception: the final step of the unmount when no write log can replay.** With `no-wal` or a write log with a failed append (`DictMetadataStore::log_can_replay` is false), the whole final step (`final_commit_step`: the finalize of each open file and the final commit) runs in one scope of `storage_engine::OwnStall` and waits its own stall limit. It is the last chance to keep the changes, and a store that recovers within the limit keeps them (the destroy tests of #846 CR-01/WR-01 and the new `e2e_no_wal_a_destroy_after_a_busy_release...` show it; mutations G9, U1, U3). With a write log that can replay, the final step follows the rule, and the log keeps the changes for the next mount (U2).
 - **Counters.** An at-once end is `Busy(slot_stall)` and counts on `busy.slot_wait`, as the stall exit does; no `slot_yields`, no reservation.
 - The 71-17 `seed.rs` fixes stay.
 
@@ -121,7 +126,9 @@ Red logs: `71-18-red.log`. Mutation log: `71-18-mutations.log` (each mutant rest
 | `rehash_into_a_busy_copy_gives_up_at_one_stall_limit` | green on the base (7 s): a guard | none (G1R green: the rehash makes no later wait) |
 | the 71-17 seed and import tests: exactly `STALL`, give-ups 4 and 1 | still green | 71-17 M1, M2 (now killed by the give-up count, `took` stays 7 s), M3 |
 | `store_shape`: struct expression of `Store`; read order; late give-up; another counter | - | S1, G6, G7, G8 |
-| no-wal and failed-log destroy tests (#846 CR-01/WR-01, first rigs) | - | G9, P2 |
+| no-wal and failed-log destroy tests (#846 CR-01/WR-01, first rigs) | - | G9, U1, U3 (P2 retired with the commit-only scope) |
+| `e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes` | red on `f78ab68c` (the finalize ended at once, errno 5, the bytes lost) | U1 |
+| `e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy` (a log that can replay keeps the rule) | - | U2 |
 | loom: release, drop and close of a reservation wake the writer that waits for the kept slot; two owners register one reservation | - | L1-L4 (loom deadlock or assert) |
 
 Runner errors, corrected: the first L1-L4 runs exited 127 (`MODEL_CRATES=` after `timeout`): not a valid red; run again with `env`, all red. R1 is green on the command test, as expected (the engine rule alone covers those commands); the retry test kills it.
@@ -136,34 +143,33 @@ Runner errors, corrected: the first L1-L4 runs exited 127 (`MODEL_CRATES=` after
 
 Each text went through af:plain (writing-plainly) before it went into the page; later edits of the design paragraph (the activity count, the scope of the record) were written in the same rules. same-facts: each final text was compared with its draft by hand.
 
-## Gates (on the final head `ed5985ed`)
+## Gates (on the final head `b61701cc`)
 
-The code of `ed5985ed` is the code of `d581f2b8` (the last code commit); later commits change only `.planning`. Check: `git diff --stat ed5985ed HEAD -- crates scripts docs Cargo.toml Cargo.lock` is empty. The code before the rebase differs from the rebased code only by the `Cargo.toml` of #898: `git diff --stat 3003925e 85e0e5a3`.
+The code of `b61701cc` is the code of `505814f7` (the last code commit); `b61701cc` changes only `.planning`. The code delta from `ed5985ed` is the extension: `crates/metadata/src/store.rs`, `crates/slicefs/src/filesystem.rs`, `crates/slicefs/src/patient_wait_tests.rs` and two docs pages. Each run below names `b61701cc` in its first line.
 
 | Gate | Result |
 |------|--------|
-| up to date | `origin/develop` 9295e7b9 is an ancestor (rebased; fetched again before the final gates and before this summary) |
-| clippy (`scripts/safety/clippy.sh`, 1.100.0, `-D warnings`) | `CLIPPY result=ok`, `UNSAFE files=38 tokens=184 result=ok` |
+| up to date | `origin/develop` 9295e7b9 is an ancestor (`71-18-gates.log`, step 0; `git ls-remote` again before the push) |
+| clippy (`scripts/safety/clippy.sh`, 1.100.0, `-D warnings`) | `CLIPPY result=ok`, `UNSAFE files=38 tokens=184 result=ok` (`71-18-gates.log`) |
 | `cargo check --workspace --all-targets` | exit 0 |
-| loom (`scripts/safety/model.sh`, now with `storage-engine`) | `MODEL ok`: chunk-store 1, slicefs 15, storage-engine 4 |
-| time-inventory `--gate` | exit 0, `unclassified=0`, `fixed-wait=0`, `unmarked=0` |
-| storage-inventory `--gate` | exit 0, `unclassified=0` |
-| fault-ledger `--strict` | `LEDGER ok rows=22` |
-| docs-check (selftest, pages, index, facts x2, inbound of the changed pages, commands; make-notes self-test) | all ok |
+| loom (`scripts/safety/model.sh`) | `MODEL ok`: chunk-store 1, slicefs 15, storage-engine 4 |
+| time-inventory `--gate` | exit 0, `unclassified=0`, `fixed-wait=0`, `unmarked=0` (in the gates log, and again after the Linux run started: same totals) |
+| storage-inventory `--gate` | exit 0, `unclassified=0`, `store-path=0` (twice, same totals) |
+| fault-ledger `--strict` | `LEDGER ok rows=22 kept=20 retired=2 pending=0` (twice) |
+| docs-check (selftest, pages, index, facts, inbound of the changed pages, commands; make-notes self-test) | all ok; `GATES done failed=0` |
 | no `red until 71-`; limits; format 11 | 0 lines; same; 11 |
-| dependencies | one `Cargo.lock` edge: `storage-engine` -> `loom` under `cfg(loom)` (loom 0.7.3 was locked already) |
-| suites (`71-suites.sh`, 215 sets, one cargo per test target, each under `timeout 590`) | 213 of 215 sets ok in the run (load average up to 259 from other projects): 3672 passed, 1 failed, 33 ignored. `storage-engine --test pack_list` was aborted by its 300 s watchdog; `slicefs --lib` had one failure, `report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit` (a fake two-line tool gave no version within 20 s of real time). Both sets again, alone, each under `timeout 590` (`71-18-suites-rerun.log`): `pack_list` 17 passed in 114 s; `slicefs --lib` 960 passed. `each_step` passed in this run. |
-| Linux `run.sh all` (shared volume, the lock of the coordinator) | 3884 passed, 0 failed, 33 ignored; dedup probe "content ok", mount scripts ok, self-test ok, quick-start ok; `exit=0` (`71-18-linux.log`) |
-| coverage (`scripts/safety/coverage.sh`, floor 95.00) | 3748 passed, 33 skipped; `COVERAGE tests workspace=95.61`; `floor=95.00 result=ok`; merged 95.62; `exit=0` (`71-18-coverage.log`; the instrumented build that failed in CI) |
-| mutations | the whole list on the final code (`71-18-mutations.log`, fifth run): G1b, G2-G9, R1, R2b, R3, P2, S1, C1, C2, L1-L4 and 71-17 M1-M3 killed; G1R green (the rehash test is a guard) |
+| suites of the touched crates (`metadata`, `slicefs`, `slicefs-cli`: every lib, doc, bin and test target, one cargo per target, each under `timeout 590`) | 125 of 125 sets ok: 2612 passed, 0 failed, 19 ignored (`71-18-suites.log`) |
+| Linux `run.sh all` (shared volume `slicefs-target-4026934643`, the `mkdir` lock, every file under `crates/` touched first) | first run: `metadata --test snapshot_tags_tests` aborted by its 120 s watchdog, `exit=101` (`71-18-linux-b61701cc-snapshot-tags-flake.log`; see "Flakes and issues", item 8). Second run: 3885 passed, 0 failed, 33 ignored; `snapshot_tags_tests` 13 passed in 2.39 s; dedup probe "content ok", self-test ok, quick-start ok; `exit=0` (`71-18-linux.log`) |
+| coverage (`scripts/safety/coverage.sh`, floor 95.00; same lock, files touched first) | 3749 passed, 33 skipped; `COVERAGE tests workspace=95.62`; `COVERAGE floor=95.00 result=ok`; merged 95.63; `exit=0` (`71-18-coverage.log`) |
+| mutations | sixth run on `505814f7` (`71-18-mutations.log`): G9, U1, U2, U3 red; P2 retired. The fifth run (on `d581f2b8`): G1b, G2-G9, R1, R2b, R3, P2, S1, C1, C2, L1-L4 and 71-17 M1-M3 killed; G1R green (the rehash test is a guard) |
 | loops (load average 26-173) | gu01-gu08 200 runs, chunk-store close 200, busy_exit_codes 60 x 7, retry 100, destroy e2e 60: 0 failed (on `d9a65b00`, before the `seal` rig fix and the `Patience` cure) |
 
-The same code before the rebase and before the `Patience` cure (`3003925e`) passed every gate in one cycle: 215 of 215 suite sets (3689 passed), Linux 3883 passed, coverage 3747 passed, workspace 95.63, merged 95.64 (`*-3003925e.log`).
+Earlier full cycles: `ed5985ed` (the code of `d581f2b8`, before the extension) passed every gate: 215 suite sets with 2 sets passed alone on a rerun, Linux 3884 passed, coverage 3748 passed, workspace 95.61 (`*-ed5985ed.log`). `3003925e` (before the rebase and the `Patience` cure): 215 of 215 sets (3689 passed), Linux 3883 passed, coverage 3747 passed, workspace 95.63 (`*-3003925e.log`).
 
 ## Deviations from Plan
 
 1. **[Coordinator] No new `Store` field.** The plan put the mark in a new `Store` field. All fields of `Store` are public, so any new field breaks a struct expression. The mark is in the own part of `StopFlag`; `store_shape.rs` guards the shape.
-2. **[Advisor, data first] The final commit at the unmount keeps its own stall** (`OwnStall`). With the plain rule, the `no-wal` and failed-log final commit ended at once after the finalize gave up, and a store that recovered within the next stall limit no longer kept the changes. I first changed those tests to fit (wrong) and then put the first rigs back. Owner question below.
+2. **[Advisor, data first] The final commit at the unmount keeps its own stall** (`OwnStall`). With the plain rule, the `no-wal` and failed-log final commit ended at once after the finalize gave up, and a store that recovered within the next stall limit no longer kept the changes. I first changed those tests to fit (wrong) and then put the first rigs back. The owner then chose option (b): with no write log that can replay, the whole final step keeps its own stall (item 13).
 3. **[Advisor] Only a busy retry records a give-up.** The first version recorded every `Patience` stall; a step, gate or park stall can come on an idle store.
 4. **[Coordinator] No public API change:** `RehashArgs::on_front` (a new field) and `Pause::FinalCommitBegin` (a new variant) are gone. The rehash test uses `RecoveryPoint::CopyOpened` of the `doc(hidden)`, explicitly unstable test hook of the `App`. New items: `OwnStall` and the `Store`/`ChunkStore` methods are `doc(hidden)`; `Writer::test_after_write` exists only with the `conformance` feature.
 5. **[Rule 1, Linux] The gap of #851.** Linux `run.sh all` on 11bb951e failed twice in `upload_slots` (`71-18-linux-11bb951e.log`). A forced 30 ms delay after `write_pack` reproduced it 3 of 3 (`71-18-red.log`). The coordinator asked for a cure in the product: the activity count (above), red gu07, gu08, mutations C1 and C2. The three rigs that put right after they freed the disk now wait for the engine count (the #851 rule).
@@ -174,11 +180,12 @@ The same code before the rebase and before the `Patience` cure (`3003925e`) pass
 10. **Rule slips:** a few commits had no separate `git log` check right before them (the check was in the same command for most). A first load loop of the `seal` test did not run (an `xargs` error), so the `seal` race was not reproduced on demand.
 11. **[Rule 1] A rig race in `seal.rs`, seen once** (predates this plan): the watchdog aborted `a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_stall` under load. Fixed in `85e0e5a3` (the put must run a turn after the last upload end before the clock moves).
 12. **Runs that tripped real-time bounds under load** (other projects kept the host at load average 65-170): see "Flakes and issues".
+13. **[Owner decision] The unmount exception extended** (option b of the owner question): `DictMetadataStore::log_can_replay` (no write, no flush) decides; one `OwnStall` scope covers `final_commit_step` when the log cannot replay. Red first (`2a5c533e`: the finalize ended at once with errno 5 and the next mount could not read the file), then the cure (`505814f7`), then mutations U1-U3 and G9 (all red; P2 retired, because the commit-only scope is gone).
 
 ## Known limits
 
 - A give-up at a short `Tuning::slot_stall` also ends a later busy retry with a longer `mount.stall_limit` at its first check.
-- A wait that is already in the give-up state when the unmount starts: the finalize of an open file ends busy at once, and only the final commit has its own stall (see the owner question).
+- With a write log that can replay, a wait that is already in the give-up state when the unmount starts ends busy at once (the finalize of an open file and the final commit); the next mount replays the log. With no log that can replay, the whole final step waits its own limit.
 - A put that the program tries again after `Busy` fails at once while no upload ends (documented in the release note).
 
 ## Flakes and issues (for the coordinator: issues to file today)
@@ -192,18 +199,19 @@ I may not push or open PRs, so I did not file these. Each ran into a real-time b
 5. `storage-engine --test pack_list` aborted by its 300 s watchdog twice under load (the `seeded_merges_keep_every_pack...` and `a_commit_names_more_than_453000_packs` tests run 72-240 s on a quiet host). `71-18-suites-ff74481e-stopped.log`, `71-18-suites.log`.
 6. `slicefs report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit`: a fake two-line shell tool gave no version within 20 s of real time at load average about 230. `71-18-suites.log`.
 7. The coverage run beside the macOS suites: `chunk-store file_writers_memory file_writers_with_16mib_chunks_stay_below_512mib` (system clock: no upload ended for 60 s) and `a_deleted_name_stays_taken_in_its_grace_time` (a clock pass over 60 s of real time). I stopped that run (`71-18-coverage-f4befffe-overload-stopped.log`).
+8. `metadata --test snapshot_tags_tests` (Linux, first `run.sh all` on `b61701cc`, which ran beside the macOS suites of the same head): all 13 tests ran over 60 s, 8 then passed, and one hit the 120 s real-time watchdog (SIGABRT, `exit=101`). The binaries before it in the same run were not slower than in the `ed5985ed` run, so the stall was in this binary only. The code delta from `ed5985ed` cannot reach this test: it adds `DictMetadataStore::log_can_replay` (a read of two counters, not called by the test) and changes the unmount of `slicefs`. The test makes real `fsync` calls in a temp folder of the container. Cause: not proven; most likely an I/O stall of the Docker VM under host load (load average 70-90). The rerun alone (no macOS suites beside it) passed: 13 tests in 2.39 s. `71-18-linux-b61701cc-snapshot-tags-flake.log`. A rerun that passes does not close it: issue to file.
 
-## Owner question
+## Owner question (answered)
 
-- **The scope of the exception at the unmount.** The final commit keeps its own stall limit after a give-up (`OwnStall`; an exception to "every later wait ends at once"). With `no-wal`, or with a write log that has a failed append, it is the last chance to keep the changes; with the plain rule, a store that recovers within that limit would lose them. Kept as the default (data first). Open: when a release or a retry gave up earlier and no progress came since, the finalize of an open file at the unmount ends busy at once, so with `no-wal` the bytes of that file are lost even if the store recovers within the next limit. Options: (a) as now, only the commit; (b) the whole final unit when no write log can give the changes back (`no-wal` or a failed append). Both are reversible. Which scope?
-- **Force push.** The rebase onto 9295e7b9 rewrote 211 commits, 190 of them already on `origin/gsd/phase-71-busy-store` (PR #893). The next push needs a force push.
+- **The scope of the exception at the unmount.** Owner decision: option (b). When no write log can give the changes back (`no-wal` or a failed append), the whole final step of the unmount (each finalize and the final commit) waits its own stall limit, also after an earlier give-up with no progress since. With a log that can replay, the 71-18 rule holds. Red `2a5c533e`, cure `505814f7`, mutations U1-U3 and G9 (`b61701cc`, sixth run of `71-18-mutations.log`).
+- **Force push.** The rebase onto 9295e7b9 rewrote the commits that were on `origin/gsd/phase-71-busy-store` (PR #893, old head `3003925e`). The push after this summary is `git push --force-with-lease`.
 
 ## Self-Check
 
 ## Self-Check: PASSED
 
-- Files: `crates/storage-engine/tests/store_shape.rs`, `71-18-PLAN.md` and the logs `71-18-red.log`, `71-18-mutations.log`, `71-18-gates.log`, `71-18-suites.log`, `71-18-suites-rerun.log`, `71-18-linux.log`, `71-18-coverage.log` exist.
-- Commits `604e777f` to `98f8d1ae` of the table are ancestors of HEAD.
+- Files: `crates/storage-engine/tests/store_shape.rs`, `71-18-PLAN.md` and the logs `71-18-red.log`, `71-18-mutations.log`, `71-18-gates.log`, `71-18-suites.log`, `71-18-linux.log`, `71-18-linux-b61701cc-snapshot-tags-flake.log`, `71-18-coverage.log` (all on `b61701cc`) and the `*-ed5985ed.log` set exist.
+- Commits `604e777f` to `b61701cc` of the table are ancestors of HEAD.
 - No mutation is left in the tree (`git status --porcelain -- crates` is empty).
 - The 71-18 logs have no home path, temp path or e-mail address (grep).
 - `docs-check.py summary 71-18-SUMMARY.md d375fcd1 HEAD`: `summary: ok`.
