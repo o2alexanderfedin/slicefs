@@ -1,0 +1,748 @@
+# HEAD 32352ffe6683c75f2c3295ca240159b520784403
+# TREE the worktree of gsd/phase-72-step-fallback
+# date 2026-12-31T04:45:52Z
+# git status --short: []
+$ timeout 590 cargo test -p slicefs -p slicefs-cli -p storage-engine -p chunk-store --no-run
+exit=0 secs=121
+PASS timeout 590 cargo test -p slicefs -p slicefs-cli -p storage-engine -p chunk-store --no-run
+$ timeout 590 cargo test -p storage-engine --lib
+test result: ok. 166 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s
+exit=0 secs=8
+PASS timeout 590 cargo test -p storage-engine --lib
+$ timeout 590 cargo test -p storage-engine --doc
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --doc
+$ timeout 590 cargo test -p storage-engine --test adaptive_io
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test adaptive_io
+$ timeout 590 cargo test -p storage-engine --test attacks
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
+exit=0 secs=8
+PASS timeout 590 cargo test -p storage-engine --test attacks
+$ timeout 590 cargo test -p storage-engine --test bad_copies_index
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test bad_copies_index
+$ timeout 590 cargo test -p storage-engine --test bad_copies
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test bad_copies
+$ timeout 590 cargo test -p storage-engine --test big_objects
+test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 15.87s
+exit=0 secs=23
+PASS timeout 590 cargo test -p storage-engine --test big_objects
+$ timeout 590 cargo test -p storage-engine --test branch_log_faults
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test branch_log_faults
+$ timeout 590 cargo test -p storage-engine --test branch_open_gets
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test branch_open_gets
+$ timeout 590 cargo test -p storage-engine --test build
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.01s
+exit=0 secs=31
+PASS timeout 590 cargo test -p storage-engine --test build
+$ timeout 590 cargo test -p storage-engine --test check_in_place
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test check_in_place
+$ timeout 590 cargo test -p storage-engine --test collect_index
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+exit=0 secs=10
+PASS timeout 590 cargo test -p storage-engine --test collect_index
+$ timeout 590 cargo test -p storage-engine --test collect_lists
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.14s
+exit=0 secs=15
+PASS timeout 590 cargo test -p storage-engine --test collect_lists
+$ timeout 590 cargo test -p storage-engine --test collect_snapshots
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+exit=0 secs=6
+PASS timeout 590 cargo test -p storage-engine --test collect_snapshots
+$ timeout 590 cargo test -p storage-engine --test dead_leases
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test dead_leases
+$ timeout 590 cargo test -p storage-engine --test dedup
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+exit=0 secs=10
+PASS timeout 590 cargo test -p storage-engine --test dedup
+$ timeout 590 cargo test -p storage-engine --test each_step
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 276.64s
+exit=0 secs=280
+PASS timeout 590 cargo test -p storage-engine --test each_step
+$ timeout 590 cargo test -p storage-engine --test fork
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test fork
+$ timeout 590 cargo test -p storage-engine --test hashes
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.17s
+exit=0 secs=9
+PASS timeout 590 cargo test -p storage-engine --test hashes
+$ timeout 590 cargo test -p storage-engine --test index_memory
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test index_memory
+$ timeout 590 cargo test -p storage-engine --test index_reads
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.61s
+exit=0 secs=6
+PASS timeout 590 cargo test -p storage-engine --test index_reads
+$ timeout 590 cargo test -p storage-engine --test manual_clock
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+exit=0 secs=4
+PASS timeout 590 cargo test -p storage-engine --test manual_clock
+$ timeout 590 cargo test -p storage-engine --test mem_shared
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test mem_shared
+$ timeout 590 cargo test -p storage-engine --test model
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.10s
+exit=0 secs=14
+PASS timeout 590 cargo test -p storage-engine --test model
+$ timeout 590 cargo test -p storage-engine --test pack_keys
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test pack_keys
+$ timeout 590 cargo test -p storage-engine --test pack_list
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 117.96s
+exit=0 secs=129
+PASS timeout 590 cargo test -p storage-engine --test pack_list
+$ timeout 590 cargo test -p storage-engine --test progress
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test progress
+$ timeout 590 cargo test -p storage-engine --test put_bench
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test put_bench
+$ timeout 590 cargo test -p storage-engine --test read_batch
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+exit=0 secs=9
+PASS timeout 590 cargo test -p storage-engine --test read_batch
+$ timeout 590 cargo test -p storage-engine --test review
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.79s
+exit=0 secs=6
+PASS timeout 590 cargo test -p storage-engine --test review
+$ timeout 590 cargo test -p storage-engine --test same_seed
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test same_seed
+$ timeout 590 cargo test -p storage-engine --test seal
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+exit=0 secs=12
+PASS timeout 590 cargo test -p storage-engine --test seal
+$ timeout 590 cargo test -p storage-engine --test siblings
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+exit=0 secs=6
+PASS timeout 590 cargo test -p storage-engine --test siblings
+$ timeout 590 cargo test -p storage-engine --test snapshot_publish
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+exit=0 secs=10
+PASS timeout 590 cargo test -p storage-engine --test snapshot_publish
+$ timeout 590 cargo test -p storage-engine --test snapshot_store
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test snapshot_store
+$ timeout 590 cargo test -p storage-engine --test snapshot
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.24s
+exit=0 secs=12
+PASS timeout 590 cargo test -p storage-engine --test snapshot
+$ timeout 590 cargo test -p storage-engine --test stop
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=4
+PASS timeout 590 cargo test -p storage-engine --test stop
+$ timeout 590 cargo test -p storage-engine --test store_index_objects
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+exit=0 secs=7
+PASS timeout 590 cargo test -p storage-engine --test store_index_objects
+$ timeout 590 cargo test -p storage-engine --test store_index_writer
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
+exit=0 secs=11
+PASS timeout 590 cargo test -p storage-engine --test store_index_writer
+$ timeout 590 cargo test -p storage-engine --test store_index
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.52s
+exit=0 secs=12
+PASS timeout 590 cargo test -p storage-engine --test store_index
+$ timeout 590 cargo test -p storage-engine --test takeover
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
+exit=0 secs=10
+PASS timeout 590 cargo test -p storage-engine --test takeover
+$ timeout 590 cargo test -p storage-engine --test tiers
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+exit=0 secs=6
+PASS timeout 590 cargo test -p storage-engine --test tiers
+$ timeout 590 cargo test -p storage-engine --test tombstones
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test tombstones
+$ timeout 590 cargo test -p storage-engine --test upload_slots
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+exit=0 secs=2
+PASS timeout 590 cargo test -p storage-engine --test upload_slots
+$ timeout 590 cargo test -p storage-engine --test writer_get
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+exit=0 secs=5
+PASS timeout 590 cargo test -p storage-engine --test writer_get
+$ timeout 590 cargo test -p chunk-store --lib
+test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.07s
+exit=0 secs=46
+PASS timeout 590 cargo test -p chunk-store --lib
+$ timeout 590 cargo test -p chunk-store --doc
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=3
+PASS timeout 590 cargo test -p chunk-store --doc
+$ timeout 590 cargo test -p chunk-store --test adaptive_stream
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+exit=0 secs=2
+PASS timeout 590 cargo test -p chunk-store --test adaptive_stream
+$ timeout 590 cargo test -p chunk-store --test file_tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.66s
+exit=0 secs=5
+PASS timeout 590 cargo test -p chunk-store --test file_tests
+$ timeout 590 cargo test -p chunk-store --test file_writers_memory
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.21s
+exit=0 secs=18
+PASS timeout 590 cargo test -p chunk-store --test file_writers_memory
+$ timeout 590 cargo test -p chunk-store --test front_bounded_memory
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 15.59s
+exit=0 secs=18
+PASS timeout 590 cargo test -p chunk-store --test front_bounded_memory
+$ timeout 590 cargo test -p chunk-store --test front_faults
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=2
+PASS timeout 590 cargo test -p chunk-store --test front_faults
+$ timeout 590 cargo test -p chunk-store --test front_limits
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=3
+PASS timeout 590 cargo test -p chunk-store --test front_limits
+$ timeout 590 cargo test -p chunk-store --test front_parity
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.07s
+exit=0 secs=7
+PASS timeout 590 cargo test -p chunk-store --test front_parity
+$ timeout 590 cargo test -p chunk-store --test profile_tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+exit=0 secs=4
+PASS timeout 590 cargo test -p chunk-store --test profile_tests
+$ timeout 590 cargo test -p chunk-store --test put_kind_tests
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=2
+PASS timeout 590 cargo test -p chunk-store --test put_kind_tests
+$ timeout 590 cargo test -p chunk-store --test read_plan
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
+exit=0 secs=6
+PASS timeout 590 cargo test -p chunk-store --test read_plan
+$ timeout 590 cargo test -p chunk-store --test read_slot
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.09s
+exit=0 secs=16
+PASS timeout 590 cargo test -p chunk-store --test read_slot
+$ timeout 590 cargo test -p chunk-store --test upload_slots
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.36s
+exit=0 secs=11
+PASS timeout 590 cargo test -p chunk-store --test upload_slots
+$ timeout 590 cargo test -p slicefs --lib
+ok
+umount: test unmount::tests::only_a_mount_lock_name_in_a_ctl_folder_counts ... /var/folders/wq/96153w8s3pj2qyvd2cj0p3lr0000gn/T/.tmpXpAI1X: not currently mountedok
+umount: umount: test unmount::tests::the_argv_of_a_child_reads_back_with_a_spaced_last_argument ... ok
+test result: ok. 995 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 252.48s
+exit=0 secs=313
+PASS timeout 590 cargo test -p slicefs --lib
+$ timeout 590 cargo test -p slicefs --doc
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+exit=0 secs=33
+PASS timeout 590 cargo test -p slicefs --doc
+$ timeout 590 cargo test -p slicefs --test backend_conformance
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.43s
+exit=0 secs=11
+PASS timeout 590 cargo test -p slicefs --test backend_conformance
+$ timeout 590 cargo test -p slicefs --test big_alloc_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.68s
+exit=0 secs=36
+PASS timeout 590 cargo test -p slicefs --test big_alloc_tests
+$ timeout 590 cargo test -p slicefs --test branch_open_gets
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.60s
+exit=0 secs=32
+PASS timeout 590 cargo test -p slicefs --test branch_open_gets
+$ timeout 590 cargo test -p slicefs --test clock_contract
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs --test clock_contract
+$ timeout 590 cargo test -p slicefs --test library_commit
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.91s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs --test library_commit
+$ timeout 590 cargo test -p slicefs --test slice_waits
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs --test slice_waits
+$ timeout 590 cargo test -p slicefs --test store_v11_fixture
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s
+exit=0 secs=12
+PASS timeout 590 cargo test -p slicefs --test store_v11_fixture
+$ timeout 590 cargo test -p slicefs --test tar_golden_tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs --test tar_golden_tests
+$ timeout 590 cargo test -p slicefs --test tar_scan_tests
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.62s
+exit=0 secs=7
+PASS timeout 590 cargo test -p slicefs --test tar_scan_tests
+$ timeout 590 cargo test -p slicefs --test tar_tree_tests
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.14s
+exit=0 secs=8
+PASS timeout 590 cargo test -p slicefs --test tar_tree_tests
+$ timeout 590 cargo test -p slicefs-cli --lib
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.02s
+exit=0 secs=69
+PASS timeout 590 cargo test -p slicefs-cli --lib
+$ timeout 590 cargo test -p slicefs-cli --doc
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=8
+PASS timeout 590 cargo test -p slicefs-cli --doc
+$ timeout 590 cargo test -p slicefs-cli --test alloc_tune_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs-cli --test alloc_tune_tests
+$ timeout 590 cargo test -p slicefs-cli --test boundary_salt_tests
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.98s
+exit=0 secs=29
+PASS timeout 590 cargo test -p slicefs-cli --test boundary_salt_tests
+$ timeout 590 cargo test -p slicefs-cli --test chunk_profile_tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.74s
+exit=0 secs=14
+PASS timeout 590 cargo test -p slicefs-cli --test chunk_profile_tests
+$ timeout 590 cargo test -p slicefs-cli --test cli_error_tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.16s
+exit=0 secs=5
+PASS timeout 590 cargo test -p slicefs-cli --test cli_error_tests
+$ timeout 590 cargo test -p slicefs-cli --test collector_service_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs-cli --test collector_service_tests
+$ timeout 590 cargo test -p slicefs-cli --test collector_tests
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.78s
+exit=0 secs=25
+PASS timeout 590 cargo test -p slicefs-cli --test collector_tests
+$ timeout 590 cargo test -p slicefs-cli --test collector_wiring_tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test collector_wiring_tests
+$ timeout 590 cargo test -p slicefs-cli --test commit_object_tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.41s
+exit=0 secs=12
+PASS timeout 590 cargo test -p slicefs-cli --test commit_object_tests
+$ timeout 590 cargo test -p slicefs-cli --test config_file_tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.23s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --test config_file_tests
+$ timeout 590 cargo test -p slicefs-cli --test count_free_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.67s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test count_free_tests
+$ timeout 590 cargo test -p slicefs-cli --test coverage_boost_tests
+test result: ok. 106 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.40s
+exit=0 secs=13
+PASS timeout 590 cargo test -p slicefs-cli --test coverage_boost_tests
+$ timeout 590 cargo test -p slicefs-cli --test crash_recovery_tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.74s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --test crash_recovery_tests
+$ timeout 590 cargo test -p slicefs-cli --test ctl_spool_tests
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.33s
+exit=0 secs=16
+PASS timeout 590 cargo test -p slicefs-cli --test ctl_spool_tests
+$ timeout 590 cargo test -p slicefs-cli --test dir_link_tests
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.52s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test dir_link_tests
+$ timeout 590 cargo test -p slicefs-cli --test dirty_budget_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.24s
+exit=0 secs=35
+PASS timeout 590 cargo test -p slicefs-cli --test dirty_budget_tests
+$ timeout 590 cargo test -p slicefs-cli --test e2e_filesystem_tests
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.32s
+exit=0 secs=12
+PASS timeout 590 cargo test -p slicefs-cli --test e2e_filesystem_tests
+$ timeout 590 cargo test -p slicefs-cli --test engine_layout_tests
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.21s
+exit=0 secs=27
+PASS timeout 590 cargo test -p slicefs-cli --test engine_layout_tests
+$ timeout 590 cargo test -p slicefs-cli --test fixed_commit_mount_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.55s
+exit=0 secs=13
+PASS timeout 590 cargo test -p slicefs-cli --test fixed_commit_mount_tests
+$ timeout 590 cargo test -p slicefs-cli --test flusher_tests
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.84s
+exit=0 secs=17
+PASS timeout 590 cargo test -p slicefs-cli --test flusher_tests
+$ timeout 590 cargo test -p slicefs-cli --test follow_tests
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.93s
+exit=0 secs=22
+PASS timeout 590 cargo test -p slicefs-cli --test follow_tests
+$ timeout 590 cargo test -p slicefs-cli --test fsync_tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test fsync_tests
+$ timeout 590 cargo test -p slicefs-cli --test fuse_mount_tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --test fuse_mount_tests
+$ timeout 590 cargo test -p slicefs-cli --test gc_cli_tests
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 26.11s
+exit=0 secs=30
+PASS timeout 590 cargo test -p slicefs-cli --test gc_cli_tests
+$ timeout 590 cargo test -p slicefs-cli --test gc_clock_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.33s
+exit=0 secs=10
+PASS timeout 590 cargo test -p slicefs-cli --test gc_clock_tests
+$ timeout 590 cargo test -p slicefs-cli --test hash_change_tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.88s
+exit=0 secs=15
+PASS timeout 590 cargo test -p slicefs-cli --test hash_change_tests
+$ timeout 590 cargo test -p slicefs-cli --test integration_tests
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.20s
+exit=0 secs=12
+PASS timeout 590 cargo test -p slicefs-cli --test integration_tests
+$ timeout 590 cargo test -p slicefs-cli --test lease_tests
+test result: ok. 18 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 32.70s
+exit=0 secs=38
+PASS timeout 590 cargo test -p slicefs-cli --test lease_tests
+$ timeout 590 cargo test -p slicefs-cli --test local_dir_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.75s
+exit=0 secs=5
+PASS timeout 590 cargo test -p slicefs-cli --test local_dir_tests
+$ timeout 590 cargo test -p slicefs-cli --test lock_free_io
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.65s
+exit=0 secs=11
+PASS timeout 590 cargo test -p slicefs-cli --test lock_free_io
+$ timeout 590 cargo test -p slicefs-cli --test lock_stats_report
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --test lock_stats_report
+$ timeout 590 cargo test -p slicefs-cli --test lock_wait_rows
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --test lock_wait_rows
+$ timeout 590 cargo test -p slicefs-cli --test memory_bound_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.53s
+exit=0 secs=30
+PASS timeout 590 cargo test -p slicefs-cli --test memory_bound_tests
+$ timeout 590 cargo test -p slicefs-cli --test mount_clock_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.01s
+exit=0 secs=14
+PASS timeout 590 cargo test -p slicefs-cli --test mount_clock_tests
+$ timeout 590 cargo test -p slicefs-cli --test mount_lifecycle_tests
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 57.79s
+exit=0 secs=61
+PASS timeout 590 cargo test -p slicefs-cli --test mount_lifecycle_tests
+$ timeout 590 cargo test -p slicefs-cli --test mount_options_tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.24s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --test mount_options_tests
+$ timeout 590 cargo test -p slicefs-cli --test mount_roots_tests
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.47s
+exit=0 secs=26
+PASS timeout 590 cargo test -p slicefs-cli --test mount_roots_tests
+$ timeout 590 cargo test -p slicefs-cli --test multi_handle_posix
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.35s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --test multi_handle_posix
+$ timeout 590 cargo test -p slicefs-cli --test no_take_out
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --test no_take_out
+$ timeout 590 cargo test -p slicefs-cli --test patient_waits
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.06s
+exit=0 secs=7
+PASS timeout 590 cargo test -p slicefs-cli --test patient_waits
+$ timeout 590 cargo test -p slicefs-cli --test pin_expiry_tests
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.97s
+exit=0 secs=21
+PASS timeout 590 cargo test -p slicefs-cli --test pin_expiry_tests
+$ timeout 590 cargo test -p slicefs-cli --test pool_panic_tests
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.93s
+exit=0 secs=5
+PASS timeout 590 cargo test -p slicefs-cli --test pool_panic_tests
+$ timeout 590 cargo test -p slicefs-cli --test pool_tests
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=3
+PASS timeout 590 cargo test -p slicefs-cli --test pool_tests
+$ timeout 590 cargo test -p slicefs-cli --test posix_compliance_tests
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.62s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test posix_compliance_tests
+$ timeout 590 cargo test -p slicefs-cli --test race_closed_size_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test race_closed_size_tests
+$ timeout 590 cargo test -p slicefs-cli --test raw_names_mount_tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.15s
+exit=0 secs=15
+PASS timeout 590 cargo test -p slicefs-cli --test raw_names_mount_tests
+$ timeout 590 cargo test -p slicefs-cli --test raw_objects_tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.97s
+exit=0 secs=17
+PASS timeout 590 cargo test -p slicefs-cli --test raw_objects_tests
+$ timeout 590 cargo test -p slicefs-cli --test read_buffers_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.11s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test read_buffers_tests
+$ timeout 590 cargo test -p slicefs-cli --test read_slot_tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.54s
+exit=0 secs=11
+PASS timeout 590 cargo test -p slicefs-cli --test read_slot_tests
+$ timeout 590 cargo test -p slicefs-cli --test rebase_step_tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.50s
+exit=0 secs=11
+PASS timeout 590 cargo test -p slicefs-cli --test rebase_step_tests
+$ timeout 590 cargo test -p slicefs-cli --test rehash_tests
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 286.25s
+exit=0 secs=295
+PASS timeout 590 cargo test -p slicefs-cli --test rehash_tests
+$ timeout 590 cargo test -p slicefs-cli --test rename_ancestor_tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs-cli --test rename_ancestor_tests
+$ timeout 590 cargo test -p slicefs-cli --test replay_memory_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.01s
+exit=0 secs=18
+PASS timeout 590 cargo test -p slicefs-cli --test replay_memory_tests
+$ timeout 590 cargo test -p slicefs-cli --test reply_after_locks
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --test reply_after_locks
+$ timeout 590 cargo test -p slicefs-cli --test report_tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.40s
+exit=0 secs=15
+PASS timeout 590 cargo test -p slicefs-cli --test report_tests
+$ timeout 590 cargo test -p slicefs-cli --test root_commands_tests
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.47s
+exit=0 secs=33
+PASS timeout 590 cargo test -p slicefs-cli --test root_commands_tests
+$ timeout 590 cargo test -p slicefs-cli --test root_commit_tests
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.15s
+exit=0 secs=43
+PASS timeout 590 cargo test -p slicefs-cli --test root_commit_tests
+$ timeout 590 cargo test -p slicefs-cli --test s3_front_tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+exit=0 secs=3
+PASS timeout 590 cargo test -p slicefs-cli --test s3_front_tests
+$ timeout 590 cargo test -p slicefs-cli --test scrub_report_tests
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.84s
+exit=0 secs=27
+PASS timeout 590 cargo test -p slicefs-cli --test scrub_report_tests
+$ timeout 590 cargo test -p slicefs-cli --test seed_dedup_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 45.34s
+exit=0 secs=51
+PASS timeout 590 cargo test -p slicefs-cli --test seed_dedup_tests
+$ timeout 590 cargo test -p slicefs-cli --test seed_existing_tests
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.43s
+exit=0 secs=22
+PASS timeout 590 cargo test -p slicefs-cli --test seed_existing_tests
+$ timeout 590 cargo test -p slicefs-cli --test seed_facts_tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.14s
+exit=0 secs=22
+PASS timeout 590 cargo test -p slicefs-cli --test seed_facts_tests
+$ timeout 590 cargo test -p slicefs-cli --test seed_parallel_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.38s
+exit=0 secs=15
+PASS timeout 590 cargo test -p slicefs-cli --test seed_parallel_tests
+$ timeout 590 cargo test -p slicefs-cli --test seed_repeat_tests
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.93s
+exit=0 secs=52
+PASS timeout 590 cargo test -p slicefs-cli --test seed_repeat_tests
+$ timeout 590 cargo test -p slicefs-cli --test seed_snapshot_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.57s
+exit=0 secs=7
+PASS timeout 590 cargo test -p slicefs-cli --test seed_snapshot_tests
+$ timeout 590 cargo test -p slicefs-cli --test signal_tests
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+exit=0 secs=3
+PASS timeout 590 cargo test -p slicefs-cli --test signal_tests
+$ timeout 590 cargo test -p slicefs-cli --test sigterm_mount_tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --test sigterm_mount_tests
+$ timeout 590 cargo test -p slicefs-cli --test small_file_bench
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=3
+PASS timeout 590 cargo test -p slicefs-cli --test small_file_bench
+$ timeout 590 cargo test -p slicefs-cli --test statfs_tests
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.22s
+exit=0 secs=8
+PASS timeout 590 cargo test -p slicefs-cli --test statfs_tests
+$ timeout 590 cargo test -p slicefs-cli --test step_fallback
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.25s
+exit=0 secs=16
+PASS timeout 590 cargo test -p slicefs-cli --test step_fallback
+$ timeout 590 cargo test -p slicefs-cli --test store_busy_tests
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --test store_busy_tests
+$ timeout 590 cargo test -p slicefs-cli --test store_create_tests
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.48s
+exit=0 secs=27
+PASS timeout 590 cargo test -p slicefs-cli --test store_create_tests
+$ timeout 590 cargo test -p slicefs-cli --test store_header_tests
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.71s
+exit=0 secs=48
+PASS timeout 590 cargo test -p slicefs-cli --test store_header_tests
+$ timeout 590 cargo test -p slicefs-cli --test store_spec_tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.25s
+exit=0 secs=8
+PASS timeout 590 cargo test -p slicefs-cli --test store_spec_tests
+$ timeout 590 cargo test -p slicefs-cli --test streaming_tests
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.23s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test streaming_tests
+$ timeout 590 cargo test -p slicefs-cli --test stress_harness
+test result: ok. 14 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 14.15s
+exit=0 secs=20
+PASS timeout 590 cargo test -p slicefs-cli --test stress_harness
+$ timeout 590 cargo test -p slicefs-cli --test tar_import_tests
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.66s
+exit=0 secs=35
+PASS timeout 590 cargo test -p slicefs-cli --test tar_import_tests
+$ timeout 590 cargo test -p slicefs-cli --test tar_view_mount_tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.11s
+exit=0 secs=15
+PASS timeout 590 cargo test -p slicefs-cli --test tar_view_mount_tests
+$ timeout 590 cargo test -p slicefs-cli --test tar_view_tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.35s
+exit=0 secs=14
+PASS timeout 590 cargo test -p slicefs-cli --test tar_view_tests
+$ timeout 590 cargo test -p slicefs-cli --test temp_branch_tests
+test result: ok. 20 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 43.36s
+exit=0 secs=49
+PASS timeout 590 cargo test -p slicefs-cli --test temp_branch_tests
+$ timeout 590 cargo test -p slicefs-cli --test upload_slot_waits
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+exit=0 secs=13
+PASS timeout 590 cargo test -p slicefs-cli --test upload_slot_waits
+$ timeout 590 cargo test -p slicefs-cli --test v3_store_tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.91s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --test v3_store_tests
+$ timeout 590 cargo test -p slicefs-cli --test wal_durability_tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.60s
+exit=0 secs=7
+PASS timeout 590 cargo test -p slicefs-cli --test wal_durability_tests
+$ timeout 590 cargo test -p slicefs-cli --test wal_strategy_tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+exit=0 secs=4
+PASS timeout 590 cargo test -p slicefs-cli --test wal_strategy_tests
+$ timeout 590 cargo test -p slicefs-cli --test write_log_replay_tests
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 120.41s
+exit=0 secs=128
+PASS timeout 590 cargo test -p slicefs-cli --test write_log_replay_tests
+$ timeout 590 cargo test -p slicefs-cli --test write_path_tests
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.01s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs-cli --test write_path_tests
+$ timeout 590 cargo test -p slicefs-cli --bin slicefs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=2
+PASS timeout 590 cargo test -p slicefs-cli --bin slicefs
+$ timeout 590 cargo test -p slicefs-cli --test crash_inproc
+test result: ok. 56 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 57.22s
+exit=0 secs=64
+PASS timeout 590 cargo test -p slicefs-cli --test crash_inproc
+$ timeout 590 cargo test -p slicefs --example embed
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+exit=0 secs=6
+PASS timeout 590 cargo test -p slicefs --example embed
+$ timeout 590 cargo test -p slicefs-cli --example crash_load
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.92s
+exit=0 secs=9
+PASS timeout 590 cargo test -p slicefs-cli --example crash_load
+$ timeout 590 cargo test -p slicefs-cli --example gen_assets
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+exit=0 secs=3
+PASS timeout 590 cargo test -p slicefs-cli --example gen_assets
+$ timeout 590 cargo test -p storage-engine --test store_shape
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=0 secs=3
+PASS timeout 590 cargo test -p storage-engine --test store_shape
+$ timeout 590 cargo test -p slicefs-cli --test busy_exit_codes
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.98s
+exit=0 secs=7
+PASS timeout 590 cargo test -p slicefs-cli --test busy_exit_codes
+$ timeout 590 cargo check --workspace --all-targets
+exit=0 secs=34
+PASS timeout 590 cargo check --workspace --all-targets
+$ timeout 590 scripts/safety/clippy.sh
+info: component clippy is up to date
+CLIPPY os=Darwin toolchain=1.101.0 result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit=0 secs=124
+PASS timeout 590 scripts/safety/clippy.sh
+$ timeout 590 scripts/safety/model.sh
+MODEL bound=3
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 60 filtered out; finished in 0.00s
+MODEL crate=chunk-store passed=1
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 874 filtered out; finished in 14.16s
+MODEL crate=slicefs passed=15
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 163 filtered out; finished in 0.05s
+MODEL crate=storage-engine passed=4
+MODEL ok
+exit=0 secs=257
+PASS timeout 590 scripts/safety/model.sh
+$ timeout 590 scripts/time-inventory.sh --gate
+total	prod=55	test=276	out-of-scope=86	bench=25	clock=15	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=55	event-wait=151	watchdog=60	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit=0 secs=9
+PASS timeout 590 scripts/time-inventory.sh --gate
+$ timeout 590 bash scripts/storage-inventory.sh --gate
+total	prod=412	test=2305	bench=68	local-backend=109	host-local=196	not-storage=107	store-path=0	unclassified=0	switches=18	sites=253
+exit=0 secs=18
+PASS timeout 590 bash scripts/storage-inventory.sh --gate
+$ timeout 590 scripts/fault-ledger.sh --strict
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+exit=0 secs=1
+PASS timeout 590 scripts/fault-ledger.sh --strict
+$ timeout 590 cargo build -q -p slicefs-cli
+exit=0 secs=31
+PASS timeout 590 cargo build -q -p slicefs-cli
+$ python3 -I scripts/docs-check.py commands target/debug/slicefs
+commands: ok
+exit=0 secs=4
+PASS python3 -I scripts/docs-check.py commands target/debug/slicefs
+$ python3 -I scripts/docs-check.py selftest
+SELFTEST ok
+exit=0 secs=2
+PASS python3 -I scripts/docs-check.py selftest
+$ python3 -I scripts/docs-check.py pages docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/machine-id.md docs/user/quick-start.md docs/user/README.md docs/user/refs-overview.md docs/user/reporting-bugs.md docs/user/roots.md docs/user/scrub.md docs/user/troubleshooting.md docs/user/upgrade.md README.md
+pages: ok
+exit=0 secs=3
+PASS python3 -I scripts/docs-check.py pages docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/machine-id.md docs/user/quick-start.md docs/user/README.md docs/user/refs-overview.md docs/user/reporting-bugs.md docs/user/roots.md docs/user/scrub.md docs/user/troubleshooting.md docs/user/upgrade.md README.md
+$ python3 -I scripts/docs-check.py index
+index: ok
+exit=0 secs=1
+PASS python3 -I scripts/docs-check.py index
+$ python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+facts: ok
+exit=0 secs=0
+PASS python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+$ python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+facts: ok
+exit=0 secs=1
+PASS python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+$ bash scripts/release/make-notes.sh --self-test
+SELFTEST make-notes.sh ok cases=108
+exit=0 secs=6
+PASS bash scripts/release/make-notes.sh --self-test
+$ rustup run stable cargo clippy --version && rustc --version
+clippy 0.1.100 (0ef1bc3860 2026-11-09)
+rustc 1.95.0-nightly (9e79395f9 2026-02-10)
+exit=0 secs=0
+PASS rustup run stable cargo clippy --version && rustc --version
+$ git diff --quiet c4c6b90c -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt
+exit=0 secs=0
+PASS git diff --quiet c4c6b90c -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt
+$ crates changed against develop c4c6b90c outside slicefs, slicefs-cli, storage-engine:
+none
+# end 2026-12-31T05:49:59Z PASS=182 FAIL=0

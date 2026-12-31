@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 72
 current_phase_name: "Pessimistic step fallback (#655)"
 status: executing
-stopped_at: "Phase 72 rebased onto develop cfd4533e (Phase 71 merged); 72-10 next"
+stopped_at: "Completed 72-10-PLAN.md (rebased onto develop c4c6b90c; pushed, no PR)"
 last_updated: "2026-12-30T20:30:00.000Z"
 last_activity: 2026-12-30
 last_activity_desc: Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)
-state_head: cfd4533e
+state_head: c4c6b90c
 progress:
   total_phases: 7
   completed_phases: 5
   total_plans: 49
-  completed_plans: 48
+  completed_plans: 49
   percent: 71
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 Phase: 72 (Pessimistic step fallback (#655)) — EXECUTING
 Plan: 10 (72-10: `#[non_exhaustive]` on the public step enums, a stop ends the slot wait of a locked step, the unmount note)
-Status: Plans 72-01 to 72-09 complete; branch gsd/phase-72-step-fallback rebased onto develop cfd4533e (Phase 71 merged, #893); no PR
+Status: Plans 72-01 to 72-10 complete; branch gsd/phase-72-step-fallback on develop c4c6b90c (Phase 71 #893 and #908 merged); pushed, no PR (public names wait for the owner)
 Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaError::Busy, slot_stall, the give-up state, OwnStall) and the step fallback kept
 
 
@@ -166,6 +166,7 @@ Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaErr
 | Phase 72 P06 | 1h15 | 3 tasks | 9 files |
 | Phase 72 P07 | 4h | 3 tasks | 5 files |
 | Phase 72 P09 | about 9 h | 10 tasks | 13 files |
+| Phase 72 P10 | about 6 h | 6 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -375,6 +376,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 72]: 72-07: the push hook is the seam of the real-fsync tests (overlay_base and the empty manifest of a truncate to 0); the one-file stress case uses drop_every 1 with a 1 KiB dirty limit
 - [Phase 72]: 72-09: a read error of the committed state is an errno at every write-path reader; only NotFound is no content (CR-01)
 - [Phase 72]: 72-09: with_inode_locked waits for a cell with no stripe held (try under the stripe, wait, retake); reclaim_inode left for #900
+- [Phase 72]: 72-10: a stop ends the slot wait of a locked fallback step (storage_engine::StopEnds scope, entered only by Tries::fell_back; no slot_wait, no give-up mark); StepFallback and StepDecision are #[non_exhaustive]; meta_read_err marks MetaError::Busy
 
 ### Pending Todos
 
@@ -470,7 +472,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-30T14:21:34.963Z
-Stopped at: Phase 72 rebased onto develop cfd4533e; 72-10 next
+Stopped at: Completed 72-10-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
