@@ -1,0 +1,19 @@
+# Plan 71-14 mutations (Task 0 fix). <repo> = the phase worktree.
+# Not part of the M1-M47 tally; an extra check of the fix (X-name, as in
+# 71-10 and 71-12).
+
+## X-hook-background: the writer of the hook keeps background uploads
+Break: remove `s.t.background_uploads = false;` in
+a_commit_between_the_key_list_and_the_pack_list_makes_no_build
+(crates/storage-engine/tests/collect_index.rs).
+Killing check: the test with the instrument of 71-14-red-collect.log (a 200 ms
+real sleep at the start of each background upload in Core::upload; never
+committed).
+- mutation, no instrument, 5 runs: 5 ok (the upload ends before the flush
+  waits; the race needs a slow upload, as on the loaded Linux run).
+- mutation + instrument: FAILED
+  panicked at crates/storage-engine/tests/collect_index.rs:824:45:
+  called `Result::unwrap()` on an `Err` value: Busy(60s)
+  test result: FAILED. 0 passed; 1 failed; ... finished in 0.64s
+- reverted; fix + instrument: ok, 1 passed.
+RESULT X-hook-background: red

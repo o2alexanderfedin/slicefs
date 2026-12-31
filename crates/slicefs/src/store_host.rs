@@ -492,7 +492,7 @@ impl StoreHost {
                 // drops the last strong handle after the lock.
                 drop(fs);
                 drop(held);
-                responder.answer(result, notes);
+                responder.answer_failed(result, notes);
             }
             Op::Stats => match self.live_counters() {
                 Some(c) => responder.answer(Ok(ctl::Reply::Stats { live: crate::stats::LiveStats::of(&c) }), Vec::new()),

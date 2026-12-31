@@ -1,0 +1,26 @@
+# HEAD 1984f09a96ff1d94ce931e6c83159cc4488a6254 + the two WR-01 tests, no fix
+# red: cargo test -p slicefs --lib -- wr01_ (the no-progress test passes: it closes a test gap)
+running 3 tests
+.. 2/3
+patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends --- FAILED
+
+failures:
+
+---- patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends stdout ----
+[18:16:10.123][FUSE] commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[t=1798568170.344][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798568170.347][commit-cut] finish_ms=0 commit=1e802bb77190c80e033aed91fd92e0ebf1ecea53368b7d148597b49c4d270599db parent=1eae8d695908dd391b520a46b0fea1fc18296e4d7067e34b2d75ac330e068dbbfa
+[t=1798568170.362][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798568170.362][commit-cut] finish_ms=0 commit=1e802bb77190c80e033aed91fd92e0ebf1ecea53368b7d148597b49c4d270599db parent=-
+
+thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (137528906) panicked at crates/slicefs/src/patient_wait_tests.rs:5470:5:
+the root commit needed 12 tries with full slots at each cut: a cut that hands back at once never gets a slot while writers fill the slots again
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 952 filtered out; finished in 0.30s
+
+error: test failed, to rerun pass `-p slicefs --lib`

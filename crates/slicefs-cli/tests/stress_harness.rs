@@ -35,13 +35,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hdrhistogram::Histogram;
 use metadata::wal::WalConfig;
 use slicefs::stop::StopSignal;
-use slicefs_cli::commit_timer::timed_commit;
+use slicefs_cli::commit_timer::{timed_commit, CommitTimes};
 use slicefs_cli::filesystem::{Admit, SliceFsFilesystem, DIRTY_BUDGET};
 use slicefs_cli::flusher;
 use slicefs_cli::handlers::{
-    self as h, retry_busy, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult,
-    ReaddirResult, Retried, WriteResult,
+    self as h, retry_busy_with, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult,
+    ReaddirResult, Retried, RetryOpts, WriteResult,
 };
+use slicefs_traits::metadata::MetaError;
 use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
 
@@ -70,6 +71,9 @@ const COMMIT_EVERY: Duration = Duration::from_millis(250);
 /// stops all workers, so the binary gets slower; below 3.125 ms,
 /// `short_many_files` makes fewer than 2 commits in the run.
 const OP_TIME: Duration = Duration::from_millis(4);
+/// The step of the clock driver of the final stage of a run on the manual
+/// clock (SC6): the first pause of a busy retry (`retry::PAUSE_MIN`).
+const FINAL_STEP: Duration = slicefs_cli::retry::PAUSE_MIN;
 /// Multi-handle mode: the size of one append record, and the most records
 /// one thread appends (so the file and the dirty total stay small).
 const RECORD: usize = 512;
@@ -1082,10 +1086,8 @@ impl Ctx {
             let stopped = stop.wait(every);
             let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| self.clock.now() + every > d));
             if !tail {
-                // A commit that meets a busy store tries again while the store
-                // makes progress (the one blocking busy-retry, WAIT-03).
                 self.progress.pass_begins();
-                let (r, why) = match retry_busy(&self.fs, "commit", || timed_commit(&self.fs, &self.gate), Result::is_err) {
+                let (r, why) = match commit_retry(&self.fs, || timed_commit(&self.fs, &self.gate)) {
                     Retried::Done(r) => (r, None),
                     Retried::GaveUp { last, why, .. } => (last, Some(why)),
                 };
@@ -1123,6 +1125,18 @@ impl Ctx {
             }
         }
     }
+}
+
+/// The commit retry of the harness (`commit_loop_every`, the commits at each
+/// interval and the last one): `attempt` makes one commit. A commit that
+/// meets a busy store tries again while the store makes progress (the one
+/// blocking busy-retry, WAIT-03). Busy is the type of the result
+/// (`MetaError::Busy`), not the busy mark of the thread: since Plan 71-04 the
+/// cut site of a commit takes the mark and gives `MetaError::busy_unknown()`
+/// (SC6, R3-W4).
+fn commit_retry(fs: &SliceFsFilesystem, attempt: impl FnMut() -> Result<Option<CommitTimes>, MetaError>) -> Retried<Result<Option<CommitTimes>, MetaError>> {
+    let typed = RetryOpts { busy_by_result: true, ..RetryOpts::default() };
+    retry_busy_with(fs, "commit", typed, attempt, |r| matches!(r, Err(MetaError::Busy { .. })))
 }
 
 /// One-file mode, after the join: every block of the file, read through the
@@ -1286,6 +1300,45 @@ struct Report {
 }
 
 fn run(cfg: Config) -> Outcome {
+    run_with(cfg, RunRig::default())
+}
+
+/// What a run has beyond its `Config` (the SC6 tests, Plan 71-09): the
+/// tuning and a backend of the engine store of a run on the manual clock,
+/// and two hooks of the final stage.
+#[derive(Default)]
+struct RunRig {
+    /// The tuning of the engine store (default: `Tuning::default()`).
+    tuning: Option<storage_engine::Tuning>,
+    /// The backend of the engine store (default: the directory backend).
+    backend: Option<Arc<dyn slicefs::Backend>>,
+    /// Runs after the workers end and before the stop of the commit loop
+    /// (so before its last commit), on the thread of the run.
+    before_final: Option<BeforeFinal>,
+    /// Runs after the commit loop ended and before the check of the data.
+    after_final: Option<AfterFinal>,
+}
+
+/// The hook of `RunRig::before_final`: the file system and the manual clock
+/// of the run.
+type BeforeFinal = Box<dyn FnOnce(&SliceFsFilesystem, &Arc<ManualClock>) + Send>;
+/// The hook of `RunRig::after_final`.
+type AfterFinal = Box<dyn FnOnce(&SliceFsFilesystem) + Send>;
+
+/// The `App` of a run on the manual clock `m`: `common::manual_app` with
+/// the tuning and the backend of `rig`.
+fn manual_app_of(m: &Arc<ManualClock>, rig: &RunRig) -> slicefs::App {
+    let mut b = common::builder(slicefs::Config::default())
+        .tuning(rig.tuning.clone().unwrap_or_default())
+        .clock(Arc::clone(m) as Arc<dyn Clock>)
+        .file_sync(slicefs::FileSync::Skip);
+    if let Some(backend) = &rig.backend {
+        b = b.backend(Arc::clone(backend));
+    }
+    b.build().unwrap()
+}
+
+fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
     let syncs_at_start = storage::syncs_on_this_thread();
     start_deadlock_watchdog();
     let progress = Progress::new();
@@ -1297,7 +1350,7 @@ fn run(cfg: Config) -> Outcome {
         let _ = progress.clock.set(Arc::clone(m));
     }
     let fs = match &manual {
-        Some(m) => common::new_fs_on(&common::manual_app(Arc::clone(m), storage_engine::Tuning::default()), dir.path(), cfg.wal.clone()),
+        Some(m) => common::new_fs_on(&manual_app_of(m, &rig), dir.path(), cfg.wal.clone()),
         None => new_fs(dir.path(), cfg.wal.clone()),
     };
     let clock = fs.clock();
@@ -1377,6 +1430,8 @@ fn run(cfg: Config) -> Outcome {
     let mut commit = CommitHists::new();
     let mut dirty_total = 0;
     let mut virtual_time = None;
+    // The commit loop has ended (set by the commit thread before its track ends).
+    let loop_done = AtomicBool::new(false);
     std::thread::scope(|s| {
         // The strict-gate rule (D-16): on the commit and worker threads, a
         // cell or stripe taken outside a gate hold panics in a debug build.
@@ -1388,6 +1443,9 @@ fn run(cfg: Config) -> Outcome {
             drop(tracked_tx);
             let syncs = storage::syncs_on_this_thread();
             let r = ctx.commit_loop(&stop);
+            // With the track still held (see the clock driver of the final
+            // stage below).
+            loop_done.store(true, Ordering::SeqCst);
             ctx.syncs.fetch_add(storage::syncs_on_this_thread() - syncs, Ordering::SeqCst);
             r
         });
@@ -1418,8 +1476,32 @@ fn run(cfg: Config) -> Outcome {
         dirty_total = ctx.fs.test_dirty_total();
         virtual_time = ctx.manual.as_ref().map(|m| m.now());
         ctx.progress.set_stage(Stage::FinalCommit);
+        if let (Some(hook), Some(m)) = (rig.before_final.take(), &ctx.manual) {
+            hook(&ctx.fs, m);
+        }
         stop.stop();
+        if let Some(m) = &ctx.manual {
+            // SC6 / D-21: the workers have ended, so no op moves the manual
+            // clock now. A wait of the last commit on a busy store (an upload
+            // wait of its sync, a pause of its busy retry) needs the clock:
+            // move it until the commit loop has ended. The end is the flag
+            // that the loop sets while it still has its track, not the end of
+            // the thread: after the track ends, nothing holds the clock, and
+            // the steps would reach the bound in the real time that the
+            // thread takes to exit (seen under load). A commit thread that
+            // panicked sets no flag, but it is finished. The bound is above
+            // the stall limit of the retry plus its last try. `virtual_time`
+            // was read before.
+            let (start, bound) = (m.now(), 3 * ctx.fs.stall_limit());
+            while !loop_done.load(Ordering::SeqCst) && !committer.is_finished() {
+                assert!(m.now() - start < bound, "seed={}: the last commit did not end in {bound:?} of the clock: {}; {}", cfg.seed, ctx.progress.describe(), m.describe());
+                m.advance(FINAL_STEP);
+            }
+        }
         let (ch, cm) = committer.join().expect("commit thread panicked");
+        if let Some(hook) = rig.after_final.take() {
+            hook(&ctx.fs);
+        }
         ctx.progress.tick();
         ctx.progress.set_stage(Stage::Verify);
         commit = ch;
@@ -1566,7 +1648,9 @@ fn check_short(cfg: &Config, o: &Outcome) {
     // of the virtual time of the ops, then the final one.
     let commits = o.report.commit.total.len();
     let want = (o.report.ops as u128 * OP_TIME.as_nanos() / cfg.commit_every.as_nanos()) as u64 + 1;
-    println!("STRESS commits mode={} ops={} commits={commits} want={want}", cfg.mode.name(), o.report.ops);
+    // The busy tries of the store in the run (all busy retries; Plan 71-08
+    // asked for the busy tries of the commits under real threads): facts.
+    println!("STRESS commits mode={} ops={} commits={commits} want={want} store_busy_retries={}", cfg.mode.name(), o.report.ops, o.ctx.fs.store_busy_retries());
     assert_eq!(commits, want, "seed={}: the commits do not fall at each commit_every of virtual time", cfg.seed);
     assert!(commits >= 3, "seed={}: {commits} commits, want at least 2 in the run and the final one", cfg.seed);
     // Serialize on means one operation at a time: this proves the mode works.
@@ -2749,4 +2833,330 @@ impl Drop for StopFlusher<'_> {
     fn drop(&mut self) {
         self.0.stop_flusher();
     }
+}
+
+// ---- SC6: a busy final commit of the harness (Plan 71-09, D-21) -------------
+
+/// The name of the helper threads of the SC6 tests: only their pack writes
+/// wait in the hold of [`HeldPacks`].
+const SC6_HELPER: &str = "sc6 helper";
+/// The stall limit of the file system of an SC6 run (the busy retry of a
+/// commit gives up after it with no store progress).
+const SC6_STALL: Duration = Duration::from_secs(7);
+/// The engine stall of an SC6 run (`Tuning::slot_stall`): a commit that waits
+/// for a slot ends busy after it. It is below `SC6_STALL`, so the retry of
+/// the harness gets a busy try before its own stall limit.
+const SC6_SLOT_STALL: Duration = Duration::from_secs(2);
+/// In the busy-then-free test, the store is free this long (virtual time)
+/// after the start of the final stage: after the first busy try of the last
+/// commit, before the stall limit of its retry.
+const SC6_FREE_AFTER: Duration = Duration::from_secs(4);
+/// The real-time bound of an SC6 run (the stall watchdog of the run, which
+/// aborts the process, is longer).
+const SC6_RUN_BOUND: Duration = Duration::from_secs(60);
+/// The real-time bound of the wait for both helpers in the hold.
+const SC6_HELD_BOUND: Duration = Duration::from_secs(30);
+
+/// SC6: the hold of the pack writes of the helper threads of a run (an
+/// event, not the clock). The workers and the commit thread never wait in
+/// it: the commit must wait in a stall wait of the engine (both upload slots
+/// are full), not inside a held write (the busy-store rig rule of Plan
+/// 71-01).
+#[derive(Default)]
+struct HeldPacks {
+    hold: Mutex<bool>,
+    changed: std::sync::Condvar,
+    /// The writes that wait in the hold now (changed with the lock held).
+    held: AtomicUsize,
+}
+
+impl HeldPacks {
+    fn set(&self, on: bool) {
+        *self.hold.lock().unwrap() = on;
+        self.changed.notify_all();
+    }
+
+    /// The hold of a pack write of a helper thread.
+    fn wait(&self) {
+        if std::thread::current().name() != Some(SC6_HELPER) {
+            return;
+        }
+        let mut on = self.hold.lock().unwrap();
+        if !*on {
+            return;
+        }
+        self.held.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_all();
+        // An event: the test or its guard ends the hold (`set(false)`).
+        while *on {
+            on = self.changed.wait(on).unwrap();
+        }
+        self.held.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Wait until `n` writes wait in the hold.
+    fn wait_held(&self, n: usize) {
+        let g = self.hold.lock().unwrap();
+        // real time: event-wait: the helpers fill both upload slots (an event); the bound fails the test
+        let (_g, timeout) = self.changed.wait_timeout_while(g, SC6_HELD_BOUND, |_| self.held.load(Ordering::SeqCst) < n).unwrap();
+        assert!(!timeout.timed_out(), "the helpers did not fill both upload slots: {} held writes", self.held.load(Ordering::SeqCst));
+    }
+}
+
+/// The directory backend of an SC6 run (no disk sync) with [`HeldPacks`] on
+/// its pack writes.
+struct HeldBackend(Arc<HeldPacks>);
+
+impl slicefs::Backend for HeldBackend {
+    fn scheme(&self) -> &str {
+        slicefs::DirBackend.scheme()
+    }
+
+    fn home_key(&self, at: &slicefs::Location) -> Vec<u8> {
+        slicefs::DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &slicefs::Location, home: &Path) -> std::io::Result<slicefs::Parts> {
+        let inner = slicefs::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+        Ok(slicefs::Parts { packs: Arc::new(HeldWrites { inner: inner.packs, hold: Arc::clone(&self.0) }), values: inner.values, scratch: inner.scratch })
+    }
+}
+
+/// The packs of [`HeldBackend`].
+struct HeldWrites {
+    inner: Arc<dyn storage::SharedPacks>,
+    hold: Arc<HeldPacks>,
+}
+
+impl storage::SharedPacks for HeldWrites {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+        self.hold.wait();
+        self.inner.write(name, data)
+    }
+    fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+        self.hold.wait();
+        self.inner.write_shared(name, data)
+    }
+    fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_copy(name, to)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// The busy store of an SC6 run: two helper threads put until each one
+/// waits in a held upload, so both upload slots of the store wait.
+#[derive(Default)]
+struct Sc6Busy {
+    packs: Arc<HeldPacks>,
+    stop: Arc<AtomicBool>,
+    helpers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The busy tries and the slot waits of the store when it was made busy.
+    tries_at: AtomicU64,
+    slot_waits_at: AtomicU64,
+    /// The manual clock of the run (set at the final stage), for the failure
+    /// text of a run that does not end.
+    clock: std::sync::OnceLock<Arc<ManualClock>>,
+}
+
+impl Sc6Busy {
+    /// Hold the pack writes and start the helpers; return when both wait in
+    /// the hold.
+    fn start(&self, fs: &SliceFsFilesystem) {
+        self.tries_at.store(fs.store_busy_retries(), Ordering::SeqCst);
+        self.slot_waits_at.store(fs.busy_counters().snapshot().slot_wait, Ordering::SeqCst);
+        self.packs.set(true);
+        let mut helpers = self.helpers.lock().unwrap();
+        for h in 0..2u64 {
+            let (cs, stop) = (Arc::clone(fs.content()), Arc::clone(&self.stop));
+            helpers.push(
+                std::thread::Builder::new()
+                    .name(SC6_HELPER.to_string())
+                    .spawn(move || {
+                        let mut n = 0u64;
+                        while !stop.load(Ordering::SeqCst) {
+                            // An error is a busy store: the loop looks at `stop` and goes on.
+                            let _ = cs.put(&block_bytes(0x5c6, h + 1, n, 1));
+                            n += 1;
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        drop(helpers);
+        self.packs.wait_held(2);
+    }
+
+    /// Stop the helpers, end the hold, and join the helpers (their uploads
+    /// end: progress of the store).
+    fn free(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.packs.set(false);
+        for h in std::mem::take(&mut *self.helpers.lock().unwrap()) {
+            h.join().expect("an sc6 helper panicked");
+        }
+    }
+
+    /// What the final stage waits for: the held writes and the waits of the
+    /// manual clock.
+    fn describe(&self) -> String {
+        let clock = self.clock.get().map_or_else(|| "the final stage did not start".to_string(), |m| m.describe());
+        format!("held writes {}; {clock}", self.packs.held.load(Ordering::SeqCst))
+    }
+
+    /// The busy tries and the slot waits of `fs` since `start`.
+    fn seen(&self, fs: &SliceFsFilesystem) -> (u64, u64) {
+        (fs.store_busy_retries() - self.tries_at.load(Ordering::SeqCst), fs.busy_counters().snapshot().slot_wait - self.slot_waits_at.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for Sc6Busy {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+/// The run config of an SC6 test (a short many-files run on the manual
+/// clock).
+fn sc6_cfg() -> Config {
+    Config { watchdog: 2 * SC6_RUN_BOUND, ..short_cfg(Mode::ManyFiles) }
+}
+
+/// The rig of an SC6 run: small packs, the engine stall `SC6_SLOT_STALL`,
+/// the held backend of `busy`. At the final stage the stall limit of the
+/// file system is `SC6_STALL` and the store is busy; with `free_after`, a
+/// tracked loop of the clock frees it that long after.
+fn sc6_rig(busy: &Arc<Sc6Busy>, free_after: Option<Duration>) -> RunRig {
+    let (b, free) = (Arc::clone(busy), Arc::clone(busy));
+    RunRig {
+        tuning: Some(storage_engine::Tuning { pack_objects: 4, slot_stall: SC6_SLOT_STALL, ..storage_engine::Tuning::default() }),
+        backend: Some(Arc::new(HeldBackend(Arc::clone(&busy.packs)))),
+        before_final: Some(Box::new(move |fs, m| {
+            let _ = b.clock.set(Arc::clone(m));
+            fs.test_set_stall_limit(SC6_STALL);
+            b.start(fs);
+            if let Some(after) = free_after {
+                let (m, b) = (Arc::clone(m), Arc::clone(&b));
+                let t0 = m.now();
+                let (tracked_tx, tracked) = mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    // The clock does not move while the loop frees the store.
+                    let _track = m.track("the sc6 free of the store");
+                    drop(tracked_tx);
+                    while m.now() - t0 < after {
+                        m.sleep(Duration::from_millis(100));
+                    }
+                    b.free();
+                });
+                // The final stage goes on when the clock tracks the loop (an
+                // event: the channel disconnects).
+                let _ = tracked.recv();
+            }
+        })),
+        after_final: Some(Box::new(move |_| free.free())),
+    }
+}
+
+/// Run `cfg` with `rig` on a thread of its own, with a real-time bound: a run
+/// whose final commit waits for a clock that nobody moves fails the test at
+/// the bound (the stall watchdog of the run would abort the process), with
+/// `describe` (what the run waits for) in the failure text.
+fn run_bounded(cfg: Config, rig: RunRig, describe: impl Fn() -> String) -> Outcome {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("sc6 run".to_string())
+        .spawn(move || {
+            let _ = tx.send(run_with(cfg, rig));
+        })
+        .unwrap();
+    // real time: watchdog: the bound of a run that hangs in its final stage (SC6)
+    match rx.recv_timeout(SC6_RUN_BOUND) {
+        Ok(o) => o,
+        Err(e) => panic!("the run did not end in {} s of real time ({e:?}): {}", SC6_RUN_BOUND.as_secs(), describe()),
+    }
+}
+
+/// SC6 / D-21: the store is busy at the final stage of a harness run on the
+/// manual clock (helpers hold both upload slots). The last commit of the
+/// commit loop meets it: its pre-gate sync waits for a slot and ends busy at
+/// `SC6_SLOT_STALL`, and the retry of the harness pauses. The store is free
+/// `SC6_FREE_AFTER` after the start of the final stage, and the commit ends
+/// with `Ok`. The run ends, its data check is clean, and the stall watchdog
+/// does not fire. Before the fix of the final stage nobody moved the clock
+/// after the workers ended, so the wait of the commit never ended.
+#[test]
+fn sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free() {
+    let cfg = sc6_cfg();
+    let busy = Arc::new(Sc6Busy::default());
+    let o = run_bounded(cfg.clone(), sc6_rig(&busy, Some(SC6_FREE_AFTER)), || busy.describe());
+    let (tries, slot_waits) = busy.seen(&o.ctx.fs);
+    println!("SC6 final_commit=ok busy_tries={tries} slot_waits={slot_waits} commits={}", o.report.commit.total.len());
+    check_short(&cfg, &o);
+    assert!(tries >= 1 && slot_waits >= 1, "the last commit met no busy store: the test did not run the case ({tries} busy tries, {slot_waits} slot waits)");
+}
+
+/// SC6 / D-21: the store stays busy (no progress). The last commit of the
+/// harness gives up at the stall limit of its retry with `MetaError::Busy`
+/// (`GaveUp { why: Stalled }`); the run reports it as its one mismatch and
+/// ends; the stall watchdog does not fire.
+#[test]
+fn sc6_a_final_commit_with_no_progress_ends_with_the_busy_error_at_the_stall() {
+    let cfg = sc6_cfg();
+    let busy = Arc::new(Sc6Busy::default());
+    let o = run_bounded(cfg.clone(), sc6_rig(&busy, None), || busy.describe());
+    let (tries, slot_waits) = busy.seen(&o.ctx.fs);
+    for m in &o.mismatches {
+        println!("MISMATCH op={} {}", m.op, m.detail);
+    }
+    println!("SC6 final_commit=busy busy_tries={tries} slot_waits={slot_waits} commits={}", o.report.commit.total.len());
+    assert_eq!(o.mismatches.len(), 1, "the one mismatch is the last commit");
+    let m = &o.mismatches[0];
+    assert!(m.op == "commit" && m.detail.contains("gave up (Stalled)") && m.detail.contains("Busy"), "the last commit must end with the busy error at the stall: {}", m.detail);
+    assert!(tries >= 2, "the retry made {tries} busy tries before its stall limit");
+}
+
+/// SC6 (R3-W4): the commit retry of the harness takes busy from the type of
+/// the result (`MetaError::Busy`), not from the busy mark of the thread.
+/// The cut site of a commit (Plan 71-04) takes the mark and gives
+/// `MetaError::busy_unknown()`, so its busy result leaves no mark. Here the
+/// attempt gives that result with the mark clear two times, then `Ok`: the
+/// retry must try three times. With the rule of the mark the first result
+/// goes back at once (`Done(Err)`).
+#[test]
+fn sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark() {
+    let manual = ManualClock::new();
+    let dir = TempDir::new().unwrap();
+    let fs = common::new_fs_on(&common::manual_app(Arc::clone(&manual), storage_engine::Tuning::default()), dir.path(), WalConfig::PerOp);
+    let mut n = 0;
+    let r = manual.drive(Duration::from_millis(100), Duration::from_secs(30), || {
+        commit_retry(&fs, || {
+            n += 1;
+            chunk_store::clear_store_busy();
+            if n <= 2 { Err(MetaError::busy_unknown()) } else { Ok(None) }
+        })
+    });
+    assert!(matches!(r, Retried::Done(Ok(None))), "a busy result with no mark must be tried again: {r:?} after {n} tries");
+    assert_eq!(n, 3, "three tries");
 }

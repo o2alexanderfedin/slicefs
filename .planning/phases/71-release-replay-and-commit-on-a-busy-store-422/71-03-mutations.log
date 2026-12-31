@@ -1,0 +1,71 @@
+# 71-03 mutations. HEAD 094fd3518d03de2e9e85577aa4fdd0bb16f79666. Each mutation is applied to the committed code, the killing tests run by name, and the file is reverted.
+
+# break: M18 crates/storage-engine/src/writer.rs: flush_turn does not read core.lost
+-        if self.core.lost.load(Ordering::SeqCst) {
+-            return Err(Error::LeaseLost);
+-        }
+# cargo test -p storage-engine --test upload_slots -- --exact flush_a_lost_lease_ends_the_waiting_flush
+running 1 test
+test flush_a_lost_lease_ends_the_waiting_flush ... FAILED
+thread 'flush_a_lost_lease_ends_the_waiting_flush' (113295379) panicked at crates/storage-engine/tests/upload_slots.rs:1658:9:
+the waiting flush did not end at the lost lease
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 20.01s
+exit=101
+# reverted: git diff --quiet -- crates/storage-engine/src/writer.rs exits 0
+RESULT M18: red
+
+# break: M19 crates/storage-engine/src/writer.rs: flush_turn returns Error::Stopped when core.closing is set
++        if self.core.closing.load(Ordering::SeqCst) {
++            return Err(Error::Stopped);
++        }
+# cargo test -p storage-engine --test upload_slots -- --exact eng02_flush_does_not_read_the_close_flag
+running 1 test
+test eng02_flush_does_not_read_the_close_flag ... FAILED
+thread 'eng02_flush_does_not_read_the_close_flag' (113306335) panicked at crates/storage-engine/tests/upload_slots.rs:1044:5:
+the flush gave Err(Stopped) with the close flag set: flush must not read it
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 0.01s
+exit=101
+# cargo test -p chunk-store --test upload_slots -- --exact close_with_held_uploads_waits_while_uploads_end_and_returns_ok
+running 1 test
+test close_with_held_uploads_waits_while_uploads_end_and_returns_ok ... FAILED
+thread 'close_with_held_uploads_waits_while_uploads_end_and_returns_ok' (113312354) panicked at crates/chunk-store/tests/upload_slots.rs:890:13:
+close() gave Err(Io(Custom { kind: Other, error: "the call was stopped" })) at 0ns (round 1) while the uploads of front A ended every 59s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.01s
+exit=101
+# reverted: git diff --quiet -- crates/storage-engine/src/writer.rs exits 0
+RESULT M19: red
+
+# break: M20 crates/storage-engine/src/writer.rs: flush_turn makes a new Stall at each turn
+-        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
++        let stall = &mut Stall::new(progress, now, limit);
+# cargo test -p storage-engine --test upload_slots -- --exact flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress
+running 1 test
+test flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+thread 'flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress' (113325688) panicked at crates/storage-engine/tests/upload_slots.rs:1564:9:
+no Busy at the stall limit: the flush wait has no limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 20.01s
+exit=101
+# cargo test -p storage-engine --test upload_slots -- --exact flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress
+running 1 test
+test flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+thread 'flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress' (113328559) panicked at crates/storage-engine/tests/upload_slots.rs:1564:9:
+no Busy at the stall limit: the flush wait has no limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 20.01s
+exit=101
+# reverted: git diff --quiet -- crates/storage-engine/src/writer.rs exits 0
+RESULT M20: red
+
+# break: M43 crates/storage-engine/src/writer.rs: flush_turn reads store.progress and then store.clock.now() in two plain reads (no progress_at)
+-        let (progress, now) = crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock);
++        let progress = self.store.progress.load(Ordering::Acquire);
++        let now = self.store.clock.now();
+# cargo test -p storage-engine --test upload_slots -- --exact flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock
+running 1 test
+test flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock ... FAILED
+thread 'flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock' (113341675) panicked at crates/storage-engine/tests/upload_slots.rs:1744:9:
+the flush gave Err(Busy(60s)) at 60s: at its stall deadline it missed the upload end that came before the time it read
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 37 filtered out; finished in 0.01s
+exit=101
+# reverted: git diff --quiet -- crates/storage-engine/src/writer.rs exits 0
+RESULT M43: red
+

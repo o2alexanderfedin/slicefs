@@ -360,6 +360,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it
 ```
 
 ## slicefs unmount
@@ -604,6 +613,11 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the store was made, or a store with the same settings is there
+  1    the command failed or was refused
+  2    the command line is wrong
 ```
 
 ## slicefs seed
@@ -707,6 +721,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it
 ```
 
 ## slicefs import
@@ -808,6 +831,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it
 ```
 
 ## slicefs gc
@@ -917,7 +949,11 @@ Exit status:
        when the store-index step failed
   2    the command line is wrong
   3    the store-index step failed in a round; gc still deleted the
-       packs that it chose, and the next gc tries the index step again
+       packs that it chose, and the next gc tries the index step again.
+       When the index step fails and the store is also busy, the code
+       is 3
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit; run gc again later
 ```
 
 ## slicefs rehash
@@ -1019,6 +1055,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it
 ```
 
 ## slicefs stats
@@ -1861,6 +1906,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it
 ```
 
 ## slicefs root delete
@@ -2128,6 +2182,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    the command worked
+  1    the command failed
+  2    the command line is wrong
+  75   the store is busy: no pack upload ended for the time of the
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it
 ```
 
 ## slicefs root tar

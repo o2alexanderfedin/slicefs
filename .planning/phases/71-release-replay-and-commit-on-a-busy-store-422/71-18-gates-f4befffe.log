@@ -1,0 +1,97 @@
+# HEAD f4befffeb0d44ab9036ef74e6b9e714ba886a2f9
+# Plan 71-18 gate. <repo> = the phase worktree. Each command runs under timeout 590, one at a time.
+
+## step 0: up to date
+origin/develop=9295e7b93d67db5391ee31a00cc232df76dc1ef1
+$ git merge-base --is-ancestor origin/develop HEAD
+exit=0
+$ git merge-base --is-ancestor 28afd524d3b74b07e26da1fcecd9552ff013ed2d HEAD
+exit=0
+
+## step 2a: clippy (scripts/safety/clippy.sh, toolchain 1.100.0, -D warnings, the reason rule)
+$ scripts/safety/clippy.sh
+exit=0
+CLIPPY os=Darwin toolchain=1.100.0 result=ok
+UNSAFE files=38 tokens=184 result=ok
+
+## step 2b: cargo check --workspace --all-targets
+$ cargo check -q --workspace --all-targets
+exit=0
+
+
+## step 2c: loom models
+$ scripts/safety/model.sh
+exit=0
+MODEL bound=3
+MODEL crate=chunk-store passed=1
+MODEL crate=slicefs passed=15
+MODEL crate=storage-engine passed=4
+MODEL ok
+
+## step 3: inventories and the fault ledger
+$ scripts/time-inventory.sh --gate
+exit=0
+total	prod=55	test=275	out-of-scope=85	bench=25	clock=15	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=55	event-wait=151	watchdog=59	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+$ bash scripts/storage-inventory.sh --gate
+exit=0
+total	prod=409	test=2294	bench=68	local-backend=109	host-local=196	not-storage=104	store-path=0	unclassified=0	switches=18	sites=237
+$ scripts/fault-ledger.sh --strict
+exit=0
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+
+## step 4: docs
+$ python3 -I scripts/docs-check.py selftest
+exit=0
+SELFTEST ok
+$ python3 -I scripts/docs-check.py pages docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/machine-id.md docs/user/quick-start.md docs/user/README.md docs/user/refs-overview.md docs/user/reporting-bugs.md docs/user/roots.md docs/user/scrub.md docs/user/troubleshooting.md docs/user/upgrade.md README.md docs/design/request-handling.md docs/design/write-log.md docs/releases/whats-new.md
+exit=0
+pages: ok
+$ python3 -I scripts/docs-check.py index
+exit=0
+index: ok
+$ python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+exit=0
+facts: ok
+$ python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+exit=0
+facts: ok
+$ python3 -I scripts/docs-check.py inbound README.md docs/design/request-handling.md docs/releases/whats-new.md docs/user/config.md docs/user/README.md docs/user/commands.md docs/user/limits.md
+exit=0
+inbound: ok
+$ cargo build -q -p slicefs-cli
+exit=0
+
+$ python3 -I scripts/docs-check.py commands target/debug/slicefs
+exit=0
+commands: ok
+$ bash scripts/release/make-notes.sh --self-test
+exit=0
+  ok: the repo: heading what is new
+SELFTEST make-notes.sh ok cases=108
+
+## step 5: no ignored red test
+$ git grep -n "red until 71-" -- crates
+lines=0
+
+## step 6: dependency changes, no raised limit, format 11
+$ git diff --stat fe9f9a66fa60d79e37cde1366fc8435c9949e777 -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt
+ Cargo.lock                       | 1 +
+ crates/storage-engine/Cargo.toml | 8 ++++++++
+ 2 files changed, 9 insertions(+)
++ "loom",
++# Models of the slot reservation: built only with `--cfg loom`, never in a normal build.
++[target.'cfg(loom)'.dependencies]
++loom = "0.7"
++[lints.rust]
++# The model (`loom`) cfg.
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+limit SUBMIT_WAIT: same
+limit DRAIN_WAIT: same
+limit QUEUE_BYTES: same
+limit PAUSE_MIN: same
+limit PAUSE_MAX: same
+limit SLOT_YIELD: same
+limit STALL_LIMIT_DEFAULT: same
+format: crates/slicefs/src/header.rs:52:pub const FORMAT_NUMBER: u32 = 11;
+format: crates/storage-engine/src/snapshot.rs:124:pub const FORMAT: u32 = 11;
+GATES done failed=0

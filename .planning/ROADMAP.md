@@ -296,7 +296,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag (completed 2026-12-24)
 - [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
 - [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
-- [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
+- [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
 - [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
 - [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
 
@@ -401,7 +401,53 @@ Plans:
   5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
   6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
   7. The `g839` gate-wait test does not fail under load: the cause of its `Err(Timeout)` and "no event" failures with 6 module processes in parallel is found and fixed, and a loop of at least 120 module runs at 6 in parallel is green (#842).
-**Plans**: TBD
+**Plans**: 16/16 plans complete
+
+Plans:
+**Wave 1**
+- [x] 71-01-PLAN.md — Wave 1: precondition (the D-28 fix of `fix/destroy-busy-finalize` is in HEAD), the phase base, and the replay red tests (D-10 truncate and setattr arms, REL-02, WR-05)
+- [x] 71-02-PLAN.md — Wave 1: SC7 debug session of `g839` under load (#842): base loop, falsification arms, the cure, a guard test, 120 runs at 6 in parallel
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 71-03-PLAN.md — the engine bound of every upload wait (`Writer::flush`, `sync`, `close`) by `Tuning::slot_stall` (owner answer Q3)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 71-04-PLAN.md — `MetaError::Busy` and `#[non_exhaustive]`, one mapping function at the metadata boundary, errno `EIO` (owner answer Q1)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 71-05-PLAN.md — the release split (`release_detach`, `finalize_released`) and the release and releasedir gate wait on the stall rule (SC5)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 71-06-PLAN.md — a busy release replies at once and finishes in the retry park; a release hands back (REL-01, SC1)
+- [x] 71-07-PLAN.md — write-log replay on the shared retry; the strict truncate arm; a give-up keeps the log (REL-02, SC2)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 71-08-PLAN.md — `commit_retrying` for `root commit` and the commit after replay, outside the gate; the D-15 hand-back decided by the sustained-writes test (REL-03, SC3)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 71-09-PLAN.md — the final commit at unmount as one retried unit on top of the D-28 fix (D-17); the stress-harness final commit moves the clock (SC6)
+- [x] 71-10-PLAN.md — the crash-suite proof of a whole-commit retry after a made cut (SC4)
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 71-11-PLAN.md — exit code 75: `exit_code`, the typed busy reply on the control socket, typed replay and `recover_pending` errors (owner answer Q2)
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [x] 71-12-PLAN.md — exit code 75 for the mount start and end, joined mounts and every other command; the help text and `commands.md`
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [x] 71-13-PLAN.md — the docs and the release note through af:plain (D-25)
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [x] 71-14-PLAN.md — the final gate, the Linux suite, the SC7 loop on the final head, push, and the Safety coverage gate
+
+**Wave 12** *(review fixes)*
+- [x] 71-15-PLAN.md — the review fixes (CR-01, CR-02, WR-01 to WR-03), the busy replay at the mount start, the final gate
+
+**Wave 13** *(owner decision on D-15)*
+- [x] 71-16-PLAN.md — a slot reservation for the cut of `root commit` in place of the growing hand-back; `store create` has no exit 75; the final gate on one head
+
+**Wave 14** *(owner decision: cure the multi-wait give-up in the engine)*
+- [x] 71-18-PLAN.md — after a give-up with no store progress, a later wait on the same store ends at once; the final commit at the unmount keeps its own stall; a returned pack write is progress (the gap of #851); loom models of the slot reservation
 
 ### Phase 72: Pessimistic step fallback (#655)
 

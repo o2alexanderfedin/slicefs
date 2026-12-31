@@ -1,0 +1,454 @@
+# 71-06 mutations (rule 2): each break, the output of the named tests, the result; each break is reverted and checked with git diff --quiet
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+
+# break: M45 crates/slicefs/src/request.rs: Patience::restart reads the store count and then the clock in two plain reads (no progress_at)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -        let (count, now) = storage_engine::progress_at(|| self.content.progress(), &*self.clock);
+#   +        let count = self.content.progress();
+#   +        let now = self.clock.now();
+running 1 test
+test request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot ... FAILED
+thread 'request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot' (117536652) panicked at crates/slicefs/src/request.rs:903:9:
+assertion `left == right` failed: a change in the restart is not a change after the restart: the stall is at exactly the restart time + the limit
+  left: Wait
+ right: Stalled
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 5.67s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/request.rs exits 0
+RESULT M45: red
+
+# break: M3 crates/slicefs/src/retry.rs: an endless item gives up at Stalled like other items (before and after an attempt)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -            if before == WaitVerdict::Stalled && head.endless {
+#   +            if false && before == WaitVerdict::Stalled && head.endless {
+#   -                    let stays = v == WaitVerdict::Stalled && head.endless;
+#   +                    let stays = false && v == WaitVerdict::Stalled && head.endless;
+running 2 tests
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... FAILED
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+---- retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period stdout ----
+thread 'retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period' (117545472) panicked at crates/slicefs/src/retry.rs:1817:9:
+assertion `left == right` failed: one busy_limit for each stall period, no other count
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 3 }
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (117545471) panicked at crates/slicefs/src/patient_wait_tests.rs:4220:5:
+the item finished at 312s, before the disk was free at 340s
+    retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 886 filtered out; finished in 16.78s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by both named tests: the unit test counts one busy_limit (the item gave up at the first stall), the end-to-end item ended at the stall at 312 s, before the disk was free
+RESULT M3: red
+
+# break: M4 crates/slicefs/src/fuse_callbacks.rs: the release request waits for its parked item and replies at its end
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   +            // M4: wait for the item, reply at its end.
+#   +            let clock = fs.clock();
+#   +            while !park.is_empty() {
+#   +                clock.sleep(Duration::from_millis(50));
+#   +            }
+running 1 test
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (117554287) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+ManualClock::drive: the closure still waits after the limit of 120s of virtual time (now 121s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 10.72s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# killed by the named test: the request thread waits for the item, so the drive of the request reaches its virtual limit (120 s) with no reply: the reply is not at once
+RESULT M4: red
+
+# break: M5 crates/slicefs/src/retry.rs: a park close does not make an endless item due (pick)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -            let closed = h.endless && st.closed;
+#   +            let closed = false && h.endless && st.closed;
+running 1 test
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it has been running for over 60 seconds
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... FAILED
+thread 'retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it' (117564232) panicked at crates/slicefs/src/retry.rs:966:13:
+no event: close_and_drain did not end: the close must make the endless item due
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 66.34s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by the named test at its real-time bound (60 s) with its text: close_and_drain waits for the clock
+RESULT M5: red
+
+# break: M29 crates/slicefs/src/fuse_callbacks.rs: a parked release whose detached is false skips the detach (the item sets the flag before its attempt)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   +        // M29: a parked release skips the detach.
+#   +        self.detached = true;
+running 1 test
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... FAILED
+thread 'patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate' (117577511) panicked at crates/slicefs/src/patient_wait_tests.rs:4413:5:
+assertion `left == right` failed: the item got the gate and detached its handle once: one write handle and one open handle left
+  left: (true, Some(CellView { write_handles: 2, dirty: true }), 2)
+ right: (false, Some(CellView { write_handles: 1, dirty: true }), 1)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 15.79s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# killed by the named test: the handle stays in the table and both write handles count after the item ended
+RESULT M29: red
+
+# break: M33 crates/slicefs/src/fuse_callbacks.rs: the release request does not park behind the items of its inode (no park_behind): it runs its own first attempt
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -    if park.park_behind(ino, || item(false, start())) {
+#   -        return EmptyResult::Ok;
+#   -    }
+#   +    // M33: no park behind the items of the inode.
+#   +    let _ = &item;
+running 1 test
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... FAILED
+thread 'patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order' (117586955) panicked at crates/slicefs/src/patient_wait_tests.rs:4298:5:
+assertion `left == right` failed: the second release replied with no clock move: it goes behind the item of its inode
+  left: 1s
+ right: 0ns
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 1.56s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# killed by the named test at its first check: the second release runs its own first attempt (a hand-back of one clock step) and does not go behind the item of its inode
+RESULT M33: red
+
+# break: M34 crates/slicefs/src/filesystem.rs: finalize_released ignores write_handles > 0 in its whole finalize path (no guard; the count is 0 for its finalize)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -        if g.retired || g.write_handles > 0 {
+#   +        if g.retired {
+#   +        // M34: the whole finalize path ignores the write handles.
+#   +        let saved = g.write_handles;
+#   +        g.write_handles = 0;
+#   +        g.write_handles = saved;
+running 1 test
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... FAILED
+thread 'patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file' (117603973) panicked at crates/slicefs/src/patient_wait_tests.rs:3159:5:
+write at 66536: Error(9)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 0.31s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+# killed by the named test, earlier than the plan text says: the parked item retires the cell of the new writer, and the next write through the new handle fails with EBADF (errno 9)
+RESULT M34: red
+
+# loop
+# PD/71-sc7-loop.sh 120 6 (the whole patient_wait_tests module), no build while it ran
+# HEAD 3974d6a26dd6c9d477136f2657e37e1db20cea74
+# runs ok: 119
+RUN 102: FAILED patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate 
+    ---- patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back stdout ----
+    thread '<unnamed>' (117927158) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+    thread 'lease-renew' (117927479) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+    thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (117924084) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+    ---- patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back stdout ----
+    thread '<unnamed>' (117927258) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+    thread 'lease-renew' (117926335) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+    thread 'patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back' (117924090) panicked at crates/storage-engine/src/manual_clock.rs:384:13:
+    ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+    ---- patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate stdout ----
+    thread '<unnamed>' (117927703) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    ManualClock::advance: after 60s of real time, at 61s: loop the closure of drive (thread patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate) has not finished its pass
+    thread 'lease-renew' (117926783) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 61s: loop the closure of drive (thread patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate) has not finished its pass
+    thread 'patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate' (117924113) panicked at crates/storage-engine/src/manual_clock.rs:384:13:
+    ManualClock::advance: after 60s of real time, at 61s: loop the closure of drive (thread patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate) has not finished its pass
+    test result: FAILED. 66 passed; 3 failed; 0 ignored; 0 measured; 819 filtered out; finished in 95.20s
+SC7 runs=120 failed_runs=1 g839_failures=0 other_failures=3 load=131.27/106.99
+# other failures: run 102, three tests at once at the 60 s real-time limit of ManualClock; not g839. Issue #862 (opened the same day; related to #842).
+# extra mutations for the guards (after the review): HEAD 332dc9a565967028bf389d06350b120fd20ad914
+
+# break: X-follow crates/slicefs/src/fuse_callbacks.rs: the first attempt has no follow branch: a follow mount takes the detach and finalize path
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   -        if fs.is_following() {
+#   -            // A `follow` mount: the handle keeps a view, not a cell. The
+#   -            // one-try release frees it and does no store work of the mount.
+#   -            return handle_release(fs, ino, fh);
+#   -        }
+#   +        // X-follow: no follow branch.
+running 1 test
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... FAILED
+thread 'patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view' (118071365) panicked at crates/slicefs/src/patient_wait_tests.rs:4465:5:
+assertion `left == right` failed: the release freed the slot of the inode in the view of its handle
+  left: 1
+ right: 0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 13.87s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# guard of rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view (Rule 1 fix of Task 1): with no follow branch the release keeps the view and the slot of its handle
+RESULT X-follow: red
+
+# break: X-stop crates/slicefs/src/retry.rs: a stopped endless head gives up with no last attempt
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   +            // X-stop: a stopped endless head gives up with no attempt.
+#   +            if before == WaitVerdict::Stopped && head.endless {
+#   +                st = give_up_head(s, st, ino, p);
+#   +                continue;
+#   +            }
+running 1 test
+test retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop ... FAILED
+thread 'retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop' (118085994) panicked at crates/slicefs/src/retry.rs:1848:9:
+assertion `left == right` failed: one last attempt, then give_up
+  left: [(1, "give_up")]
+ right: [(1, "attempt"), (1, "give_up")]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 3.19s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# guard of an_endless_item_gets_one_last_attempt_at_a_stop: with the break the item gives up with no last attempt
+RESULT X-stop: red
+
+# break: X-close crates/slicefs/src/retry.rs: after a busy attempt at a park close an endless head stays parked
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   -                    if head.endless && closed {
+#   +                    if false && head.endless && closed {
+running 1 test
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it has been running for over 60 seconds
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... FAILED
+thread 'retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it' (118105750) panicked at crates/slicefs/src/retry.rs:968:13:
+no event: close_and_drain did not end: the close must make the endless item due
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 60.73s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# guard of the close rule after a busy attempt (a_park_close_makes_an_endless_item_due_and_ends_it): with the break the item stays parked at the close and close_and_drain does not end (real-time bound 60 s)
+RESULT X-close: red
+
+# break: X-gate crates/slicefs/src/fuse_callbacks.rs: the detach of a release runs before its gate wait, outside serve
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   +    // X-gate: the detach runs before the gate wait, outside serve.
+#   +    if !*detached && !fs.is_following() {
+#   +        *detached = true;
+#   +        if !matches!(fs.release_detach(fh), Some(crate::filesystem::Detached { write: true, .. })) {
+#   +            return Some(EmptyResult::Ok);
+#   +        }
+#   +    }
+running 1 test
+test patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte ... FAILED
+thread 'patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte' (118130434) panicked at crates/slicefs/src/patient_wait_tests.rs:3927:5:
+assertion `left == right` failed: the release detached nothing: the handle stays and counts as a write handle, and the park holds the item
+  left: (false, Some(CellView { write_handles: 0, dirty: true }), 0, 1)
+ right: (true, Some(CellView { write_handles: 1, dirty: true }), 1, 1)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 2.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# guard of sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte (P9: no detach when the gate wait ended): with the break the handle is gone before the gate wait
+RESULT X-gate: red
+
+# break: X-wr04 crates/slicefs/src/filesystem.rs: a finalize that failed retires the dirty cell too (WR-04 gone)
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   -        if g.retired || g.write_handles > 0 || (r.is_err() && !Self::is_clean(&g.file)) {
+#   +        // X-wr04: a finalize that failed retires the dirty cell too.
+#   +        if g.retired || g.write_handles > 0 {
+running 1 test
+test patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount ... FAILED
+thread 'patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount' (118139766) panicked at crates/slicefs/src/patient_wait_tests.rs:1872:58:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 0.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+# guard of rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount: with the break the busy first attempt retires the dirty cell, and the file cannot be read after a new mount (the panic is the unwrap of test_read in SlowMount::read_back at line 1872; the log filter dropped its message line)
+RESULT X-wr04: red
+
+
+# loop (second run, after the review; PD/71-sc7-loop.sh 120 6, no build while it ran)
+# HEAD 543e144e221ad75fd826a825792091ef9bfe399e
+RUN 57: FAILED patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy 
+RUN 58: FAILED patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell 
+RUN 60: FAILED patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log 
+RUN 62: FAILED patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file 
+RUN 63: FAILED patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back 
+RUN 68: FAILED patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later 
+RUN 86: FAILED patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back 
+RUN 87: FAILED patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back 
+RUN 104: FAILED patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release 
+RUN 105: FAILED patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back 
+# each failure text (25):
+   3 ManualClock::advance: after 60s of real time, at 0ns: loop the closure of drive (thread patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 0ns: loop the closure of drive (thread patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file) has not finished its pass
+   4 ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back) has not finished its pass
+   3 ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 20s: loop the closure of drive (thread patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 2s: loop the closure of drive (thread patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 342s: loop the closure of drive (thread patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 3s: loop the closure of drive (thread patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 3s: loop the closure of drive (thread patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order) has not finished its pass
+SC7 runs=120 failed_runs=10 g839_failures=0 other_failures=25 load=363.58/119.27
+# other failures: 25 in 10 runs, all at the 60 s real-time limit of ManualClock (no assert, no g839), at a load of up to 363; the class of issue #862; the data is in a comment on #862 the same day
+# M3 and M5 again at HEAD dc0adbfd326c0351714df36aafe00223a300461d (after 332dc9a5 changed the busy arm of retry_loop)
+
+# break: M3 crates/slicefs/src/retry.rs: an endless item gives up at Stalled like other items (before and after an attempt), at HEAD
+# HEAD dc0adbfd326c0351714df36aafe00223a300461d
+# diff of the break:
+#   -            if before == WaitVerdict::Stalled && head.endless {
+#   +            if false && before == WaitVerdict::Stalled && head.endless {
+#   -                    let stays = v == WaitVerdict::Stalled && head.endless;
+#   +                    let stays = false && v == WaitVerdict::Stalled && head.endless;
+running 2 tests
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... FAILED
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+---- retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period stdout ----
+thread 'retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period' (119024381) panicked at crates/slicefs/src/retry.rs:1819:9:
+assertion `left == right` failed: one busy_limit for each stall period, no other count
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 3 }
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (119024380) panicked at crates/slicefs/src/patient_wait_tests.rs:4220:5:
+the item finished at 312s, before the disk was free at 340s
+    retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 887 filtered out; finished in 8.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed again at HEAD (the busy arm changed in 332dc9a5)
+RESULT M3: red
+
+# break: M5 crates/slicefs/src/retry.rs: a park close does not make an endless item due (pick), at HEAD
+# HEAD dc0adbfd326c0351714df36aafe00223a300461d
+# diff of the break:
+#   -            let closed = h.endless && st.closed;
+#   +            let closed = false && h.endless && st.closed;
+running 1 test
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it has been running for over 60 seconds
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... FAILED
+thread 'retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it' (119063499) panicked at crates/slicefs/src/retry.rs:968:13:
+no event: close_and_drain did not end: the close must make the endless item due
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 60.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed again at HEAD (the busy arm changed in 332dc9a5)
+RESULT M5: red
+# decision (b) mutations: HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+
+# break: X-behind crates/slicefs/src/retry.rs: the items behind an endless head are not checked (no expire_behind_endless)
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -        let ended = expire_behind_endless(s, &mut st);
+#   +        let ended = if std::hint::black_box(false) { expire_behind_endless(s, &mut st) } else { Vec::new() };
+running 2 tests
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119225558) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+---- patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119225557) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 61.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# red, but by a spin of the retry thread (see the next line), not by the asserts of the tests
+RESULT X-behind: red
+
+# break: X-behind-all crates/slicefs/src/retry.rs: every item behind an endless head ends at once, whatever its wait says
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -            if matches!(v, WaitVerdict::Deadline | WaitVerdict::Stalled) {
+#   +            if v != WaitVerdict::Stopped {
+running 2 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119256920) panicked at crates/slicefs/src/retry.rs:1935:9:
+assertion `left == right` failed: no attempt; give_up at exactly its stall limit
+  left: [("give_up", 3s)]
+ right: [("give_up", 13s)]
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free' (119256919) panicked at crates/slicefs/src/patient_wait_tests.rs:4652:5:
+the flush behind the release got Error(5) at 2s
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 0.93s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by both named tests: the item behind ends at once (3 s, not 13 s), and with progress the flush gets EIO at 2 s instead of running after the release
+RESULT X-behind-all: red
+
+# break: X-behind-wake crates/slicefs/src/retry.rs: next_due looks at the heads only (the retry thread does not wake at the limit of an item behind)
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -    heads.chain(behind).min()
+#   +    let _ = behind;
+#   +    heads.min()
+running 2 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... ok
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119295141) panicked at crates/slicefs/src/retry.rs:1936:9:
+assertion `left == right` failed: no attempt; give_up at exactly its stall limit
+  left: [("give_up", 13.55s)]
+ right: [("give_up", 13s)]
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 890 filtered out; finished in 1.73s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by the unit test only: the item behind ends at the next pass of the head (13.55 s, not 13 s). The end-to-end test allows one clock step (at_limit), so it stays green under this break
+RESULT X-behind-wake: red
+# X-behind again (the first run above hit the 60 s real-time settle limit of ManualClock in both tests at once at a load of about 300: the #862 class, not the red of the break; the log filter dropped the message lines)
+
+# break: X-behind crates/slicefs/src/retry.rs: the items behind an endless head are not checked (no expire_behind_endless), again
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -        let ended = expire_behind_endless(s, &mut st);
+#   +        let ended = if std::hint::black_box(false) { expire_behind_endless(s, &mut st) } else { Vec::new() };
+running 2 tests
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119301446) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+ManualClock::advance: after 60s of real time, at 13s: loop slicefs-retry-0 (thread slicefs-retry-0) has not finished its pass
+---- patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119301445) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+ManualClock::advance: after 60s of real time, at 62s: loop slicefs-retry-0 (thread slicefs-retry-0) has not finished its pass
+    patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 61.70s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# red, but by a spin of the retry thread (see the next line), not by the asserts of the tests
+RESULT X-behind: red
+# The X-behind run above is red by a spin of the retry thread: with no expiry but with the wake of next_due, the thread wakes at the limit of the item behind and finds the time left 0 again and again, so the clock does not settle. The full form below (no expiry and no wake, the code before decision (b)) is red at the asserts.
+
+# break: X-behind-full crates/slicefs/src/retry.rs: the code before decision (b): no expire_behind_endless and next_due looks at the heads only
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -    heads.chain(behind).min()
+#   +    let _ = behind;
+#   +    heads.min()
+#   -        let ended = expire_behind_endless(s, &mut st);
+#   +        let ended = if std::hint::black_box(false) { expire_behind_endless(s, &mut st) } else { Vec::new() };
+running 2 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119325761) panicked at crates/slicefs/src/retry.rs:1935:9:
+the item behind the endless head did not end by its stall limit
+---- patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119325760) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+ManualClock::advance_until: the condition is still false after 120s of virtual time (limit 120s)
+    patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 2.67s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by both named tests at their asserts: the item behind the endless head never ends while the store makes no progress
+RESULT X-behind-full: red
+
+# loop (third run, after decision (b); PD/71-sc7-loop.sh 120 6, no build while it ran)
+# HEAD 5a4c579e6068f6ec32833ee376f207628975598b
+RUN 7: FAILED patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back 
+ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back) has not finished its pass
+SC7 runs=120 failed_runs=1 g839_failures=0 other_failures=1 load=69.47/107.06
+# other failures: 1, an older test (Phase 70), at the 60 s real-time limit of ManualClock: the class of #862

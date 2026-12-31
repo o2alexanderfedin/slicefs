@@ -1,0 +1,7 @@
+# HEAD ed5985ed9d958bc559cfdaa974171a3bf76f9d6b; the two sets that failed in 71-18-suites.log, again, alone, each under timeout 590; load { 43.34 49.70 56.13 }
+# suite: -p storage-engine --test pack_list
+exit=0
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 114.03s
+# suite: -p slicefs --lib
+exit=0
+test result: ok. 960 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 307.40s

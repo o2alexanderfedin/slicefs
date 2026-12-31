@@ -5,13 +5,18 @@
 //! throughout the metadata engine (Phase 2+).
 
 use crate::key::ObjectKey;
+use std::time::Duration;
 use thiserror::Error;
 
 /// Inode number type. Inode 1 is the FUSE root directory.
 pub type InodeId = u64;
 
 /// Typed error enum for metadata operations.
+///
+/// The enum is `#[non_exhaustive]`: a later release can add a variant. A
+/// `match` outside this crate needs a wildcard arm.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum MetaError {
     /// No inode found with the given number.
     #[error("inode not found: {0}")]
@@ -48,6 +53,64 @@ pub enum MetaError {
     /// An underlying I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The store is busy: a store wait ended before the store was free
+    /// (owner answer Q1 of Phase 71, issue #422). A busy store is a
+    /// temporary state, not an I/O fault and not damage. Nothing was lost,
+    /// and the same call can be tried again later.
+    ///
+    /// `stall` is the stall limit when the store made no progress for it
+    /// (no pack upload ended). It is `None` when the wait ended for another
+    /// reason (the hand-back of a caller with a park): the store can have
+    /// made progress during that wait. `source` is the store error, if it is
+    /// known.
+    ///
+    /// Build it with [`MetaError::busy`] or [`MetaError::busy_unknown`]. The
+    /// variant is `#[non_exhaustive]`: match it as `MetaError::Busy { .. }`.
+    #[error("{}", busy_text(*stall))]
+    #[non_exhaustive]
+    Busy {
+        /// The stall limit, when the store made no progress for it.
+        stall: Option<Duration>,
+        /// The store error, if it is known.
+        #[source]
+        source: Option<std::io::Error>,
+    },
+}
+
+impl MetaError {
+    /// The busy error ([`MetaError::Busy`]) with the stall limit `stall`
+    /// (`None`: the wait did not end at a stall) and the store error
+    /// `source`.
+    pub fn busy(stall: Option<Duration>, source: Option<std::io::Error>) -> Self {
+        MetaError::Busy { stall, source }
+    }
+
+    /// The busy error when only the busy mark of the thread tells it: no
+    /// stall limit and no store error are known.
+    pub fn busy_unknown() -> Self {
+        Self::busy(None, None)
+    }
+}
+
+/// The text of [`MetaError::Busy`].
+fn busy_text(stall: Option<Duration>) -> String {
+    match stall {
+        Some(limit) => format!(
+            "the store is busy: it made no progress for {} (no pack upload ended); try the call again",
+            limit_text(limit)
+        ),
+        None => "the store is busy; try the call again".to_string(),
+    }
+}
+
+/// A limit as whole seconds ("60 s"), else as milliseconds ("150 ms").
+fn limit_text(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 {
+        format!("{} s", limit.as_secs())
+    } else {
+        format!("{} ms", limit.as_millis())
+    }
 }
 
 /// A single directory entry returned by `list_directory`.
@@ -217,4 +280,33 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// Callers use the returned `ObjectKey` as the filesystem snapshot identifier.
     fn commit(&self) -> Result<ObjectKey, MetaError>;
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use std::error::Error as _;
+
+    /// The text of a stall exit names the limit and says that the store made
+    /// no progress; the text of a busy error with no stall limit makes no
+    /// claim about progress. Both say that the call can be tried again.
+    #[test]
+    fn the_busy_text_names_the_stall_limit_only_when_it_is_known() {
+        let stall = MetaError::busy(Some(Duration::from_secs(60)), None).to_string();
+        assert!(stall.contains("made no progress for 60 s"), "{stall}");
+        assert!(stall.contains("try the call again"), "{stall}");
+        let short = MetaError::busy(Some(Duration::from_millis(150)), None).to_string();
+        assert!(short.contains("made no progress for 150 ms"), "{short}");
+        let unknown = MetaError::busy_unknown().to_string();
+        assert_eq!(unknown, "the store is busy; try the call again");
+        assert!(matches!(MetaError::busy_unknown(), MetaError::Busy { stall: None, .. }));
+    }
+
+    /// The store error is the source of the busy error.
+    #[test]
+    fn the_busy_error_gives_its_store_error_as_the_source() {
+        let e = MetaError::busy(None, Some(std::io::Error::other("held")));
+        assert_eq!(e.source().map(|s| s.to_string()).as_deref(), Some("held"));
+        assert!(MetaError::busy_unknown().source().is_none());
+    }
 }

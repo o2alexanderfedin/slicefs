@@ -54,7 +54,7 @@ use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
 use crate::commit::{Commit, View, MAX_MESSAGE, write_commit};
-use crate::store_io::StoreIo;
+use crate::store_io::{busy_or, StoreIo};
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
 
@@ -271,12 +271,32 @@ const S_IFDIR: u32 = 0o0_040_000;
 ///
 /// Locking order: see the module comment.
 /// A lock of the store internals (rank 6, see `chunk_store::sync`).
+/// The metadata error of a failed head write of a commit (`commit_head` of
+/// the write log): `MetaError::Busy` when the flush of the head write ended
+/// on a busy store (review CR-01 of Phase 71), else the old `Corrupted`
+/// text.
+pub(crate) fn head_err(e: crate::wal::WalError) -> MetaError {
+    let crate::wal::WalError::Io(io) = e;
+    busy_or(io, |io| MetaError::Corrupted(format!("commit: head write failed: {}", crate::wal::WalError::Io(io))))
+}
+
 fn lk<T>(v: T) -> sync::Mutex<T> {
     sync::Mutex::new(Rank::Store, v)
 }
 
 /// A sync run before a root is logged (see `DictMetadataStore::set_pre_root_sync`).
 pub type PreRootSync = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
+/// The error of a hot-path tree flush, as it is kept for the next commit
+/// (`begin_put_sync`). A busy store keeps its store error, so the commit
+/// gives `MetaError::Busy` (`busy_or`); any other error keeps its text, as
+/// before.
+fn kept_flush_error(e: MetaError) -> std::io::Error {
+    match e {
+        MetaError::Busy { source: Some(source), .. } => source,
+        e => std::io::Error::other(e.to_string()),
+    }
+}
 
 /// Why the write log cannot give back the requests since the last commit
 /// at the next mount (see [`DictMetadataStore::sync_for_replay`]).
@@ -394,6 +414,14 @@ pub struct DictMetadataStore {
     /// (`test_fail_inode_reads`). 0: no inode.
     fail_reads_ino: AtomicU64,
     fail_reads_left: AtomicU64,
+    /// Test hook: the failed reads of `fail_reads_ino` give `MetaError::Busy`
+    /// in place of an I/O error (`test_busy_inode_reads`).
+    fail_reads_busy: AtomicBool,
+    /// Test hook: the next `busy_lookups_left` lookups of a name in the
+    /// directory `busy_lookups_dir` give `MetaError::Busy`
+    /// (`test_busy_lookups`). 0: no directory.
+    busy_lookups_dir: AtomicU64,
+    busy_lookups_left: AtomicU64,
     /// One commit at a time (see `PreparedCommit`). Lock order: the commit
     /// gate of the file system, then this. The cut runs with this lock held
     /// and takes the file system's own locks (cells, short maps), so it has
@@ -456,6 +484,9 @@ impl DictMetadataStore {
         // hot-path put error does).
         let (empty, put_error) = match prolly::empty_root(&cs) {
             Ok(r) => (r, None),
+            // The store error itself (not the whole `prolly::Error`), so the
+            // commit that gets it back sees a busy store (`busy_or`).
+            Err(prolly::Error::Store(e)) => (chunk_store::ObjectId(ObjectKey::ZERO.0), Some(std::io::Error::other(e))),
             Err(e) => (chunk_store::ObjectId(ObjectKey::ZERO.0), Some(std::io::Error::other(e))),
         };
         // Use current process uid/gid so the mounting user can write to root.
@@ -508,6 +539,9 @@ impl DictMetadataStore {
             wal_fail_cleared: AtomicU64::new(0),
             fail_next_append: AtomicBool::new(false),
             fail_reads_ino: AtomicU64::new(0),
+            fail_reads_busy: AtomicBool::new(false),
+            busy_lookups_dir: AtomicU64::new(0),
+            busy_lookups_left: AtomicU64::new(0),
             fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
@@ -576,6 +610,14 @@ impl DictMetadataStore {
             w.flush_and_sync()?;
         }
         Ok(())
+    }
+
+    /// True when the write log can give back the requests since the last
+    /// commit at the next mount: it records requests, and no append of it
+    /// failed. It writes nothing (see [`Self::sync_for_replay`]).
+    pub fn log_can_replay(&self) -> bool {
+        let records = self.wal_handle().is_some_and(|w| w.records_ops());
+        records && self.wal_fail_seq.load(Ordering::SeqCst) == self.wal_fail_cleared.load(Ordering::SeqCst)
     }
 
     /// Write out and sync the write log for a replay at the next mount, and
@@ -817,6 +859,9 @@ impl DictMetadataStore {
     /// One read of the entry with the name bytes `name`; on a miss, one read
     /// of the parent's `.` tells `NotADirectory` from `NotFound(0)`.
     pub fn lookup_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<InodeId, MetaError> {
+        if self.busy_lookups_dir.load(Ordering::Relaxed) == parent_ino && take_one(&self.busy_lookups_left) {
+            return Err(MetaError::busy_unknown());
+        }
         if name.len() > NAME_MAX {
             return Err(MetaError::NameTooLong(name.len()));
         }
@@ -906,6 +951,9 @@ impl DictMetadataStore {
         if self.fail_reads_ino.load(Ordering::Relaxed) == ino
             && take_one(&self.fail_reads_left)
         {
+            if self.fail_reads_busy.load(Ordering::Relaxed) {
+                return Err(MetaError::busy_unknown());
+            }
             return Err(MetaError::Io(std::io::Error::other("a failed read of the inode tree (test hook)")));
         }
         checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.ok_or(MetaError::NotFound(ino))
@@ -1096,6 +1144,27 @@ impl DictMetadataStore {
     /// fails for a short time). Then the reads work again.
     #[doc(hidden)]
     pub fn test_fail_inode_reads(&self, ino: InodeId, n: u64) {
+        self.fail_reads_busy.store(false, Ordering::SeqCst);
+        self.fail_reads_left.store(n, Ordering::SeqCst);
+        self.fail_reads_ino.store(ino, Ordering::SeqCst);
+    }
+
+    /// Make the next `n` lookups of a name in the directory `dir` give
+    /// `MetaError::Busy` (with no stall limit and no source), as a read on a
+    /// busy store would. Then the lookups work again.
+    #[doc(hidden)]
+    pub fn test_busy_lookups(&self, dir: InodeId, n: u64) {
+        self.busy_lookups_left.store(n, Ordering::SeqCst);
+        self.busy_lookups_dir.store(dir, Ordering::SeqCst);
+    }
+
+    /// [`Self::test_fail_inode_reads`], but each failed read gives
+    /// `MetaError::Busy` (with no stall limit and no source), as a read on
+    /// a busy store would. The read does not set the busy mark of the
+    /// thread.
+    #[doc(hidden)]
+    pub fn test_busy_inode_reads(&self, ino: InodeId, n: u64) {
+        self.fail_reads_busy.store(true, Ordering::SeqCst);
         self.fail_reads_left.store(n, Ordering::SeqCst);
         self.fail_reads_ino.store(ino, Ordering::SeqCst);
     }
@@ -1225,7 +1294,7 @@ impl DictMetadataStore {
                 Err(e) => {
                     let mut k = self.put_error.lock();
                     if k.is_none() {
-                        *k = Some(std::io::Error::other(e.to_string()));
+                        *k = Some(kept_flush_error(e));
                     }
                 }
             }
@@ -1407,7 +1476,7 @@ impl DictMetadataStore {
                 }
             }
         };
-        w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
+        w.result().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: node write failed: {e}"))))?;
         self.injected_fault(CommitFault::AfterCommitObject)?;
         self.injected_fault(CommitFault::BeforeSync)?;
 
@@ -1431,17 +1500,17 @@ impl DictMetadataStore {
         // a request since the last commit fails the commit too: hot-path puts
         // (kept in the store) and puts of other `StoreIo` users.
         self.begin_put_sync()
-            .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+            .map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
         lock_stats::lock(&self.io, Site::Io, &*self.clock).begin_commit_sync()
-            .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
-        cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+            .map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
+        cs.sync().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
         let object_sync_ms = object_sync_started.elapsed().as_millis();
         self.injected_fault(CommitFault::BeforePreRootSync)?;
         // The file content that the root refers to must be durable too.
         let content_sync_started = std::time::Instant::now();
         let pre = self.pre_root_sync.lock().clone();
         if let Some(f) = pre {
-            f().map_err(|e| MetaError::Corrupted(format!("commit: content sync failed: {e}")))?;
+            f().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: content sync failed: {e}"))))?;
         }
         let content_sync_ms = content_sync_started.elapsed().as_millis();
 
@@ -1457,7 +1526,7 @@ impl DictMetadataStore {
                     // commit, so a branch keeps its properties.
                     let note = self.refs.lock().note.clone();
                     wal.commit_head(cut, &cs, chunk_store::ObjectId(commit_key.0), &note)
-                        .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
+                        .map_err(head_err)?;
                     self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
                 }
                 // A log with no generations (`cut` gave None) has no journal, so
@@ -1581,7 +1650,7 @@ impl DictMetadataStore {
     /// lock held (hash and put; the Phase B of a rebase step, D-02).
     ///
     /// A put error is returned as `MetaError::Io`, with the store error as
-    /// its source (so `chunk_store::is_store_busy` sees a busy store). It is
+    /// its source; a busy store gives `MetaError::Busy` (`busy_or`). It is
     /// not kept for the next commit: the caller gets no digest, so it
     /// installs nothing and keeps the file dirty. Before #830 the error was
     /// kept and the digest was `ObjectKey::ZERO`; the caller installed ZERO
@@ -1591,7 +1660,7 @@ impl DictMetadataStore {
         let mut w = self.writer();
         let digest = intern_manifest(&mut w, blocks);
         self.unsynced_puts.fetch_add(w.puts(), Ordering::Relaxed);
-        w.result()?;
+        w.result().map_err(|e| busy_or(e, MetaError::Io))?;
         Ok(digest)
     }
 
@@ -2285,6 +2354,9 @@ impl DictMetadataStore {
             wal_fail_cleared: AtomicU64::new(0),
             fail_next_append: AtomicBool::new(false),
             fail_reads_ino: AtomicU64::new(0),
+            fail_reads_busy: AtomicBool::new(false),
+            busy_lookups_dir: AtomicU64::new(0),
+            busy_lookups_left: AtomicU64::new(0),
             fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),

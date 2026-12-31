@@ -152,7 +152,12 @@ impl TreeValue for ObjectKey {
 /// The metadata error of a tree error of the map `name`.
 pub(crate) fn tree_err(name: &str, e: prolly::Error) -> MetaError {
     match e {
-        prolly::Error::Store(chunk_store::Error::Io(io)) => MetaError::Io(io),
+        // `busy_or` gets the store error: a whole `prolly::Error` is never
+        // busy for `is_store_busy`.
+        prolly::Error::Store(e) => crate::store_io::busy_or(e, |e| match e {
+            chunk_store::Error::Io(io) => MetaError::Io(io),
+            e => MetaError::Corrupted(format!("{name} tree: {}", prolly::Error::Store(e))),
+        }),
         e => MetaError::Corrupted(format!("{name} tree: {e}")),
     }
 }

@@ -36,7 +36,7 @@ const ROUND: Duration = Duration::from_secs(59);
 /// The rounds of progress of a round test (5 x 59 s = 295 s, past 120 s).
 const ROUNDS: u32 = 5;
 /// The step of each drive and advance. It divides 59 s and 60 s.
-const STEP: Duration = Duration::from_secs(1);
+pub(crate) const STEP: Duration = Duration::from_secs(1);
 /// 64 KiB.
 const CHUNK: usize = 64 << 10;
 
@@ -44,17 +44,17 @@ const CHUNK: usize = 64 << 10;
 /// them fails; it does not hang. (The `cfg(test)` is for
 /// `scripts/time-inventory.sh`: it reads a test region from that line.)
 #[cfg(test)]
-mod rt {
+pub(crate) mod rt {
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     /// The bound of a wait for an event that comes at once in a passing run.
-    pub(super) const EVENT: Duration = Duration::from_secs(10);
+    pub(crate) const EVENT: Duration = Duration::from_secs(10);
     /// The bound of a hold in a hook: longer than any test of this file.
     const HOLD: Duration = Duration::from_secs(120);
 
     /// Yield until `cond` is true; fail the test after `EVENT`.
-    pub(super) fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    pub(crate) fn until(what: &str, mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
         while !cond() {
             assert!(start.elapsed() < EVENT, "no event: {what}");
@@ -62,8 +62,23 @@ mod rt {
         }
     }
 
+    /// True when `cond` is true within `EVENT`; false after it. For a test
+    /// whose red on the base comes later, at a clock limit: the caller does
+    /// not fail here.
+    pub(super) fn seen(mut cond: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !cond() {
+            // real time: event-wait: the bound of a wait for an event; the caller asserts on a later result
+            if start.elapsed() >= EVENT {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
     /// [`until`] with `detail()` in the failure text (read at the failure).
-    pub(super) fn until_with(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
+    pub(crate) fn until_with(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
         while !cond() {
             assert!(start.elapsed() < EVENT, "no event: {what}: {}", detail());
@@ -80,7 +95,7 @@ mod rt {
 
     /// The next message of `rx`, or an error after `EVENT`. The caller
     /// asserts on the result.
-    pub(super) fn within<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+    pub(crate) fn within<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
         // real time: watchdog: the bound of an event wait; the caller asserts on the result
         rx.recv_timeout(EVENT)
     }
@@ -102,7 +117,7 @@ mod rt {
 }
 
 /// Bytes from a seed (xorshift), so two writes differ.
-fn seeded(seed: u64, n: usize) -> Vec<u8> {
+pub(crate) fn seeded(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.max(1);
     (0..n)
         .map(|_| {
@@ -138,11 +153,18 @@ pub(crate) struct Rig {
 }
 
 pub(crate) fn rig() -> Rig {
+    rig_on(|manual, _| manual)
+}
+
+/// [`rig`] whose store has the clock that `clock` makes from the manual
+/// clock of the rig and the progress count of the store (a clock of a
+/// test that wraps the manual clock).
+fn rig_on(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let mem = Arc::new(storage::mem_shared::MemShared::new());
     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), dir.path().join("scratch"));
-    store.clock = manual.clone();
+    store.clock = clock(Arc::clone(&manual), &store.progress);
     let progress = Arc::clone(&store.progress);
     let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
@@ -843,9 +865,14 @@ fn i02_a_step_waiter_in_a_request_waits_while_real_uploads_end() {
 /// The commit gate held exclusive by a thread that the clock does not track
 /// (it blocks on a std channel) until `go` has a message.
 fn hold_gate(rig: &Rig) -> (Sender<()>, JoinHandle<()>) {
+    hold_gate_on(&rig.fs)
+}
+
+/// [`hold_gate`] on the file system `fs` (a mount).
+fn hold_gate_on(fs: &Arc<SliceFsFilesystem>) -> (Sender<()>, JoinHandle<()>) {
     let (held_tx, held_rx) = channel::<()>();
     let (go, go_rx) = channel::<()>();
-    let fs = Arc::clone(&rig.fs);
+    let fs = Arc::clone(fs);
     let holder = std::thread::spawn(move || {
         let _x = fs.gate_exclusive();
         held_tx.send(()).ok();
@@ -1402,10 +1429,11 @@ fn s04_a_failed_start_sets_the_own_stop_flag() {
 }
 
 /// Criterion 4: a stop ends a wait for the commit gate at once with EIO and
-/// counts no `gate_deadline`. The wait is in a request scope (with no scope
-/// the gate wait is a plain blocking hold, on purpose, for `release`). On
-/// the base the poll sleeps on the clock until the deadline, which never
-/// comes with no advance.
+/// counts no `gate_deadline`. The wait is in a request scope (with no scope,
+/// as for `release`, the stop ends it too:
+/// `sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move`). On the
+/// base the poll sleeps on the clock until the deadline, which never comes
+/// with no advance.
 #[test]
 fn s04_a_stop_ends_a_gate_wait_at_once() {
     let rig = rig();
@@ -1574,6 +1602,20 @@ struct SlowBackend {
 /// The name of the thread of the commit whose uploads `commit_hold` holds.
 const COMMIT_THREAD: &str = "the commit of the test";
 
+/// The name of the thread of the writer of
+/// `commit_retry_ends_with_success_while_writers_keep_the_slots_busy`: its
+/// pack writes do not wait in the hold. The writer holds the shared gate
+/// while it writes, and the exclusive gate wait of a commit is not a wait on
+/// the clock: a write that waited on the clock under the shared gate would
+/// stop the clock behind the commit.
+const WRITER_THREAD: &str = "the writer of the test";
+
+/// The name of the thread of the `root commit` of the WR-01 tests: its pack
+/// writes do not wait in the hold. The hold makes the uploads of the helpers
+/// slow; the gate hold of a cut then counts only its wait for a slot, not
+/// the time of its own upload (review WR-01, plan 71-16).
+const CUT_THREAD: &str = "the cut of the test";
+
 impl SlowBackend {
     /// No hold, on the clock `clock`.
     fn on(clock: &Arc<ManualClock>) -> SlowBackend {
@@ -1642,6 +1684,11 @@ impl SlowBackend {
     /// thread of the script into the hold, which only the script ends: the
     /// clock stopped for good.
     fn wait_in_hold(&self) {
+        // The writer of the sustained-writes test holds the shared gate
+        // while it writes: its pack writes never wait (see `WRITER_THREAD`).
+        if matches!(std::thread::current().name(), Some(WRITER_THREAD | CUT_THREAD)) {
+            return;
+        }
         if self.commit_hold.load(Ordering::SeqCst) && std::thread::current().name() == Some(COMMIT_THREAD) {
             self.held.fetch_add(1, Ordering::SeqCst);
             while self.commit_hold.load(Ordering::SeqCst) {
@@ -1778,11 +1825,11 @@ impl storage::SharedPacks for SlowPacks {
 
 /// A store with a slow backend, seeded, and the `App` of its mounts (on a
 /// manual clock, with packs of four objects so a write of 64 KiB fills packs).
-struct SlowMount {
-    manual: Arc<ManualClock>,
+pub(crate) struct SlowMount {
+    pub(crate) manual: Arc<ManualClock>,
     slow: Arc<SlowBackend>,
-    app: crate::App,
-    store: std::path::PathBuf,
+    pub(crate) app: crate::App,
+    pub(crate) store: std::path::PathBuf,
     /// The journals of the branches (the write log) of every mount of the
     /// store (#862): in RAM, not in the `local/` folder of the store. On the
     /// disk the open of a journal and its cut at each commit are a `rename`
@@ -1836,13 +1883,13 @@ fn slow_mount_full(config: crate::Config, tuning: storage_engine::Tuning, profil
 
 impl SlowMount {
     /// `mount::start` with no FUSE; the lines of the start go nowhere.
-    fn start(&self) -> crate::mount::Started {
+    pub(crate) fn start(&self) -> crate::mount::Started {
         let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
         crate::mount::start_with_lines(&self.app, &self.store, &crate::mount::StartArgs::default(), None, quiet).unwrap()
     }
 
     /// A clean unmount (the final commit, with the clock moved) and the stop.
-    fn unmount(&self, started: crate::mount::Started) -> bool {
+    pub(crate) fn unmount(&self, started: crate::mount::Started) -> bool {
         let fs = Arc::clone(&started.fs);
         let ok = self.manual.drive(STEP, LIMIT, || fs.shutdown());
         drop(fs);
@@ -2058,17 +2105,18 @@ fn e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back() 
 /// The step of the clock while a round looks for the end of a busy attempt.
 const LOOK: Duration = Duration::from_millis(10);
 
-/// Two helper threads that put until each one waits in a held upload of the
-/// slow backend (event hold), so both upload slots of the store wait. They
+/// Two helper threads that put until each upload slot that they can take (all
+/// of them, or all but a reserved one) waits in a held upload of the
+/// slow backend (event hold), so the store has no free slot for them. They
 /// are not tracked by the clock (they block on a std condvar).
-struct Helpers {
+pub(crate) struct Helpers {
     slow: Arc<SlowBackend>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Helpers {
-    fn start(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Helpers {
+    pub(crate) fn start(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Helpers {
         Helpers::start_with(m, fs, 4 << 10)
     }
 
@@ -2088,8 +2136,20 @@ impl Helpers {
 
     /// The helpers, each one in the hand-back scope `hand_back`.
     fn spawn(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, len: usize, hand_back: Option<Duration>) -> Helpers {
-        m.slow.event.store(true, Ordering::SeqCst);
-        m.slow.hold(true);
+        Helpers::spawn_on(&m.slow, fs, len, hand_back)
+    }
+
+    /// [`Helpers::spawn`] on the slow backend `slow` (for a pause hook of a
+    /// commit, which has no `SlowMount`).
+    fn spawn_on(slow: &Arc<SlowBackend>, fs: &Arc<SliceFsFilesystem>, len: usize, hand_back: Option<Duration>) -> Helpers {
+        Helpers::spawn_slots(slow, fs, len, hand_back, 2)
+    }
+
+    /// [`Helpers::spawn_on`] on a store with `slots` upload slots of the
+    /// packs of many objects (`Tuning::seals_in_flight`).
+    fn spawn_slots(slow: &Arc<SlowBackend>, fs: &Arc<SliceFsFilesystem>, len: usize, hand_back: Option<Duration>, slots: usize) -> Helpers {
+        slow.event.store(true, Ordering::SeqCst);
+        slow.hold(true);
         let stop = Arc::new(AtomicBool::new(false));
         let threads = (0..2u64)
             .map(|h| {
@@ -2106,12 +2166,14 @@ impl Helpers {
                 })
             })
             .collect();
-        rt::until("both upload slots wait in the held backend", || m.slow.held() >= 2);
-        Helpers { slow: Arc::clone(&m.slow), stop, threads }
+        // A slot reservation of a `root commit` (plan 71-16) keeps one slot
+        // from the helpers: they then hold the other one.
+        rt::until("each upload slot open to the helpers waits in the held backend", || slow.held() >= slots - usize::from(fs.content().slot_reserved(false)));
+        Helpers { slow: Arc::clone(slow), stop, threads }
     }
 
     /// Stop the helpers, end the hold, and wait until the helpers ended.
-    fn free(&mut self) {
+    pub(crate) fn free(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.slow.hold(false);
         let threads = std::mem::take(&mut self.threads);
@@ -2137,7 +2199,7 @@ const RIG_HAND_BACK: Duration = Duration::from_millis(150);
 /// Put small objects until a put meets the busy store (the open pack is
 /// full and both upload slots wait): the next put of a request then needs a
 /// slot too. The put that meets it waits `RIG_HAND_BACK` on the clock.
-fn fill_open_pack(fs: &SliceFsFilesystem, seed: u64) {
+pub(crate) fn fill_open_pack(fs: &SliceFsFilesystem, seed: u64) {
     let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
     for i in 0u64..64 {
         if let Err(e) = fs.content().put(&seeded(seed * 1_000_003 + i, 4 << 10)) {
@@ -2626,24 +2688,29 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     assert!(content == data, "a new mount reads the file back");
 }
 
-/// ENG-01 / D-10 end to end: a release on a mount has no park, so it gets no
-/// hand-back. Both upload slots wait in the slow backend and the open pack is
-/// full; the release of a dirty file must put. At 59 s the held uploads end,
-/// the helpers stop, and the disk is free. The release gives Ok at or after
-/// that upload end (no error at 10 s), no put hands back, and a new mount
-/// reads the file back. On the base: an error at 10 s.
+/// ENG-03 / D-07 end to end (Phase 70 D-10, rewritten by Plan 71-06): a
+/// release now has a park, so it hands back like write, flush and fsync.
+/// Both upload slots wait in the slow backend and the open pack is full;
+/// the release of a dirty file must put. The release request runs with the
+/// park of the mount (`SLOT_YIELD`). Its first attempt hands back at 10 s:
+/// one put hands back, the release parks the rest of its work and replies
+/// `Ok` (no error, no wait for the uploads). At 59 s the held uploads end,
+/// the helpers stop, and the disk is free. The parked item then finalizes
+/// the file, and a new mount reads it back. Phase 70 had the one-try
+/// release here: no hand-back, `Ok` only after the upload end at 59 s.
 ///
 /// The event at 59 s does not wait for the release. While an event runs, the
 /// clock does not move. In one run of the full suite, an event that waited
 /// for the release reached its bound (10 s of real time), and the release
 /// returned only after the clock moved again. After this event no upload is
-/// held and no helper puts, so the release uploads its own pack on its
-/// thread with no wait off the clock.
+/// held and no helper puts, so the parked item uploads its own pack on the
+/// retry thread with no wait off the clock.
 #[test]
-fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end() {
+fn e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back() {
     let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
     let started = m.start();
     let fs = Arc::clone(&started.fs);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
     let (ino, fh) = fs.test_create(1, "released", 0o644, 0, 0, 0).unwrap();
     let data = seeded(8, CHUNK);
     assert_eq!(fs.test_write(fh, 0, &data), Ok(CHUNK as u32));
@@ -2655,17 +2722,29 @@ fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end(
     // Up to the event the helpers wait in their held uploads: only the
     // release can hand back.
     let yields = fs.content().slot_yields();
-    let r = m.manual.drive(STEP, 4 * LIMIT, || fs.test_release(ino, fh));
-    let at = m.manual.now() - t0;
+    let r = m.manual.drive(STEP, 4 * LIMIT, || crate::fuse_callbacks::release_request_parked(&fs, &park, ino, fh));
+    let handed = m.manual.now() - t0;
     let yielded = fs.content().slot_yields() - yields;
+    let parked = (park.len(), fs.handle(fh).is_some());
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     script.join();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let done_at = m.manual.now() - t0;
+    let cell = fs.test_cell_of(ino);
+    let drained = park.close_and_drain(LIMIT);
+    let slot_yield = park.slot_yield();
+    drop(park);
     drop(fs);
     let committed = m.unmount(started);
     let content = m.read_back("released");
-    assert_eq!(r, Ok(()), "the release gave {r:?} after {at:?}: with no park it gets no hand-back and waits while uploads end");
-    assert!(at >= ROUND, "the release ended after {at:?}, before the first upload end");
-    assert_eq!(yielded, 0, "a put handed back while the release waited: a release has no park");
+    assert_eq!(slot_yield, Some(SLOT_YIELD), "the park of a mount has the hand-back SLOT_YIELD");
+    assert!(matches!(r, EmptyResult::Ok), "the release gave {r:?} after {handed:?}: it must hand back, park and reply Ok");
+    assert!(handed >= SLOT_YIELD && handed <= SLOT_YIELD + STEP, "the release replied after {handed:?}: the hand-back is at {SLOT_YIELD:?}");
+    assert_eq!(yielded, 1, "one put of the release handed back");
+    assert_eq!(parked, (1, false), "the release parked the rest of its work and freed its handle");
+    assert!(done_at >= ROUND, "the parked item ended after {done_at:?}, before the upload end at {ROUND:?}");
+    assert_eq!(cell, None, "the parked item finalized the file");
+    assert_eq!(drained, Ok(()), "the park drained");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
 }
@@ -2767,11 +2846,13 @@ fn e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back(
 /// ENG-01 / D-02 end to end (the tracer of Plan 70-03): `mount.stall_limit`
 /// of the config ends the slot wait of a put. The config sets 7 s. Both
 /// upload slots wait in the slow backend, the open pack is full, and no
-/// upload ends. The release of a dirty file must put; a release has no
-/// park, so it has no hand-back. It gives an error at exactly 7 s after its
-/// start (one step of the clock), and the stall counts once on
-/// `busy.slot_wait`, with no hand-back. The content of the failed release is
-/// not checked here (Phase 71, REL-01).
+/// upload ends. The release of a dirty file must put. The test runs the
+/// one-try `test_release` (D-04 of Phase 71 keeps it): it has no park, so
+/// it has no hand-back (the release request of a mount has a park and
+/// hands back since Plan 71-06, D-07). It gives an error at exactly 7 s
+/// after its start (one step of the clock), and the stall counts once on
+/// `busy.slot_wait`, with no hand-back. The content of the failed release
+/// is not checked here (the rel01 tests check it).
 #[test]
 fn e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_mount() {
     const STALL: Duration = Duration::from_secs(7);
@@ -2797,7 +2878,7 @@ fn e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_
     assert!(r.is_err(), "the release gave {r:?} after {at:?}: with no upload end it must end at the stall limit of the config");
     assert!(at >= STALL && at <= STALL + STEP, "the release ended after {at:?}: the stall limit of the config is {STALL:?}");
     assert_eq!(counted, 1, "the stall did not count once on busy.slot_wait");
-    assert_eq!(yielded, 0, "a release has no park: it must not hand back");
+    assert_eq!(yielded, 0, "the one-try release has no park: it must not hand back");
     assert!(committed, "the unmount commits");
 }
 
@@ -2821,7 +2902,9 @@ const RELEASE: &str = "the release of the test";
 /// ENG-02 end to end: a lost lease ends a release that waits for a slot. On
 /// a mount, file A is written, released and committed, and file B is dirty.
 /// Both upload slots wait in the slow backend and the open pack is full, so
-/// the release of B must wait for a slot. It has no park, so no hand-back.
+/// the release of B must wait for a slot. The test runs the one-try
+/// `test_release` (D-04 of Phase 71 keeps it): it has no park, so no
+/// hand-back.
 /// At 5 s another writer takes the branch by force. The renew thread of the
 /// mount sees the lost lease at its next renewal, and the release ends with
 /// an error then: at most `renew_every` and one step after the take-over,
@@ -3144,12 +3227,18 @@ fn busy_destroy(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers) ->
 
 /// `busy_destroy` with more events of the script: each runs at its time
 /// after the start of the destroy work (before [`DESTROY_FREE`]).
-fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> BusyDestroy {
+fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> BusyDestroy {
+    busy_destroy_freed_at(m, fs, helpers, events, DESTROY_FREE)
+}
+
+/// [`busy_destroy_with`] with the free of the disk at `free_at` after the
+/// start of the destroy work.
+fn busy_destroy_freed_at(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>, free_at: Duration) -> BusyDestroy {
     m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
     let before = fs.busy_counters().snapshot().slot_wait;
     let t0 = m.manual.now();
     let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = events.into_iter().map(|(at, e)| (t0 + at, e)).collect();
-    events.push((t0 + DESTROY_FREE, Box::new(move || helpers.free())));
+    events.push((t0 + free_at, Box::new(move || helpers.free())));
     let script = script_on(&m.manual, events);
     let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
@@ -3187,11 +3276,16 @@ impl SlowMount {
     /// read the file `name` of the root, then unmount. An error is a text,
     /// so the failure text of a test shows what the next mount saw.
     fn try_read_back(&self, name: &str) -> Result<Vec<u8>, String> {
-        let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+        self.try_read_back_to(name, Arc::new(|_: &str| {}))
+    }
+
+    /// [`SlowMount::try_read_back`] that gives each line of the start to
+    /// `lines` (for example the `Replayed` line of a replay).
+    fn try_read_back_to(&self, name: &str, lines: crate::lease::Sink) -> Result<Vec<u8>, String> {
         let args = crate::mount::StartArgs::default();
         let started = self
             .manual
-            .drive(STEP, LIMIT, || crate::mount::start_with_lines(&self.app, &self.store, &args, None, quiet))
+            .drive(STEP, LIMIT, || crate::mount::start_with_lines(&self.app, &self.store, &args, None, lines))
             .map_err(|e| format!("the next mount failed: {e}"))?;
         let r = match crate::handlers::handle_lookup(&started.fs, 1, name) {
             crate::handlers::EntryResult::Ok(ino, _) => started.fs.test_read(ino, 0, 1 << 20).map_err(|e| format!("read {name}: errno {e}")),
@@ -3273,8 +3367,9 @@ fn lease_of_the_branch(m: &SlowMount) -> Option<String> {
 /// the write log: an fsync puts no overlay into the manifest), and closes.
 /// The release meets a busy store and fails, so the dirty file stays in the
 /// map (WR-04) for the destroy work. The finalize at destroy meets the busy
-/// store too. The final commit must not be made, and the next mount reads
-/// the fsync'd bytes.
+/// store too: since plan 71-18 it ends busy at once, because the store made
+/// no progress since the release gave up. The final commit must not be
+/// made, and the next mount reads the fsync'd bytes.
 #[test]
 fn e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy() {
     const PATCH: usize = 4 << 10;
@@ -3311,10 +3406,54 @@ fn e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy() {
         match &content { Ok(c) => format!("{} bytes, equal={}, patch kept={}", c.len(), *c == model, c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() }
     );
     assert!(matches!(released, EmptyResult::Error(_)), "the release must meet the busy store: the test did not run the case ({released:?})");
-    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    // Plan 71-18: the release gave up at the stall limit, and the store made
+    // no progress since. So the finalize at destroy ends busy at once (its
+    // put ends at its first turn), not after a second stall limit.
+    assert!(d.slot_waits >= 1, "no put of the destroy work ended busy: the store was not busy for it ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(d.took < DESTROY_STALL, "the destroy work waited {:?} after the give-up of the release with no progress since: it must end at once", d.took);
     assert!(!d.committed, "the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log");
     assert!(report.final_commit_failed, "the stop must report the failed final commit: {report:?}");
     assert!(content.as_ref().is_ok_and(|c| *c == model), "the next mount must read the fsync'd bytes: {}", match &content { Ok(c) => format!("{} bytes, patch kept={}", c.len(), c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() });
+}
+
+/// Plan 71-18, owner decision: at the unmount with no write log that can
+/// give the changes back (`no-wal`), the whole final step waits its own
+/// stall limit, also when an earlier wait gave up with no progress since.
+/// The release of `saved.bin` gives up on the busy store (the give-up
+/// state); then the destroy work finalizes it, and the disk is free 4 s
+/// into that finalize (within its own limit of 7 s). The bytes are stored and
+/// the final commit keeps them. With the plain 71-18 rule the finalize ended
+/// busy at once, and with `no-wal` the bytes of the file were lost.
+#[test]
+fn e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(71, CHUNK);
+    let (ino, fh) = create_logged(&fs, "saved.bin");
+    write_logged(&fs, fh, 0, &data);
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 3));
+    // The close of the program: the release gives up at the stall limit.
+    let released = m.manual.drive(STEP, 4 * DESTROY_STALL, || crate::handlers::handle_release(&fs, ino, fh));
+    assert!(matches!(released, EmptyResult::Error(_)), "the release must meet the busy store: the test did not run the case ({released:?})");
+    assert!(fs.content().in_give_up(), "the release left the store in the give-up state");
+    let d = busy_destroy_freed_at(&m, &fs, helpers, Vec::new(), Duration::from_secs(4));
+    drop(fs);
+    let report = started.stop();
+    let content = m.try_read_back("saved.bin");
+    eprintln!(
+        "no-wal destroy after a busy release: committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(d.committed, "the final commit was not made: {report:?}");
+    assert!(!report.final_commit_failed, "the unmount must keep the bytes: {report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "the next mount must read the bytes of saved.bin: {}", match &content { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
 }
 
 /// D-28 end to end, a buffered write log (`--wal-strategy flush-on-fsync`):
@@ -3481,4 +3620,3016 @@ fn e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits() {
     assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
     assert_ne!(n, usize::MAX, "the probe did not run in the finalize wait");
     assert!(n >= 2, "the journal must hold the create and the write before the finalize waits: {n} records");
+}
+
+// ── REL-01: the release in two steps (D-05) ─────────────────────────────────
+
+/// The time of the release request in the tests of the second step.
+const RELEASE_TIME: (i64, u32) = (1_700_000_000, 7);
+
+/// The times of the `Release` records of `ino` in the journal of the branch
+/// of `fs`.
+fn release_times(fs: &SliceFsFilesystem, ino: u64) -> Vec<(i64, u32)> {
+    let log = fs.meta().branch_log().expect("the write log of the branch");
+    let mut times = Vec::new();
+    metadata::wal::replay(&log, &mut |rec| {
+        match rec {
+            metadata::wal::Record::Op(bytes) => {
+                if let Some(crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: of } }) = crate::oplog::Record::decode(bytes)
+                    && of == ino
+                {
+                    times.push(time);
+                }
+            }
+        }
+        Ok(())
+    })
+    .expect("read the journal");
+    times
+}
+
+/// D-05, D-09: the first step of a release takes the handle from the table
+/// once. A second write handle of the inode stays open, so each wrong
+/// decrement shows. The first detach gives the handle and takes one off the
+/// write handles of the cell and off the open count. A second detach of the
+/// same handle gives `None` and changes nothing. On the base the step does
+/// not exist (a stub that gives `None`).
+#[test]
+fn rel01_a_second_detach_is_a_no_op() {
+    let rig = rig();
+    let (ino, fh) = rig.fs.test_create(1, "detached", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(rig.fs.test_write(fh, 0, &seeded(1, 100)), Ok(100));
+    let (other, _) = rig.fs.test_open(ino, libc::O_RDWR).unwrap();
+    let state = || (rig.fs.test_cell_of(ino), rig.fs.test_open_count(ino));
+    let before = state();
+    let first = rig.fs.release_detach(fh);
+    let after_first = state();
+    let second = rig.fs.release_detach(fh);
+    let after_second = state();
+    let cell = |write_handles| Some(crate::filesystem::CellView { write_handles, dirty: true });
+    assert_eq!(before, (cell(2), 2), "the rig: two write handles of one dirty file");
+    assert_eq!(first, Some(crate::filesystem::Detached { ino, write: true }), "the first detach gives the write handle");
+    assert_eq!(after_first, (cell(1), 1), "the first detach takes one off the write handles and off the open count");
+    assert_eq!(second, None, "a second detach of the same handle gives nothing");
+    assert_eq!(after_second, after_first, "a second detach of the same handle changes nothing");
+    assert_eq!(rig.fs.test_release(ino, other), Ok(()), "the release of the other handle");
+}
+
+/// D-05, pitfall 3: after the detach of the last write handle, a new writer
+/// opens the file before the second step runs. The second step gives `Ok`
+/// and leaves the cell to the new writer: not retired, still dirty, one
+/// write handle (its last release finalizes). On the base the detach does
+/// not take the handle off, so the cell has two write handles.
+#[test]
+fn rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns() {
+    let rig = rig();
+    let (ino, fh) = rig.fs.test_create(1, "owned", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(rig.fs.test_write(fh, 0, &seeded(2, 100)), Ok(100));
+    let detached = rig.fs.release_detach(fh);
+    let (writer, _) = rig.fs.test_open(ino, libc::O_RDWR).unwrap();
+    let r = rig.fs.finalize_released(ino, None);
+    let cell = rig.fs.test_cell_of(ino);
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert_eq!(r, (Ok(()), None), "the second step gives Ok and logs nothing");
+    assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), "the new writer owns the cell: not retired, dirty, one write handle");
+    assert_eq!(rig.fs.test_release(ino, writer), Ok(()), "the release of the new writer");
+    assert_eq!(rig.fs.test_cell_of(ino), None, "the last release of the new writer finalized and retired the cell");
+}
+
+/// D-05, WR-04: the second step of a release can run again. The store is
+/// busy for it: both upload slots wait in the held backend, the open pack
+/// is full, and the test thread hands back after `RIG_HAND_BACK`. The first
+/// call gives EIO with the busy mark, logs nothing, and the dirty cell stays
+/// in the map. After the store is free, the second call gives `Ok`, retires
+/// the cell and appends the one `Release` record of the inode, with the
+/// time of the release request (both calls get that time, as the park of
+/// Plan 71-06 keeps it). A new mount reads the file back. On the base the
+/// steps do not exist (stubs).
+#[test]
+fn rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject: no pass of it stores the file.
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "again.bin");
+    let data = seeded(41, 16 << 10);
+    write_logged(&fs, fh, 0, &data);
+    let detached = fs.release_detach(fh);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (first, busy) = m.manual.drive(STEP, LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::filesystem::clear_store_busy();
+        let r = fs.finalize_released(ino, Some(RELEASE_TIME));
+        (r, crate::filesystem::take_store_busy())
+    });
+    let after_first = fs.test_cell_of(ino);
+    let logged_first = release_times(&fs, ino);
+    helpers.free();
+    let (second, lsn) = m.manual.drive(STEP, LIMIT, || fs.finalize_released(ino, Some(RELEASE_TIME)));
+    fs.log_write_out(lsn);
+    let after_second = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("again.bin");
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert_eq!(first, (Err(libc::EIO), None), "the first finalize meets the busy store and logs nothing");
+    assert!(busy, "the first finalize sets the busy mark of its thread");
+    assert_eq!(after_first, Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), "after the busy finalize the dirty cell stays in the map (WR-04)");
+    assert!(logged_first.is_empty(), "no Release record before the cell is retired: {logged_first:?}");
+    assert_eq!(second, Ok(()), "the second finalize stores the file");
+    assert!(lsn.is_some(), "the second finalize appends the Release record");
+    assert_eq!(after_second, None, "the second finalize retires the cell");
+    assert_eq!(logged, vec![RELEASE_TIME], "one Release record, with the time of the release request");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-05, research P8: the file is unlinked while it is open (an orphan).
+/// The detach of its last handle reclaims the orphan and drops its dirty
+/// cell: its bytes belong to a deleted inode, so no store work is due. The
+/// store is busy (both upload slots wait, the open pack is full, the test
+/// thread hands back), and the second step still gives `Ok` with no store
+/// call. On the base the detach does not exist (a stub): the orphan stays.
+#[test]
+fn rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "orphan.bin");
+    write_logged(&fs, fh, 0, &seeded(42, 16 << 10));
+    assert!(matches!(crate::handlers::handle_unlink(&fs, 1, "orphan.bin"), EmptyResult::Ok), "the unlink of the open file");
+    let orphans = fs.test_orphan_count();
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 2));
+    let busy_retries = fs.store_busy_retries();
+    let (detached, finalized, busy) = m.manual.drive(STEP, LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::filesystem::clear_store_busy();
+        let d = fs.release_detach(fh);
+        let f = fs.finalize_released(ino, Some(RELEASE_TIME));
+        (d, f, crate::filesystem::take_store_busy())
+    });
+    let after = (fs.test_orphan_count(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    let retried = fs.store_busy_retries() - busy_retries;
+    helpers.free();
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(orphans, 1, "the rig: the unlinked open file is an orphan");
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert_eq!(after, (0, None, 0), "the detach reclaims the orphan and drops its dirty cell");
+    assert_eq!(finalized, (Ok(()), None), "the second step of an orphan gives Ok and logs nothing");
+    assert!(!busy && retried == 0, "no store call met the busy store (busy mark {busy}, busy retries {retried})");
+    assert!(committed, "the unmount commits");
+}
+
+/// D-04 guard: `handle_release` keeps its meaning. One try of both steps,
+/// EIO on a busy store, the handle is gone and the dirty cell stays in the
+/// map (WR-04). The unmount (destroy) then stores it, and a new mount reads
+/// the file back. It passes on the base too.
+#[test]
+fn handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "kept.bin");
+    let data = seeded(43, 16 << 10);
+    write_logged(&fs, fh, 0, &data);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 3));
+    let r = m.manual.drive(STEP, LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::handlers::handle_release(&fs, ino, fh)
+    });
+    let after = (fs.test_cell_of(ino), fs.test_open_count(ino), fs.handle(fh).is_some());
+    helpers.free();
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("kept.bin");
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the release on a busy store gives EIO: {r:?}");
+    assert_eq!(after, (Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), 0, false), "the handle is gone and the dirty cell stays in the map");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "the unmount stored the dirty cell, and a new mount reads the file back");
+}
+
+// ── SC5: the gate wait of release and releasedir (D-08) ─────────────────────
+
+/// A release or releasedir gate wait on its own thread, which the clock does
+/// not track: `gate_shared_bounded` with no deadline
+/// (`request::without_deadline`, as `release_attempt` and
+/// `releasedir_request` run it). It sends the result and the time of the
+/// clock at the result.
+struct ReleaseGateWaiter {
+    rx: Timed<Result<(), i32>>,
+    h: JoinHandle<()>,
+}
+
+impl ReleaseGateWaiter {
+    /// The waiter; `before` runs first on its thread.
+    fn start(fs: &Arc<SliceFsFilesystem>, before: impl FnOnce() + Send + 'static) -> ReleaseGateWaiter {
+        let (tx, rx) = channel();
+        let fs = Arc::clone(fs);
+        let h = std::thread::spawn(move || {
+            before();
+            let r = crate::request::without_deadline(|| fs.gate_shared_bounded().map(|_| ()));
+            tx.send((r, fs.clock().now())).ok();
+        });
+        ReleaseGateWaiter { rx, h }
+    }
+
+    /// Wait (real time, `EVENT`) for the end of the thread.
+    fn join(self) {
+        rt::until("the release gate waiter ended", || self.h.is_finished());
+        self.h.join().expect("the release gate waiter ended with no panic");
+    }
+}
+
+/// True when a thread waits for the commit gate on the clock of `manual`
+/// with its stall limit at `at` (within `EVENT` of real time). On the base a
+/// release gate wait is a plain hold of the gate: nothing on the clock.
+fn gate_wait_on_the_clock(manual: &ManualClock, at: Duration) -> bool {
+    rt::seen(|| manual.next_deadline() == Some(at))
+}
+
+/// SC5, D-08: a release gate wait (no deadline) behind an exclusive hold of
+/// the gate ends with EIO at exactly the stall limit when the store makes no
+/// progress, and counts one `gate_deadline`. The clock moves in steps; no
+/// result comes one step before the limit. On the base the wait is a plain
+/// hold with no limit: no result at the stall limit.
+#[test]
+fn sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let waiter = ReleaseGateWaiter::start(&rig.fs, || {});
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    rig.manual.advance(LIMIT - STEP);
+    let early = waiter.rx.try_recv().ok();
+    rig.manual.advance(STEP);
+    let got = rt::within(&waiter.rx);
+    let delta = rig.counters();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    waiter.join();
+    assert_eq!(early, None, "the release gate wait ended one step before the stall limit");
+    assert_eq!(got, Ok((Err(libc::EIO), LIMIT)), "no result at the stall limit: the release gate wait must end with EIO at {LIMIT:?} (it waited on the clock: {on_clock})");
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// SC5, D-08, D-24: a stop ends a release gate wait at once, with EIO, no
+/// clock move and no count. On the base the plain hold does not see the
+/// stop flag.
+#[test]
+fn sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move() {
+    let rig = rig();
+    let (go, holder) = hold_gate(&rig);
+    let waiter = ReleaseGateWaiter::start(&rig.fs, || {});
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &waiter.rx);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    waiter.join();
+    let (r, at) = s.result();
+    assert_eq!(r, Err(libc::EIO), "the release gate wait ends with EIO at the stop (it waited on the clock: {on_clock})");
+    assert_eq!(at, Duration::ZERO, "the release gate wait ended with no clock move");
+}
+
+/// A store clock that passes each call to a `ManualClock` and, when armed
+/// for a thread, adds 1 to the progress count of the store inside the next
+/// `now()` of that thread, before it reads the time (the clock of
+/// `request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock`,
+/// armed for one thread as in `storage-engine/tests/seal.rs`): a change
+/// that comes between the read of the count of a wait and its read of the
+/// clock.
+struct BumpClock {
+    clock: Arc<ManualClock>,
+    progress: Arc<AtomicU64>,
+    armed: Mutex<Option<std::thread::ThreadId>>,
+    bumped: AtomicBool,
+}
+
+impl BumpClock {
+    /// Arm the bump for the calling thread.
+    fn arm(&self) {
+        *self.armed.lock().unwrap() = Some(std::thread::current().id());
+    }
+}
+
+impl Clock for BumpClock {
+    fn now(&self) -> Duration {
+        let mut armed = self.armed.lock().unwrap();
+        if *armed == Some(std::thread::current().id()) {
+            *armed = None;
+            self.progress.fetch_add(1, Ordering::AcqRel);
+            self.bumped.store(true, Ordering::SeqCst);
+        }
+        drop(armed);
+        self.clock.now()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: storage_engine::InScope) -> Duration {
+        self.clock.slice(left, s)
+    }
+
+    fn wait_ends(&self, s: storage_engine::InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// SC5, #853: the release gate wait reads the progress count and the clock
+/// as one snapshot when it starts (`Patience::start`, `progress_at`). The
+/// store clock of the rig adds 1 to the count inside the first clock read of
+/// the waiter thread. In `gate_shared_bounded` with no deadline, no clock is
+/// read before that start: `request::deadline()` is a thread-local read, and
+/// `hold_shared_until` reads only the gate and the count of ended holds.
+/// So the change comes between the read of the count and the read of the
+/// clock of the start: it is a change before the start, not progress of the
+/// wait. The wait then counts no progress (no tick of the pool of its job)
+/// and ends with EIO at exactly the stall limit, with one `gate_deadline`.
+/// On the base the wait is a plain hold: no result at the stall limit.
+#[test]
+fn sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock() {
+    let bump: Arc<Mutex<Option<Arc<BumpClock>>>> = Arc::new(Mutex::new(None));
+    let made = Arc::clone(&bump);
+    let rig = rig_on(move |manual, progress| {
+        let b = Arc::new(BumpClock { clock: manual, progress: Arc::clone(progress), armed: Mutex::new(None), bumped: AtomicBool::new(false) });
+        *made.lock().unwrap() = Some(Arc::clone(&b));
+        b
+    });
+    let bump = bump.lock().unwrap().take().expect("the bump clock of the rig");
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let record = Arc::new(Progress::default());
+    let (arm, job) = (Arc::clone(&bump), Arc::clone(&record));
+    let (tx, rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let waiter = std::thread::spawn(move || {
+        arm.arm();
+        let r = pool::with_current_progress(&job, || crate::request::without_deadline(|| fs.gate_shared_bounded().map(|_| ())));
+        tx.send((r, fs.clock().now())).ok();
+    });
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    rig.manual.advance(LIMIT - STEP);
+    let early = rx.try_recv().ok();
+    rig.manual.advance(STEP);
+    let got = rt::within(&rx);
+    let (ticks, _, _) = record.read();
+    let delta = rig.counters();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+    assert_eq!(early, None, "the release gate wait ended one step before the stall limit");
+    assert_eq!(got, Ok((Err(libc::EIO), LIMIT)), "no result at the stall limit: the release gate wait must end with EIO at {LIMIT:?} (it waited on the clock: {on_clock})");
+    assert!(bump.bumped.load(Ordering::SeqCst), "the clock added 1 to the count in the first clock read of the waiter");
+    assert_eq!(ticks, 0, "the change came between the reads of the start: it is not progress of the wait (no tick of the pool)");
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// SC5, D-08: progress of the store keeps a release gate wait. The store
+/// makes progress every 59 s for five rounds while the gate is held; the
+/// wait does not end. Then the hold ends, and the wait gets the gate with
+/// no clock move and no count. It passes on the base too (a plain hold
+/// waits for ever); with the stall limit it shows that progress, not the
+/// time, decides.
+#[test]
+fn sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let waiter = ReleaseGateWaiter::start(&rig.fs, || {});
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    let script = script(&rig, rounds(&rig));
+    rig.manual.advance_until(STEP, last_round() + STEP, || script.ended());
+    script.join();
+    let at = rig.manual.now();
+    let early = waiter.rx.try_recv().ok();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let got = rt::within(&waiter.rx);
+    waiter.join();
+    assert!(on_clock, "the release gate wait waits on the clock with its stall limit");
+    assert_eq!(at, last_round(), "the script ran its five rounds");
+    assert_eq!(early, None, "the release gate wait ended while the store made progress");
+    assert_eq!(got, Ok((Ok(()), last_round())), "the release gate wait gets the gate when the hold ends, with no clock move");
+    assert_eq!(rig.counters(), before, "a wait that gets the gate counts nothing");
+}
+
+/// SC5, D-08, D-28, D-06: a release request whose gate wait ends at the
+/// stall limit detaches nothing and parks its work: it replies `Ok` at the
+/// limit, with one item in the park that did not detach yet. The handle
+/// stays in the table and counts as a write handle, so no other release
+/// finalizes the cell, and its bytes stay in the dirty cell. Then the mount
+/// stops with the gate still held (the stop flag first, then the park
+/// close, as `destroy` does): the last attempt of the item meets the held
+/// gate and ends at once, so the handle stays. After the hold ends, the
+/// unmount (destroy) stores the bytes, and a new mount reads them back.
+/// Plan 71-05 had the one-try release here (EIO at the limit); Plan 71-06
+/// parks the release (D-06), so the reply is `Ok` and the park holds the
+/// item until the stop. On the base the gate wait is a plain hold: no
+/// result at the stall limit.
+#[test]
+fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino, fh) = create_logged(&fs, "gate.bin");
+    let data = seeded(51, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let limit = fs.stall_limit();
+    let t0 = m.manual.now();
+    let (go, holder) = hold_gate_on(&fs);
+    let (tx, rx) = channel();
+    let (f, p, clock) = (Arc::clone(&fs), Arc::clone(&park), fs.clock());
+    let waiter = std::thread::spawn(move || {
+        let r = crate::fuse_callbacks::release_request_parked(&f, &p, ino, fh);
+        tx.send((r, clock.now())).ok();
+    });
+    let on_clock = rt::seen(|| m.manual.describe().contains("a wait for the commit gate"));
+    m.manual.advance(limit);
+    let got = rt::within(&rx);
+    let after = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino), park.len());
+    rt::until("the release thread ended", || waiter.is_finished());
+    waiter.join().expect("the release thread ended with no panic");
+    fs.stop_flag().stop_own();
+    let drained = m.manual.drive(STEP, LIMIT, || park.close_and_drain(LIMIT));
+    let at_stop = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino), park.len());
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("gate.bin");
+    let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Ok), at - t0));
+    let kept = (true, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), 1);
+    assert_eq!(gave, Ok((true, limit)), "no result at the stall limit: the release must park its work and reply Ok when its gate wait ends (it waited on the clock: {on_clock})");
+    assert_eq!(after, (kept.0, kept.1, kept.2, 1), "the release detached nothing: the handle stays and counts as a write handle, and the park holds the item");
+    assert_eq!(drained, Ok(()), "the park drained at the stop");
+    assert_eq!(at_stop, (kept.0, kept.1, kept.2, 0), "the last attempt at the stop met the held gate: the item ended and detached nothing");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "the unmount stored the bytes of the open file, and a new mount reads them back");
+}
+
+/// A directory handle of the root of `fs` with a resume cursor: a file in
+/// the root, and one listing of the root through the handle.
+fn dir_handle_with_a_cursor(fs: &SliceFsFilesystem) -> u64 {
+    fs.test_create(1, "listed", 0o644, 0, 0, 0).unwrap();
+    let fh = fs.alloc_dir_handle();
+    fs.readdir_handle(1, fh, 0, &mut |_, _, _, _| std::ops::ControlFlow::Continue(())).expect("the listing of the root");
+    assert!(fs.test_has_dir_cursor(fh), "the rig: the listing keeps a resume cursor for the handle");
+    fh
+}
+
+/// The results of a request thread, each with the time of the clock at
+/// the result.
+type Timed<R> = Receiver<(R, Duration)>;
+
+/// A `releasedir_request` of `fh` on its own thread, which the clock does
+/// not track. It sends the result and the time of the clock at the result.
+fn releasedir_waiter(fs: &Arc<SliceFsFilesystem>, fh: u64) -> (Timed<Result<(), i32>>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    let fs = Arc::clone(fs);
+    let h = std::thread::spawn(move || {
+        let r = crate::fuse_callbacks::releasedir_request(&fs, fh);
+        tx.send((r, fs.clock().now())).ok();
+    });
+    (rx, h)
+}
+
+/// SC5, D-08, A8: a releasedir whose gate wait ends at the stall limit (no
+/// progress, the gate held exclusive) frees its handle with no gate: the
+/// result is `Ok` at exactly the stall limit, one `gate_deadline` counts,
+/// and the resume cursor of the handle is gone. On the base the gate wait
+/// gives EIO at the limit and the cursor stays (a leak).
+#[test]
+fn sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall() {
+    let rig = rig();
+    let fh = dir_handle_with_a_cursor(&rig.fs);
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = releasedir_waiter(&rig.fs, fh);
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    rig.manual.advance(LIMIT - STEP);
+    let early = rx.try_recv().ok();
+    rig.manual.advance(STEP);
+    let got = rt::within(&rx);
+    let kept = rig.fs.test_has_dir_cursor(fh);
+    let delta = rig.counters();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the releasedir thread ended", || waiter.is_finished());
+    waiter.join().expect("the releasedir thread ended with no panic");
+    assert_eq!(early, None, "the releasedir gate wait ended one step before the stall limit");
+    assert_eq!(got, Ok((Ok(()), LIMIT)), "the releasedir gives Ok when its gate wait ends at the stall limit {LIMIT:?} (it waited on the clock: {on_clock})");
+    assert!(!kept, "the releasedir frees the cursor of its handle when its gate wait ends");
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// SC5, D-08, D-24, A8: a stop ends the gate wait of a releasedir at once,
+/// with no clock move and no count, and the releasedir frees its handle
+/// with no gate: `Ok`, and the cursor is gone. On the base the gate wait
+/// gives EIO at the stop and the cursor stays.
+#[test]
+fn sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle() {
+    let rig = rig();
+    let fh = dir_handle_with_a_cursor(&rig.fs);
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = releasedir_waiter(&rig.fs, fh);
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    let kept = rig.fs.test_has_dir_cursor(fh);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the releasedir thread ended", || waiter.is_finished());
+    waiter.join().expect("the releasedir thread ended with no panic");
+    let (r, at) = s.result();
+    assert_eq!(r, Ok(()), "the releasedir gives Ok at the stop (it waited on the clock: {on_clock})");
+    assert_eq!(at, Duration::ZERO, "the releasedir ended with no clock move");
+    assert!(!kept, "the releasedir frees the cursor of its handle at the stop");
+}
+
+/// A push hook whose first call (a step of a write or a flush, in its I/O
+/// with the cell unlocked) sends on `parked` and blocks until `go` has a
+/// message. Later calls do not block.
+fn hold_first_push(fs: &SliceFsFilesystem) -> (Receiver<()>, Sender<()>) {
+    let (parked_tx, parked) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let (once, parked_tx, go_rx) = (AtomicBool::new(true), Mutex::new(parked_tx), Mutex::new(go_rx));
+    fs.test_set_push_hook(Some(Arc::new(move || {
+        if once.swap(false, Ordering::SeqCst) {
+            parked_tx.lock().unwrap().send(()).ok();
+            rt::hold(&go_rx.lock().unwrap());
+        }
+    })));
+    (parked, go)
+}
+
+/// `finalize_released(ino, RELEASE_TIME)` on its own thread, which the clock
+/// does not track; it sends the result.
+fn finalize_on_a_thread(fs: &Arc<SliceFsFilesystem>, ino: u64) -> (Receiver<Result<(), i32>>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    let fs = Arc::clone(fs);
+    let h = std::thread::spawn(move || {
+        let (r, lsn) = fs.finalize_released(ino, Some(RELEASE_TIME));
+        fs.log_write_out(lsn);
+        tx.send(r).ok();
+    });
+    (rx, h)
+}
+
+/// D-05, the `Release` record: two releases of one inode detach before
+/// either one finalizes (two write handles), so both run the second step.
+/// The first finalize is held in the I/O of its flush step (the cell
+/// unlocked); the second waits for that step. Then the step ends: one of
+/// the two retires the cell, and the other finds it retired. Only the call
+/// that retired the cell appends the `Release` record: one record, with
+/// the time of the release request. Before, each call that found the cell
+/// retired after its finalize appended one (two records). A new mount
+/// reads the file back.
+#[test]
+fn rel01_two_finalizes_of_one_cell_append_one_release_record() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "twice.bin");
+    let data = seeded(44, 16 << 10);
+    write_logged(&fs, fh, 0, &data);
+    let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let detached = (fs.release_detach(fh), fs.release_detach(other));
+    let (parked, go) = hold_first_push(&fs);
+    let (first_rx, first) = finalize_on_a_thread(&fs, ino);
+    rt::within(&parked).expect("the first finalize holds its flush step in its I/O");
+    let (second_rx, second) = finalize_on_a_thread(&fs, ino);
+    rt::until("the second finalize waits for the step of the first", || fs.test_step_waiters() == 1);
+    go.send(()).ok();
+    let results = (rt::within(&first_rx), rt::within(&second_rx));
+    rt::until("both finalize threads ended", || first.is_finished() && second.is_finished());
+    first.join().expect("the first finalize thread");
+    second.join().expect("the second finalize thread");
+    fs.test_set_push_hook(None);
+    let cell = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("twice.bin");
+    let w = crate::filesystem::Detached { ino, write: true };
+    assert_eq!(detached, (Some(w), Some(w)), "both detaches give their write handle");
+    assert_eq!(results, (Ok(Ok(())), Ok(Ok(()))), "both finalizes give Ok");
+    assert_eq!(cell, None, "the cell is retired");
+    assert_eq!(logged, vec![RELEASE_TIME], "only the finalize that retired the cell appends the Release record");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-05, research P8, the order change: the detach takes the open count
+/// down before the finalize, so an unlink of the last link while the
+/// finalize stores the file (its flush step held in its I/O, the cell
+/// unlocked) reclaims the inode at once. The finalize then finds the cell
+/// retired: it gives `Ok`, installs nothing and appends no `Release`
+/// record (it did not retire the cell). No orphan and no live cell stay,
+/// and the inode is gone.
+#[test]
+fn rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "unlinked.bin");
+    write_logged(&fs, fh, 0, &seeded(45, 16 << 10));
+    let detached = fs.release_detach(fh);
+    let (parked, go) = hold_first_push(&fs);
+    let (rx, finalize) = finalize_on_a_thread(&fs, ino);
+    rt::within(&parked).expect("the finalize holds its flush step in its I/O");
+    let unlinked = crate::handlers::handle_unlink(&fs, 1, "unlinked.bin");
+    let reclaimed = (fs.test_orphan_count(), fs.test_cell_of(ino));
+    go.send(()).ok();
+    let r = rt::within(&rx);
+    rt::until("the finalize thread ended", || finalize.is_finished());
+    finalize.join().expect("the finalize thread");
+    fs.test_set_push_hook(None);
+    let gone = matches!(fs.test_getattr(ino), Err(slicefs_traits::metadata::MetaError::NotFound(_)));
+    let logged = release_times(&fs, ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert!(matches!(unlinked, EmptyResult::Ok), "the unlink: {unlinked:?}");
+    assert_eq!(reclaimed, (0, None), "the unlink reclaims the inode at once: no orphan, no live cell");
+    assert_eq!(r, Ok(Ok(())), "the finalize gives Ok on the reclaimed inode");
+    assert!(gone, "the inode is gone");
+    assert!(logged.is_empty(), "a finalize that did not retire the cell appends no Release record: {logged:?}");
+    assert!(committed, "the unmount commits");
+}
+
+// ── REL-01: a busy release goes to the park (Plan 71-06, D-06, D-07) ───────
+
+/// The rounds of the rel01 end-to-end tests: the held uploads end every
+/// `REL_ROUND`. A round waits for a busy attempt of the parked release
+/// first (`slow_round`, up to the pause and the hand-back of one attempt,
+/// about 1.2 s), so a round of 59 s can come more than one stall limit
+/// after the previous change that the item saw. 50 s keeps each round
+/// well within the stall limit.
+const REL_ROUND: Duration = Duration::from_secs(50);
+
+/// The time after `t0` at which the disk of [`rel_script`] is free: one and
+/// a half stall limits after the last round. So the parked release meets
+/// exactly one stall period with no progress (at the last round + `LIMIT`),
+/// counts it, and goes on.
+fn rel_free_at() -> Duration {
+    REL_ROUND * ROUNDS + LIMIT + LIMIT / 2
+}
+
+/// The script of the rel01 end-to-end tests, from `t0`: five rounds of
+/// real uploads (`slow_round`, each just after a busy attempt), then no
+/// progress for more than one stall limit, then the disk is free
+/// ([`rel_free_at`]).
+fn rel_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, t0: Duration, mut helpers: Helpers) -> Script {
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = (1..=ROUNDS)
+        .map(|n| {
+            let (manual, slow, fs) = (Arc::clone(&m.manual), Arc::clone(&m.slow), Arc::clone(fs));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || slow_round(&manual, &slow, &fs, 600 + u64::from(n)));
+            (t0 + REL_ROUND * n, event)
+        })
+        .collect();
+    events.push((t0 + rel_free_at(), Box::new(move || helpers.free())));
+    script_on(&m.manual, events)
+}
+
+/// REL-01 / SC1, D-06, D-07: a release on a busy store frees its handle
+/// once, replies at once and finishes later in the park. On a mount, a file
+/// of 64 KiB is written; both upload slots wait in the slow backend and the
+/// open pack is full. The release request runs with a park of the mount
+/// (hand-back `RIG_HAND_BACK`). Its first attempt detaches the handle, then
+/// the finalize hands back: the request replies `Ok` at once (no clock move
+/// after the hand-back), the handle is gone, and the park holds one item
+/// with no bytes. The dirty cell stays. Uploads end every 50 s for five
+/// rounds; then no upload ends for more than one stall limit (the item
+/// counts one `busy_limit` and goes on); then the disk is free. The item
+/// finalizes the cell and appends the one `Release` record with the time
+/// of the request. After a clean unmount, a new mount reads the file back.
+/// On the plan start commit the release has no park and no hand-back: it
+/// waits on the request thread and gives EIO at the stall limit, and no
+/// item is parked.
+#[test]
+fn rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "rel01.bin");
+    let data = seeded(61, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let busy_limit = fs.busy_counters().snapshot().busy_limit;
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 2 * LIMIT, || {
+        let _time = crate::oplog::Clock::freeze_at(RELEASE_TIME);
+        crate::fuse_callbacks::release_request_parked(&fs, &park, ino, fh)
+    });
+    let at = m.manual.now() - t0;
+    let after_reply = (fs.handle(fh).is_some(), fs.test_open_count(ino), fs.test_cell_of(ino), park.len(), park.bytes());
+    let logged_at_reply = release_times(&fs, ino);
+    // The script starts after the reply: before it, no upload ends, so no
+    // thread under test uploads into the held disk.
+    let script = rel_script(&m, &fs, t0, helpers);
+    m.manual.advance_until(STEP, 8 * LIMIT, || park.is_empty());
+    let finished_at = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 8 * LIMIT, || script.ended());
+    script.join();
+    let stalls = fs.busy_counters().snapshot().busy_limit - busy_limit;
+    let cell = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("rel01.bin");
+    assert!(matches!(r, EmptyResult::Ok), "the release gave {r:?} after {at:?}: on a busy store it must park and reply Ok at once");
+    assert!(at >= RIG_HAND_BACK && at <= STEP, "the release replied after {at:?}: it must reply at its hand-back ({RIG_HAND_BACK:?}), with no wait for the item");
+    assert_eq!(
+        after_reply,
+        (false, 0, Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), 1, 0),
+        "at the reply: the handle is gone, the dirty cell stays, and the park holds one item with no bytes"
+    );
+    assert!(logged_at_reply.is_empty(), "no Release record before the cell is retired: {logged_at_reply:?}");
+    assert!(finished_at >= rel_free_at(), "the item finished at {finished_at:?}, before the disk was free at {:?}", rel_free_at());
+    assert_eq!(stalls, 1, "the item counts busy_limit once for the one stall period with no progress, and goes on");
+    assert_eq!(cell, None, "the item finalized and retired the cell");
+    assert_eq!(logged, vec![RELEASE_TIME], "one Release record, with the time of the release request");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// The time of the second release request of a rel01 test.
+const RELEASE_TIME_2: (i64, u32) = (1_700_000_100, 9);
+
+/// A write handle of `ino` through the handler.
+fn open_rw(fs: &SliceFsFilesystem, ino: u64) -> u64 {
+    match crate::handlers::handle_open(fs, ino, libc::O_RDWR) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open {ino}: errno {e}"),
+    }
+}
+
+/// A release request through the park `park`, with the oplog time `time`,
+/// on the calling thread while the clock moves (`drive`); the result and
+/// the clock time after `t0` at the reply.
+fn release_on(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64, time: (i64, u32)) -> (EmptyResult, Duration) {
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 2 * LIMIT, || {
+        let _time = crate::oplog::Clock::freeze_at(time);
+        crate::fuse_callbacks::release_request_parked(fs, park, ino, fh)
+    });
+    (r, m.manual.now() - t0)
+}
+
+/// D-06, D-09, M33: two releases of one inode finish in the order of the
+/// requests (the FIFO of the inode in the park). On a busy store (both
+/// upload slots wait, the open pack is full) the release of the first
+/// write handle parks its finalize. Then a second write handle of the file
+/// is opened and written, and released: the inode has a parked item, so the
+/// second release goes behind it with no attempt of its own and replies
+/// `Ok` at once (no clock move). Its handle stays in the table until its
+/// item runs. The first item then finds a write handle (the second one) and
+/// ends with no finalize and no record. The second item detaches its
+/// handle, finalizes when the disk is free, and appends the one `Release`
+/// record, with the time of the second request. A new mount reads both
+/// writes back. If the second release ran its own first attempt (M33), it
+/// would detach at once, and the first item would retire the cell with the
+/// time of the first request.
+#[test]
+fn rel01_two_releases_of_one_inode_finish_in_order() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh1) = create_logged(&fs, "order.bin");
+    let first = seeded(71, CHUNK);
+    write_logged(&fs, fh1, 0, &first);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r1, _) = release_on(&m, &fs, &park, ino, fh1, RELEASE_TIME);
+    let parked_first = park.len();
+    let fh2 = open_rw(&fs, ino);
+    let second = seeded(72, 1000);
+    write_logged(&fs, fh2, CHUNK as u64, &second);
+    let (r2, at2) = release_on(&m, &fs, &park, ino, fh2, RELEASE_TIME_2);
+    let after_second = (park.len(), fs.handle(fh1).is_some(), fs.handle(fh2).is_some());
+    helpers.free();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let cell = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    let handles = (fs.handle(fh1).is_some(), fs.handle(fh2).is_some(), fs.test_open_count(ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("order.bin");
+    assert!(matches!(r1, EmptyResult::Ok), "the first release: {r1:?}");
+    assert_eq!(parked_first, 1, "the first release parked its finalize");
+    assert!(matches!(r2, EmptyResult::Ok), "the second release: {r2:?}");
+    assert_eq!(at2, Duration::ZERO, "the second release replied with no clock move: it goes behind the item of its inode");
+    assert_eq!(after_second, (2, false, true), "both items are parked in order; the second handle stays until its item runs");
+    assert_eq!(cell, None, "the last item retired the cell");
+    assert_eq!(logged, vec![RELEASE_TIME_2], "one Release record, appended by the last item, with the time of the second request");
+    assert_eq!(handles, (false, false, 0), "both handles are freed once");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&second);
+    assert!(content == model, "a new mount reads both writes back");
+}
+
+/// Review CR-02 (REL-01, D-06, D-08): a file has a write handle and a read
+/// handle. On a busy store the release of the write handle parks its
+/// finalize (detached). The file is unlinked (an orphan: the read handle is
+/// open). Then the read handle is released: it goes behind the parked item
+/// with no attempt. The store makes no progress for one and a half stall
+/// limits, then the disk is free. The release of the read handle must not
+/// end at its own stall limit (it has no caller that waits): it runs after
+/// the first item, frees its handle, and the orphan is reclaimed. Before
+/// the fix the second item was given up at its stall limit: its handle
+/// stayed in the table, the open count stayed 1 and the unlinked file
+/// stayed until the unmount.
+#[test]
+fn cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, writer) = create_logged(&fs, "gone.bin");
+    write_logged(&fs, writer, 0, &seeded(87, CHUNK));
+    let reader = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r1, _) = release_on(&m, &fs, &park, ino, writer, RELEASE_TIME);
+    let parked_first = park.len();
+    let unlinked = crate::handlers::handle_unlink(&fs, 1, "gone.bin");
+    let orphans = fs.test_orphan_count();
+    let (r2, at2) = release_on(&m, &fs, &park, ino, reader, RELEASE_TIME_2);
+    let after_second = (park.len(), fs.handle(reader).is_some());
+    let busy_limit = fs.busy_counters().snapshot().busy_limit;
+    let t1 = m.manual.now();
+    let mut helpers = Some(helpers);
+    let script = script_on(&m.manual, vec![(t1 + LIMIT + LIMIT / 2, Box::new(move || helpers.take().unwrap().free()))]);
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    script.join();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let stalls = fs.busy_counters().snapshot().busy_limit - busy_limit;
+    let handles = (fs.handle(writer).is_some(), fs.handle(reader).is_some(), fs.test_open_count(ino), fs.test_orphan_count());
+    let gone = matches!(fs.test_getattr(ino), Err(slicefs_traits::metadata::MetaError::NotFound(_)));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert!(matches!(r1, EmptyResult::Ok), "the release of the writer: {r1:?}");
+    assert_eq!(parked_first, 1, "the release of the writer parked its finalize");
+    assert!(matches!(unlinked, EmptyResult::Ok), "the unlink: {unlinked:?}");
+    assert_eq!(orphans, 1, "the open read handle keeps the unlinked file as an orphan");
+    assert!(matches!(r2, EmptyResult::Ok), "the release of the reader: {r2:?}");
+    assert_eq!(at2, Duration::ZERO, "the release of the reader replied with no clock move: it goes behind the item of its inode");
+    assert_eq!(after_second, (2, true), "both items are parked in order; the read handle stays until its item runs");
+    assert!(stalls >= 1, "no stall period with no progress: the test did not run the case");
+    assert_eq!(handles, (false, false, 0, 0), "both handles are freed once, and the orphan is reclaimed");
+    assert!(gone, "the unlinked inode is gone");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+}
+
+/// D-06, D-09, pitfall 3, M34: a release is parked on a busy store. While
+/// it waits, the file is opened again and written (a new writer owns the
+/// cell: one write handle). Then the disk is free. The parked item finds
+/// the new writer and ends with no finalize: the cell lives on with one
+/// write handle and no record. The new writer writes again and is
+/// released: its release stores the cell and appends the one `Release`
+/// record. A new mount reads back the bytes of all three writes. If the
+/// parked finalize retired the cell of the new writer (M34), the cell
+/// would be gone while the new handle is open.
+#[test]
+fn rel01_a_release_then_a_new_open_and_write_of_the_same_file() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh1) = create_logged(&fs, "again.bin");
+    let first = seeded(73, CHUNK);
+    write_logged(&fs, fh1, 0, &first);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r1, _) = release_on(&m, &fs, &park, ino, fh1, RELEASE_TIME);
+    let parked = (park.len(), fs.test_cell_of(ino));
+    let fh2 = open_rw(&fs, ino);
+    let second = seeded(74, 1000);
+    write_logged(&fs, fh2, CHUNK as u64, &second);
+    let opened = fs.test_cell_of(ino);
+    helpers.free();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let after_item = (fs.test_cell_of(ino), release_times(&fs, ino));
+    let third = seeded(75, 1000);
+    write_logged(&fs, fh2, (CHUNK + second.len()) as u64, &third);
+    let (r2, _) = release_on(&m, &fs, &park, ino, fh2, RELEASE_TIME_2);
+    let after_release = (park.len(), fs.test_cell_of(ino), release_times(&fs, ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("again.bin");
+    let view = |write_handles| Some(crate::filesystem::CellView { write_handles, dirty: true });
+    assert!(matches!(r1, EmptyResult::Ok), "the first release: {r1:?}");
+    assert_eq!(parked, (1, view(0)), "the first release parked its finalize; the dirty cell stays");
+    assert_eq!(opened, view(1), "the new writer owns the cell: one write handle");
+    assert_eq!(after_item, (view(1), Vec::new()), "the parked item left the cell of the new writer: not retired, one write handle, no record");
+    assert!(matches!(r2, EmptyResult::Ok), "the release of the new writer: {r2:?}");
+    assert_eq!(after_release, (0, None, vec![RELEASE_TIME_2]), "the release of the new writer retired the cell and appended the one Release record");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&second);
+    model.extend_from_slice(&third);
+    assert!(content == model, "a new mount reads back the bytes of all three writes");
+}
+
+/// D-06, D-08, M29: a release whose gate wait ends (the gate is held
+/// exclusive past the stall limit, no progress) replies `Ok` and parks
+/// with its handle not detached. A second write handle of the file is
+/// open, so the detach shows in `write_handles` (2, then 1). Until the
+/// gate is free the handle stays in the table. Then the item gets the
+/// gate, detaches the handle once (`write_handles` goes down by one) and
+/// ends (the other handle owns the cell). The release of the other handle
+/// stores the file, and a new mount reads it back.
+#[test]
+fn rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino, fh1) = create_logged(&fs, "gated.bin");
+    let data = seeded(76, CHUNK);
+    write_logged(&fs, fh1, 0, &data);
+    let fh2 = open_rw(&fs, ino);
+    let limit = fs.stall_limit();
+    let t0 = m.manual.now();
+    let (go, holder) = hold_gate_on(&fs);
+    let (tx, rx) = channel();
+    let (f, p, clock) = (Arc::clone(&fs), Arc::clone(&park), fs.clock());
+    let waiter = std::thread::spawn(move || {
+        let r = crate::fuse_callbacks::release_request_parked(&f, &p, ino, fh1);
+        tx.send((r, clock.now())).ok();
+    });
+    let on_clock = rt::seen(|| m.manual.describe().contains("a wait for the commit gate"));
+    m.manual.advance(limit);
+    let got = rt::within(&rx);
+    let held = (fs.handle(fh1).is_some(), fs.test_cell_of(ino), park.len());
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the release thread ended", || waiter.is_finished());
+    waiter.join().expect("the release thread ended with no panic");
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let after_item = (fs.handle(fh1).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    let (r2, _) = release_on(&m, &fs, &park, ino, fh2, RELEASE_TIME_2);
+    let after_release = (fs.test_cell_of(ino), release_times(&fs, ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("gated.bin");
+    let view = |write_handles| Some(crate::filesystem::CellView { write_handles, dirty: true });
+    let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Ok), at - t0));
+    assert_eq!(gave, Ok((true, limit)), "the release must reply Ok when its gate wait ends at the stall limit (it waited on the clock: {on_clock})");
+    assert_eq!(held, (true, view(2), 1), "until the gate is free the handle stays, both write handles count, and the park holds the item");
+    assert_eq!(after_item, (false, view(1), 1), "the item got the gate and detached its handle once: one write handle and one open handle left");
+    assert!(matches!(r2, EmptyResult::Ok), "the release of the other handle: {r2:?}");
+    assert_eq!(after_release, (None, vec![RELEASE_TIME_2]), "the release of the other handle retired the cell and appended the one Release record");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-06, a `follow` mount: a release request through the park frees the
+/// view of its handle as the one-try release does (`release_logged` on a
+/// `follow` mount): the decoded-chunk slot of the inode in that view is
+/// free after the reply, and nothing is parked. A release that took the
+/// path of a write cell (the detach and the finalize) would keep the view
+/// and its slot.
+#[test]
+fn rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view() {
+    let m = slow_mount();
+    let started = m.start();
+    let (ino, fh) = started.fs.test_create(1, "followed", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(77, CHUNK);
+    assert_eq!(started.fs.test_write(fh, 0, &data), Ok(CHUNK as u32));
+    assert_eq!(started.fs.test_release(ino, fh), Ok(()));
+    assert!(m.unmount(started), "the writer mount commits");
+    let args = crate::mount::StartArgs { read_only: true, follow_interval_secs: Some(60), ..crate::mount::StartArgs::default() };
+    let follower = m.start_args(&args);
+    let fs = Arc::clone(&follower.fs);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+    let ino = match crate::handlers::handle_lookup(&fs, 1, "followed") {
+        crate::handlers::EntryResult::Ok(ino, _) => ino,
+        crate::handlers::EntryResult::Error(e) => panic!("lookup: errno {e}"),
+    };
+    let fh = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    // 1 KiB: every chunk of the default profile is larger, so its slot is kept.
+    let read = match crate::handlers::handle_read_fh(&fs, ino, fh, 0, 1024) {
+        crate::handlers::DataResult::Ok(d) => d,
+        crate::handlers::DataResult::Error(e) => panic!("read: errno {e}"),
+    };
+    let slots = Arc::clone(m.app.buffers().slots());
+    let held_before = slots.stats().held;
+    let r = crate::fuse_callbacks::release_request_parked(&fs, &park, ino, fh);
+    let held_after = slots.stats().held;
+    let parked = park.len();
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    follower.stop();
+    assert!(read == data[..1024], "the follower reads the file");
+    assert!(held_before >= 1, "the rig: the read keeps the slot of its chunk");
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(held_after, 0, "the release freed the slot of the inode in the view of its handle");
+    assert_eq!(parked, 0, "nothing is parked");
+    assert_eq!(drained, Ok(()), "the park drained");
+}
+
+/// D-06, D-28, T-71-11: a parked release that already detached its handle
+/// ends at a stop with no finalize. On a busy store (both upload slots
+/// wait, the open pack is full) the release parks its finalize. Then the
+/// mount stops (the stop flag first, then the park close, as `destroy`
+/// does): the item gets its last attempt, which meets the busy store, and
+/// ends. The dirty cell stays in the map with no write handle and no
+/// `Release` record. After the disk is free, the unmount (destroy) stores
+/// the cell, and a new mount reads the file back.
+#[test]
+fn rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "stopped.bin");
+    let data = seeded(78, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+    let parked = (park.len(), fs.handle(fh).is_some(), fs.test_cell_of(ino));
+    fs.stop_flag().stop_own();
+    let drained = m.manual.drive(STEP, LIMIT, || park.close_and_drain(LIMIT));
+    let at_stop = (park.len(), fs.test_cell_of(ino), release_times(&fs, ino));
+    helpers.free();
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("stopped.bin");
+    let dirty = Some(crate::filesystem::CellView { write_handles: 0, dirty: true });
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(parked, (1, false, dirty), "the release detached its handle and parked its finalize; the dirty cell stays");
+    assert_eq!(drained, Ok(()), "the park drained at the stop");
+    assert_eq!(at_stop, (0, dirty, Vec::new()), "the item ended at the stop with no finalize: the dirty cell stays, and no Release record");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "the unmount stored the dirty cell, and a new mount reads the file back");
+}
+
+/// A flush request of `fh` (inode `ino`) through the park `park`, in the
+/// shape of the FUSE flush (`fuse_callbacks::flush_request`: the request
+/// scope, then `retry_or_park` with one gate hold for each attempt). It
+/// returns at once when the request is parked. The reply comes on `Timed`
+/// with the clock time and the state of the cell of `ino` at the reply.
+fn flush_parked(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64) -> Timed<(EmptyResult, Option<crate::filesystem::CellView>)> {
+    let (tx, rx) = channel();
+    let _scope = crate::fuse_callbacks::request_scope(fs);
+    let (done_fs, attempt_fs) = (Arc::clone(fs), Arc::clone(fs));
+    let attempt = move |fs: &SliceFsFilesystem| {
+        let _op = fs.gate_shared();
+        crate::handlers::flush_once(fs, ino, fh)
+    };
+    retry_or_park(
+        fs,
+        park,
+        "flush",
+        ino,
+        0,
+        || attempt(fs),
+        move || Box::new(move || attempt(&attempt_fs)),
+        move |r| {
+            // The reply can run on the retry thread: a cell lock there needs the gate.
+            let cell = {
+                let _op = done_fs.gate_shared();
+                done_fs.test_cell_of(ino)
+            };
+            tx.send(((r, cell), done_fs.clock().now())).ok();
+        },
+    );
+    rx
+}
+
+/// D-01, D-06 (orchestrator decision (b)): a flush that waits behind a
+/// parked release of its inode keeps its own wait. On a busy store (both
+/// upload slots wait, the open pack is full, no upload ends) a release
+/// parks its finalize. A flush of a second handle of the file then goes
+/// behind it (no attempt of its own, no clock move). With no progress of
+/// the store the flush ends with EIO at its stall limit, counted once as a
+/// request exit (`request_deadline`: its deadline and its stall limit end
+/// at the same time, and the deadline wins the tie). The release stays
+/// parked and counts its own stall period (`busy_limit`). After the disk is
+/// free the release finalizes, and a new mount reads the file back. Before
+/// decision (b) the flush waited as long as the release.
+#[test]
+fn rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "behind.bin");
+    let data = seeded(79, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let reader = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+    let before = fs.busy_counters().snapshot();
+    let t1 = m.manual.now();
+    let reply = flush_parked(&fs, &park, ino, reader);
+    let parked = (park.len(), reply.try_recv().is_err(), m.manual.now() - t1);
+    let mut got = None;
+    m.manual.advance_until(STEP, 2 * LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    let counted = fs.busy_counters().snapshot();
+    let release_parked = (park.len(), fs.test_cell_of(ino));
+    helpers.free();
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let logged = release_times(&fs, ino);
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, reader), EmptyResult::Ok), "the release of the reader");
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("behind.bin");
+    let ((flushed, _), at) = got.unwrap();
+    let dirty = Some(crate::filesystem::CellView { write_handles: 0, dirty: true });
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(parked, (2, true, Duration::ZERO), "the flush went behind the release with no attempt and no clock move");
+    assert!(matches!(flushed, EmptyResult::Error(libc::EIO)), "the flush behind the release got {flushed:?} at {at:?}: with no progress it must end with EIO at its stall limit");
+    assert!(at_limit(at, t1), "the flush ended at {at:?}: its stall limit is {:?} after {t1:?}", LIMIT);
+    assert_eq!(
+        (counted.request_deadline - before.request_deadline, counted.busy_limit - before.busy_limit),
+        (1, 1),
+        "one request exit for the flush, one stall period of the release"
+    );
+    assert_eq!(release_parked, (1, dirty), "the release stays parked, and its dirty cell stays");
+    assert_eq!(logged, vec![RELEASE_TIME], "the release finalized after the disk was free");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-06, the order per inode with progress: a flush that waits behind a
+/// parked release runs after it. On a busy store a release parks its
+/// finalize, and a flush of a second handle goes behind it. Then the disk
+/// is free: the release finalizes (the cell is retired, its `Release`
+/// record is written), and only then the flush runs and replies `Ok`: at
+/// its reply the cell is gone.
+#[test]
+fn rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "after.bin");
+    let data = seeded(80, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let reader = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+    let reply = flush_parked(&fs, &park, ino, reader);
+    let parked = park.len();
+    let t1 = m.manual.now();
+    let script = script_on(&m.manual, vec![(t1 + 10 * STEP, Box::new(move || helpers.free()))]);
+    let mut got = None;
+    m.manual.advance_until(STEP, LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    m.manual.advance_until(STEP, LIMIT, || script.ended());
+    script.join();
+    let logged = release_times(&fs, ino);
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, reader), EmptyResult::Ok), "the release of the reader");
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("after.bin");
+    let ((flushed, cell_at_reply), at) = got.unwrap();
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(parked, 2, "the flush went behind the release");
+    assert!(matches!(flushed, EmptyResult::Ok), "the flush behind the release got {flushed:?} at {at:?}");
+    assert!(at >= t1 + 10 * STEP, "the flush replied at {at:?}, before the disk was free");
+    assert_eq!(cell_at_reply, None, "the flush ran after the release: at its reply the release had retired the cell");
+    assert_eq!(logged, vec![RELEASE_TIME], "one Release record");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+// ── Phase 71 (#422, REL-03): the commit retry of `root commit` ───────────────
+
+/// The stall limit (`mount.stall_limit`) of the rel03 tests.
+pub(crate) const REL03_STALL: Duration = Duration::from_secs(7);
+
+/// The engine stall (`Tuning::slot_stall`) of a test whose try ends busy at
+/// an engine stall with no store progress in it. It is below the stall limit
+/// of the retry: the no-progress time of the retry starts before its first
+/// try, so a try that ends busy at a stall of the full limit gives up at once.
+const SHORT_SLOT_STALL: Duration = Duration::from_secs(2);
+
+/// The bound (on the clock) of the wait of a rel03 script for the first busy
+/// try of a commit. It is below `REL03_STALL`: when the commit does not hand
+/// back (the red runs), its cut waits for a slot under the gate and gets the
+/// slot at the free, so no slot wait of the cut ends.
+const FIRST_RETRY_BOUND: Duration = Duration::from_secs(5);
+
+/// A slow mount for the rel03 tests: stall limit `REL03_STALL`, packs of four
+/// objects, and the engine stall `slot_stall` (`None`: the stall limit).
+pub(crate) fn rel03_mount(slot_stall: Option<Duration>) -> SlowMount {
+    let config = crate::Config::builder().mount_stall_limit(REL03_STALL.as_secs()).build().unwrap();
+    let mut tuning = storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() };
+    if let Some(s) = slot_stall {
+        tuning.slot_stall = s;
+    }
+    slow_mount_on(config, tuning)
+}
+
+/// `root commit` of the mounted branch through the control request of the
+/// mount (`ctl::handle`), as the CLI sends it.
+fn root_commit(m: &SlowMount, fs: &SliceFsFilesystem) -> Result<crate::ctl::Reply, String> {
+    crate::ctl::handle(&m.app, fs, &m.store, crate::ctl::Op::Commit { sel: None, message: None, snapshot: false, name: None }).0.map_err(|e| e.to_string())
+}
+
+/// The helpers that a pause hook of a commit started (`None`: none yet, or
+/// freed).
+type HelperSlot = Arc<Mutex<Option<Helpers>>>;
+
+/// What the pause hook of [`busy_at`] saw of the commits of the test.
+#[derive(Default)]
+struct CommitSeen {
+    /// The `Pause::CommitGateWait` points: one for each whole commit that
+    /// passed its pre-gate sync and asks for the gate.
+    gate_waits: AtomicUsize,
+    /// The `Pause::CommitGateReleased` points: one for each made cut.
+    made: AtomicUsize,
+    /// The exclusive gate hold of each try before the last one
+    /// (`test_last_gate_hold`, read at the gate wait of the next try).
+    holds: Mutex<Vec<Duration>>,
+    /// `busy.slot_wait` when the hook had made the store busy.
+    armed_slot_wait: AtomicU64,
+    /// The clock time of the last gate wait, until a gate watch takes it.
+    asked: Mutex<Option<Duration>>,
+}
+
+impl CommitSeen {
+    fn gate_waits(&self) -> usize {
+        self.gate_waits.load(Ordering::SeqCst)
+    }
+
+    fn made(&self) -> usize {
+        self.made.load(Ordering::SeqCst)
+    }
+
+    /// The exclusive gate hold of each try of the commit of `fs`, in order
+    /// (call it after the commit).
+    fn holds(&self, fs: &SliceFsFilesystem) -> Vec<Duration> {
+        let mut holds = self.holds.lock().unwrap().clone();
+        holds.push(fs.test_last_gate_hold());
+        holds
+    }
+
+    /// The slot waits that ended after the hook made the store busy.
+    fn slot_waits_since_armed(&self, fs: &SliceFsFilesystem) -> u64 {
+        fs.busy_counters().snapshot().slot_wait - self.armed_slot_wait.load(Ordering::SeqCst)
+    }
+}
+
+/// A pause hook on `fs` that counts the commit points and keeps the gate
+/// holds (see [`CommitSeen`]). At the first point `at` (`None`: never), on
+/// the commit thread, it makes the store busy: helpers hold both upload slots
+/// (event hold) and the open pack is full, so the next put of the commit
+/// thread needs a slot. The helpers go into the slot that it returns.
+fn busy_at(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesystem::Pause>) -> (Arc<CommitSeen>, HelperSlot) {
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow) = (Arc::clone(&slot), Arc::clone(&m.slow));
+    let seen = commit_hook(fs, at, Box::new(move |fs| {
+        let helpers = Helpers::spawn_on(&slow, fs, 4 << 10, Some(RIG_HAND_BACK));
+        fill_open_pack(fs, 71);
+        *h.lock().unwrap() = Some(helpers);
+    }));
+    (seen, slot)
+}
+
+/// The action of [`commit_hook`] that makes the store busy (on the commit
+/// thread).
+type Arm = Box<dyn Fn(&Arc<SliceFsFilesystem>) + Send + Sync>;
+
+/// The pause hook of [`busy_at`] with the action `arm` at the first point
+/// `at` (on the commit thread).
+fn commit_hook(fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesystem::Pause>, arm: Arm) -> Arc<CommitSeen> {
+    use crate::filesystem::Pause;
+    let seen = Arc::new(CommitSeen::default());
+    let (s, weak) = (Arc::clone(&seen), Arc::downgrade(fs));
+    fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        let Some(fs) = weak.upgrade() else { return };
+        let n = match p {
+            Pause::CommitGateWait => {
+                let n = s.gate_waits.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    s.holds.lock().unwrap().push(fs.test_last_gate_hold());
+                }
+                *s.asked.lock().unwrap() = Some(fs.clock().now());
+                n
+            }
+            Pause::CommitGateReleased => s.made.fetch_add(1, Ordering::SeqCst),
+            _ => return,
+        };
+        if Some(p) == at && n == 0 {
+            arm(&fs);
+            s.armed_slot_wait.store(fs.busy_counters().snapshot().slot_wait, Ordering::SeqCst);
+        }
+    })));
+    seen
+}
+
+/// A read and a write of other files of a mount, each through the gate as a
+/// FUSE request takes it (`gate_shared_bounded`), on a thread of their own:
+/// a check that a commit does not block the requests of the mount.
+#[derive(Clone)]
+struct Others {
+    fs: Arc<SliceFsFilesystem>,
+    manual: Arc<ManualClock>,
+    /// The file that a check reads (the seed file).
+    read_ino: u64,
+    /// The file and handle that a check writes (a few bytes: no put).
+    write: (u64, u64),
+    /// The failure texts of the checks.
+    failed: Arc<Mutex<Vec<String>>>,
+    /// The threads of the checks.
+    threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// The checks so far.
+    checks: Arc<AtomicUsize>,
+}
+
+/// The bytes of one write of a check of [`Others`].
+const OTHER_WRITE: usize = 16;
+
+impl Others {
+    fn new(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Others {
+        let read_ino = match crate::handlers::handle_lookup(fs, 1, "seed.txt") {
+            crate::handlers::EntryResult::Ok(ino, _) => ino,
+            crate::handlers::EntryResult::Error(e) => panic!("lookup seed.txt: errno {e}"),
+        };
+        let write = fs.test_create(1, "other", 0o644, 0, 0, 0).unwrap();
+        Others {
+            fs: Arc::clone(fs),
+            manual: Arc::clone(&m.manual),
+            read_ino,
+            write,
+            failed: Arc::new(Mutex::new(Vec::new())),
+            threads: Arc::new(Mutex::new(Vec::new())),
+            checks: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Read the seed file and write `OTHER_WRITE` bytes to the other file,
+    /// now. Call it with the clock held (an event of a script). Each must end
+    /// within `rt::EVENT` with no move of the clock; else the failure text
+    /// is kept, and the thread is joined later. After a failure it does
+    /// nothing (one failure fails the test; each blocked check costs
+    /// `rt::EVENT` of real time).
+    fn check(&self, when: &str) {
+        if !self.failed.lock().unwrap().is_empty() {
+            return;
+        }
+        let n = self.checks.fetch_add(1, Ordering::SeqCst);
+        let t = self.manual.now();
+        let (tx, rx) = channel();
+        let (fs, ino, fh) = (Arc::clone(&self.fs), self.read_ino, self.write.1);
+        let h = std::thread::spawn(move || {
+            let read = match fs.gate_shared_bounded() {
+                Ok(_op) => match crate::handlers::handle_read(&fs, ino, 0, 4096) {
+                    crate::handlers::DataResult::Ok(d) if d == b"seed" => Ok(()),
+                    crate::handlers::DataResult::Ok(d) => Err(format!("{} bytes that are not the seed", d.len())),
+                    crate::handlers::DataResult::Error(e) => Err(format!("errno {e}")),
+                },
+                Err(e) => Err(format!("the gate wait gave errno {e}")),
+            };
+            tx.send(("read", read)).ok();
+            let admit = fs.throttle_write();
+            let write = match fs.gate_shared_bounded() {
+                Ok(_op) => match crate::handlers::handle_write_admitted(&fs, fh, (n * OTHER_WRITE) as u64, &[n as u8; OTHER_WRITE], 0, admit) {
+                    WriteResult::Ok(k) if k as usize == OTHER_WRITE => Ok(()),
+                    r => Err(format!("{r:?}")),
+                },
+                Err(e) => Err(format!("the gate wait gave errno {e}")),
+            };
+            tx.send(("write", write)).ok();
+        });
+        self.threads.lock().unwrap().push(h);
+        for _ in 0..2 {
+            match rt::within(&rx) {
+                Ok((_, Ok(()))) => {}
+                Ok((what, Err(e))) => self.failed.lock().unwrap().push(format!("{when}: the {what}: {e}")),
+                Err(_) => {
+                    self.failed.lock().unwrap().push(format!("{when}: the reader is blocked behind the retry"));
+                    return;
+                }
+            }
+        }
+        if self.manual.now() != t {
+            self.failed.lock().unwrap().push(format!("{when}: the clock moved from {t:?} to {:?}", self.manual.now()));
+        }
+    }
+
+    /// The failure texts of the checks so far.
+    fn failures(&self) -> Vec<String> {
+        self.failed.lock().unwrap().clone()
+    }
+
+    /// Wait for the end of the threads of the checks (real time, after the
+    /// commit), and release the handle of the other file.
+    fn finish(&self) {
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+        rt::until("the threads of the checks ended", || threads.iter().all(JoinHandle::is_finished));
+        for t in threads {
+            t.join().expect("a check thread panicked");
+        }
+        assert_eq!(self.fs.test_release(self.write.0, self.write.1), Ok(()), "the release of the other file");
+    }
+}
+
+/// A script that waits on the clock (at most `FIRST_RETRY_BOUND`) for the
+/// first busy try of a commit, so that the retry sleeps its pause. Then,
+/// with the clock held, it runs `during` and frees the helpers of `slot`
+/// (the held uploads end: store progress, and the store is free).
+fn free_at_first_retry(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, during: Box<dyn FnOnce() + Send>) -> Script {
+    let (manual, fs, slot) = (Arc::clone(&m.manual), Arc::clone(fs), Arc::clone(slot));
+    let seen = fs.store_busy_retries();
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while fs.store_busy_retries() == seen && manual.now() - start < FIRST_RETRY_BOUND {
+            manual.sleep(LOOK);
+        }
+        during();
+        let helpers = slot.lock().unwrap().take();
+        if let Some(mut helpers) = helpers {
+            helpers.free();
+        }
+    });
+    script_on(&m.manual, vec![(m.manual.now(), event)])
+}
+
+/// REL-03 / D-14 (the tracer of Plan 71-08): `root commit` on a mount with a
+/// dirty file. The cut is made (`Pause::CommitGateReleased`), and then the
+/// store is busy: helpers hold both upload slots and the open pack is full.
+/// The finish meets the busy store in a stall wait of the engine and ends
+/// with `MetaError::Busy` at `SHORT_SLOT_STALL` (no upload ends). The retry
+/// pauses, the store is free in the pause, and the retry runs a new whole
+/// commit (a second cut), which succeeds. A new mount reads the file back.
+/// On the plan start the root commit returns the busy error at the first
+/// busy result.
+#[test]
+fn rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "made", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(81, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateReleased));
+    let retries = fs.store_busy_retries();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let tries = fs.store_busy_retries() - retries;
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("made");
+    assert!(
+        matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })),
+        "the root commit got {reply:?} at {at:?}: a finish that is busy after a made cut must be followed by a new whole commit"
+    );
+    assert_eq!((seen.gate_waits(), seen.made()), (2, 2), "the first try and the new whole commit each asked for the gate and made a cut");
+    assert!(tries >= 1, "the commit did not meet a busy store: the test did not run the case");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Review CR-01: wrap the pre-root sync of the commits of `fs` (the content
+/// sync, the last step before the head write). The first time, after the
+/// real sync, it makes the store busy on the commit thread, as
+/// [`busy_at`] does: helpers hold both upload slots and the open pack is
+/// full. So the next flush of the commit is the flush of the head write
+/// (`ChunkStore::commit_branch`), and it waits in the slot wait of the
+/// flush. The helpers go into the slot that it returns.
+fn busy_at_the_head_write(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> HelperSlot {
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow, weak, armed) = (Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs), Arc::new(AtomicBool::new(false)));
+    let cs = Arc::clone(fs.content());
+    fs.meta().set_pre_root_sync(Arc::new(move || {
+        cs.sync().map_err(std::io::Error::other)?;
+        if let Some(fs) = weak.upgrade()
+            && !armed.swap(true, Ordering::SeqCst)
+        {
+            let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+            fill_open_pack(&fs, 85);
+            *h.lock().unwrap() = Some(helpers);
+        }
+        Ok(())
+    }));
+    slot
+}
+
+/// Review CR-01 (SC3, REL-03): the store is busy only after the content
+/// sync of a `root commit`, so the busy wait is in the flush of the head
+/// write (`commit_branch`). The head write ends busy at the engine stall
+/// (`SHORT_SLOT_STALL`, no upload ends). The try must end with
+/// `MetaError::Busy`, so the retry pauses; the store is free in the pause,
+/// and a new whole commit (a second cut) succeeds. A new mount reads the
+/// file back. Before the fix the head write gave
+/// `Corrupted("commit: head write failed: ..")`: no retry, and the root
+/// commit failed.
+#[test]
+fn cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "head", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(85, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (seen, _) = busy_at(&m, &fs, None);
+    let slot = busy_at_the_head_write(&m, &fs);
+    let retries = fs.store_busy_retries();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let tries = fs.store_busy_retries() - retries;
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("head");
+    assert!(
+        matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })),
+        "the root commit got {reply:?} at {at:?}: a busy head write must be followed by a new whole commit"
+    );
+    assert_eq!(seen.made(), 2, "the first try and the new whole commit each made a cut");
+    assert!(tries >= 1, "the commit did not meet a busy store: the test did not run the case");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Review CR-01 (SC3, D-18): as
+/// `cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit`,
+/// with no progress: the engine stall is the stall limit, and no upload
+/// ends. `root commit` gives up with the busy error at the stall limit (the
+/// text of `MetaError::Busy`, which the CLI maps to exit 75), not with
+/// "corrupted". Its source is the slot wait of the flush of the head write.
+/// After the store is free, the unmount commits and a new mount reads the
+/// file back.
+#[test]
+fn cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "head", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(86, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let slot = busy_at_the_head_write(&m, &fs);
+    let head = fs.meta().head_commit();
+    let before = fs.busy_counters().snapshot();
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 4 * REL03_STALL, || {
+        let head = fs.hold_head();
+        crate::commit_timer::commit_retrying(&fs, &fs.commit_gate(), None, &head, Some(Duration::ZERO), root_commit_opts())
+    });
+    let waited = m.manual.now() - t0;
+    let after = fs.busy_counters().snapshot();
+    let moved = fs.meta().head_commit() != head;
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        helpers.free();
+    }
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("head");
+    let e = match r {
+        Err(e) => e,
+        Ok(o) => panic!("the commit gave {o:?} on a store with no progress"),
+    };
+    let text = e.to_string();
+    match e {
+        slicefs_traits::metadata::MetaError::Busy { stall, source, .. } => {
+            assert_eq!(stall, Some(REL03_STALL), "the busy error names the stall limit");
+            let source = source.expect("the busy error has the store error of the head write as its source");
+            assert!(chunk_store::is_store_busy(&source), "the source is not a busy store error: {source}");
+        }
+        other => panic!("not MetaError::Busy: {other:?}"),
+    }
+    assert!(text.contains("made no progress for") && !text.contains("corrupt"), "the text: {text}");
+    // The first try made progress of its own (the uploads of its object
+    // sync ended before the store was busy), so the retry starts its
+    // no-progress time again after that try: it gives up one stall limit
+    // after the first try ended busy, not one stall limit after its start.
+    assert!(
+        waited >= 2 * REL03_STALL && waited <= 2 * REL03_STALL + 2 * PAUSE_MAX,
+        "the commit gave up after {waited:?}: the first try ends busy at the engine stall {REL03_STALL:?}, and the retry gives up one stall limit later"
+    );
+    assert!(!moved, "the head moved after a busy head write");
+    assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+    assert!(after.slot_wait > before.slot_wait, "the head write did not end at a slot wait");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// The options of the retry of `root commit` (D-03: the head lock is the one
+/// lock that a pause may hold).
+fn root_commit_opts() -> crate::handlers::RetryOpts {
+    crate::handlers::RetryOpts { allow_ranks: &[chunk_store::sync::Rank::Head], ..crate::handlers::RetryOpts::default() }
+}
+
+/// SC3 / D-18 / D-20, research P4: a store with no progress. Helpers hold
+/// both upload slots and the open pack is full, so the pre-gate sync of the
+/// commit waits in the slot wait of the flush and ends busy at the stall
+/// limit. The commit (`commit_retrying` with the hand-back of `root commit`)
+/// gives `MetaError::Busy` at the stall limit: its stall is the limit, its
+/// text says that the store made no progress and that the call can be tried
+/// again, and its source is the busy error of the sync. It counts one
+/// `busy_limit`. Each try ended at its sync: the commit never asked for the
+/// exclusive gate. A read and a write of other files during the wait end
+/// with no move of the clock. On the base the sync was swallowed, and the
+/// cut then waited under the gate.
+#[test]
+fn rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "stuck", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(82, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let others = Others::new(&m, &fs);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 82));
+    let (seen, _slot) = busy_at(&m, &fs, None);
+    let before = fs.busy_counters().snapshot();
+    let t0 = m.manual.now();
+    let o = others.clone();
+    let script = script_on(&m.manual, vec![(t0 + 3 * STEP, Box::new(move || o.check("in the pre-gate sync")))]);
+    let r = m.manual.drive(STEP, 4 * REL03_STALL, || {
+        let head = fs.hold_head();
+        crate::commit_timer::commit_retrying(&fs, &fs.commit_gate(), None, &head, Some(Duration::ZERO), root_commit_opts())
+    });
+    let waited = m.manual.now() - t0;
+    let after = fs.busy_counters().snapshot();
+    let gate_waits = seen.gate_waits();
+    m.manual.advance_until(STEP, LIMIT, || script.ended());
+    script.join();
+    helpers.free();
+    others.finish();
+    let failures = others.failures();
+    drop(others);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(gate_waits, 0, "the commit asked for the exclusive gate: a busy pre-gate sync must end the try before the gate ({r:?} after {waited:?})");
+    let e = match r {
+        Err(e) => e,
+        Ok(o) => panic!("the commit gave {o:?} on a store with no progress"),
+    };
+    let text = e.to_string();
+    match e {
+        slicefs_traits::metadata::MetaError::Busy { stall, source, .. } => {
+            assert_eq!(stall, Some(REL03_STALL), "the busy error names the stall limit");
+            let source = source.expect("the busy error has the store error of the sync as its source");
+            assert!(chunk_store::is_store_busy(&source), "the source is not a busy store error: {source}");
+            assert!(source.to_string().contains("no pack upload of the store ended for"), "the source is not the flush stall of the sync: {source}");
+        }
+        other => panic!("not MetaError::Busy: {other:?}"),
+    }
+    assert!(text.contains("made no progress for") && text.contains("try"), "the text: {text}");
+    assert!(waited >= REL03_STALL && waited <= REL03_STALL + PAUSE_MAX, "the commit gave up after {waited:?}, not at the stall limit {REL03_STALL:?}");
+    assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+    assert_eq!(failures, Vec::<String>::new(), "a read and a write of other files during the wait");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+}
+
+/// D-15: the cut of a `root commit` try runs in a hand-back scope. The
+/// pre-gate sync passes (no pack in flight); then, at the gate wait of the
+/// first try, helpers fill both upload slots and the open pack. The cut ends
+/// busy at its hand-back under the gate. The retry lets go of the gate,
+/// pauses, the store is free in the pause, and a new try succeeds. The cut
+/// counts one slot wait, and the first try held the gate for at most the
+/// hand-back (zero) plus one step. On the base the cut waited for a slot
+/// under the gate until an upload ended: no slot wait, a long hold.
+#[test]
+fn rel03_a_root_commit_whose_cut_hands_back_is_retried() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "handed", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(83, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let holds = seen.holds(&fs);
+    let slot_waits = seen.slot_waits_since_armed(&fs);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("handed");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} at {at:?}");
+    assert!(holds[0] <= STEP, "the first try held the exclusive gate for {:?} (holds of the tries: {holds:?}): its cut must hand back at once", holds[0]);
+    assert!(slot_waits >= 1, "the cut did not end at its hand-back: no slot wait after the store was busy");
+    assert!(seen.gate_waits() >= 2, "no new try after the busy cut");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Review WR-01 (D-15): the clock time after each arm of
+/// [`refill_at_every_cut`] at which its helpers are freed: their uploads end
+/// (store progress), and the writers fill the slots again at the next cut.
+const REFILL_FREE: Duration = Duration::from_secs(1);
+
+/// Review WR-01: the most cuts that [`refill_at_every_cut`] makes busy.
+/// After them the store stays free, so a commit that never gets a slot at a
+/// busy cut still ends, and the test fails on the count, not on a hang.
+const REFILL_MAX: usize = 12;
+
+/// The rig of [`refill_at_every_cut`].
+struct Refill {
+    /// The cuts that the hook made busy.
+    arms: Arc<AtomicUsize>,
+    /// The exclusive gate hold of each try before the last one (read at the
+    /// gate wait of the next try).
+    holds: Arc<Mutex<Vec<Duration>>>,
+    /// The helpers of the last arm, until the thread frees them.
+    slot: HelperSlot,
+    /// The made cuts that still had a slot reservation at the gate release
+    /// (a made cut releases it, plan 71-16).
+    kept_after_cut: Arc<AtomicUsize>,
+    /// Set by the test: the thread ends.
+    done: Arc<AtomicBool>,
+    /// Set by the thread before its track ends.
+    ended: Arc<AtomicBool>,
+    h: JoinHandle<()>,
+}
+
+/// Review WR-01 (D-15, "with steady writes the slots can be full at every
+/// cut while the store makes progress"): a pause hook that makes the store
+/// busy at the gate wait of each try of a commit (helpers take each upload
+/// slot that they can take, and the open pack is full), at most
+/// [`REFILL_MAX`] times, and a tracked thread that frees the helpers of each
+/// arm [`REFILL_FREE`] later (their uploads end). So writers fill the slots
+/// again before every cut, and the store makes progress between the cuts.
+/// The hook keeps the gate hold of each try.
+fn refill_at_every_cut(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Refill {
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let arms = Arc::new(AtomicUsize::new(0));
+    let holds = Arc::new(Mutex::new(Vec::new()));
+    let kept_after_cut = Arc::new(AtomicUsize::new(0));
+    let (h_slot, slow, weak, a, kept, after) = (Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs), Arc::clone(&arms), Arc::clone(&holds), Arc::clone(&kept_after_cut));
+    fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        let Some(fs) = weak.upgrade() else { return };
+        if p == crate::filesystem::Pause::CommitGateReleased && fs.content().slot_reserved(false) {
+            after.fetch_add(1, Ordering::SeqCst);
+        }
+        if p != crate::filesystem::Pause::CommitGateWait {
+            return;
+        }
+        let n = a.load(Ordering::SeqCst);
+        if n > 0 {
+            kept.lock().unwrap().push(fs.test_last_gate_hold());
+        }
+        if n >= REFILL_MAX {
+            return;
+        }
+        a.store(n + 1, Ordering::SeqCst);
+        let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+        fill_open_pack(&fs, 90 + n as u64);
+        *h_slot.lock().unwrap() = Some(helpers);
+    })));
+    let (done, ended) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let clock: Arc<dyn Clock> = m.manual.clone();
+    let (s2, d2, e2) = (Arc::clone(&slot), Arc::clone(&done), Arc::clone(&ended));
+    let (ready_tx, ready) = channel();
+    let h = std::thread::Builder::new()
+        .name("frees the helpers of each cut".to_string())
+        .spawn(move || {
+            let _track = clock.track("frees the helpers of each cut");
+            ready_tx.send(()).ok();
+            while !d2.load(Ordering::SeqCst) {
+                if s2.lock().unwrap().is_none() {
+                    clock.sleep(LOOK);
+                    continue;
+                }
+                clock.sleep(REFILL_FREE);
+                let helpers = s2.lock().unwrap().take();
+                if let Some(mut helpers) = helpers {
+                    helpers.free();
+                }
+            }
+            e2.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    rt::within(&ready).expect("the thread that frees the helpers is tracked");
+    Refill { arms, holds, slot, kept_after_cut, done, ended, h }
+}
+
+impl Refill {
+    /// End the thread (the clock moves until it ends its track) and free
+    /// the helpers that are left. It gives the busy cuts, the gate hold of
+    /// each try (the last one from `fs`), and the made cuts that kept a
+    /// reservation.
+    fn end(self, m: &SlowMount, fs: &SliceFsFilesystem) -> (usize, Vec<Duration>, usize) {
+        let mut holds = self.holds.lock().unwrap().clone();
+        holds.push(fs.test_last_gate_hold());
+        self.done.store(true, Ordering::SeqCst);
+        let ended = Arc::clone(&self.ended);
+        m.manual.advance_until(STEP, LIMIT, || ended.load(Ordering::SeqCst));
+        rt::until("the thread that frees the helpers ended", || self.h.is_finished());
+        self.h.join().expect("the thread that frees the helpers");
+        let left = self.slot.lock().unwrap().take();
+        if let Some(mut helpers) = left {
+            helpers.free();
+        }
+        (self.arms.load(Ordering::SeqCst), holds, self.kept_after_cut.load(Ordering::SeqCst))
+    }
+}
+
+/// `root commit` of `fs` on a thread of the name [`CUT_THREAD`] (its pack
+/// writes do not wait in the hold), with the clock driven by steps of `STEP`
+/// up to `limit`.
+fn root_commit_on_the_cut_thread(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, limit: Duration) -> Result<crate::ctl::Reply, String> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(CUT_THREAD.to_string())
+            .spawn_scoped(scope, || m.manual.drive(STEP, limit, || root_commit(m, fs)))
+            .unwrap()
+            .join()
+            .expect("the root commit thread")
+    })
+}
+
+/// Review WR-01 (D-15), with progress: writers fill the upload slots and the
+/// open pack again before each cut of a `root commit`, and their uploads end
+/// after each cut ([`refill_at_every_cut`]). The store makes progress, so
+/// the retry does not give up. The cut hands back at once at each try (D-15:
+/// no wait for a slot under the exclusive gate), so with no reservation it
+/// never gets a slot: the commit would try again while the store makes
+/// progress, with the head lock held. With the reservation (plan 71-16),
+/// the first busy cut keeps the next free slot for the commit: the second
+/// try gets it, and the made cut releases it. No try holds the gate for a wait (each hold is below
+/// `PAUSE_MIN` on the clock; the doubled hand-back of 71-15 held it for up
+/// to 10 s). Then a timer commit works (the head lock is free), and a new
+/// mount reads the file back.
+#[test]
+fn wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "refilled", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(88, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let refill = refill_at_every_cut(&m, &fs);
+    let reply = root_commit_on_the_cut_thread(&m, &fs, 8 * LIMIT);
+    fs.test_set_pause_hook(None);
+    let (arms, holds, kept_after_cut) = refill.end(&m, &fs);
+    let timed = m.manual.drive(STEP, LIMIT, || crate::commit_timer::timed_commit(&fs, &fs.commit_gate()));
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("refilled");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} after {arms} busy cuts");
+    assert!(holds.iter().all(|h| *h < PAUSE_MIN), "a try held the exclusive gate for a wait (holds of the tries: {holds:?}): the cut must not wait for a slot under the gate");
+    assert_eq!(arms, 2, "the root commit needed {arms} tries with full slots at each cut (holds {holds:?}): the second try must get the slot that the first busy cut reserved");
+    assert_eq!(kept_after_cut, 0, "a made cut kept its slot reservation: the finish must keep no slot from the writers");
+    assert!(matches!(timed, Ok(Some(_))), "a timer commit after the root commit: {timed:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Review WR-01 (D-15, SC3), with no progress: the slots are full at the
+/// first cut of a `root commit` and no upload ends. The first try ends busy
+/// at its cut; the next tries end at the pre-gate sync, which waits in the
+/// slot wait of the flush until the stall limit. `root commit` gives the
+/// busy error at the stall limit (the CLI exits 75 for it:
+/// `root_commit_on_a_busy_mount_exits_75`), and only the first try asked
+/// for the gate. The busy cut registered the slot reservation of the retry
+/// (plan 71-16), and the busy end released it: no slot leaks, so helpers
+/// fill both upload slots again. The head lock is free after it: a timer
+/// commit works when the store is free, and a new mount reads the file back.
+#[test]
+fn wr01_a_root_commit_whose_cut_meets_full_slots_with_no_progress_gives_busy_at_the_stall_limit() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "stuck-cut", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(89, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+    let (reserved, script) = reserved_at_first_retry(&m, &fs);
+    let t0 = m.manual.now();
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let waited = m.manual.now() - t0;
+    m.manual.advance_until(STEP, LIMIT, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        helpers.free();
+    }
+    let (left, filled) = slots_after_the_retry(&m, &fs);
+    let timed = m.manual.drive(STEP, LIMIT, || crate::commit_timer::timed_commit(&fs, &fs.commit_gate()));
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("stuck-cut");
+    let Err(e) = &reply else { panic!("the root commit gave {reply:?} on a store with no progress") };
+    assert!(e.contains("the store is busy: it made no progress for 7 s"), "the reply: {e}");
+    assert_eq!(seen.gate_waits(), 1, "a later try asked for the gate: it must end at its pre-gate sync");
+    assert!(waited >= REL03_STALL && waited <= REL03_STALL + 2 * PAUSE_MAX, "the root commit gave up after {waited:?}, not at the stall limit {REL03_STALL:?}");
+    assert_eq!(reserved.load(Ordering::SeqCst), 1, "the busy cut did not register the reservation: the test did not run the case");
+    assert!(!left, "the busy end of the retry left its slot reservation");
+    assert_eq!(filled, 2, "helpers filled {filled} upload slots after the busy end: the reservation leaked a slot");
+    assert!(matches!(timed, Ok(Some(_))), "a timer commit after the store is free: {timed:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// A script that waits on the clock (at most `FIRST_RETRY_BOUND`) for the
+/// first busy try of a commit and notes (1) or not (2) that the retry has a
+/// slot reservation (plan 71-16). 0: the script did not run yet.
+fn reserved_at_first_retry(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> (Arc<AtomicUsize>, Script) {
+    let (manual, fs) = (Arc::clone(&m.manual), Arc::clone(fs));
+    let (noted, seen) = (Arc::new(AtomicUsize::new(0)), fs.store_busy_retries());
+    let n = Arc::clone(&noted);
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while fs.store_busy_retries() == seen && manual.now() - start < FIRST_RETRY_BOUND {
+            manual.sleep(LOOK);
+        }
+        n.store(if fs.content().slot_reserved(false) { 1 } else { 2 }, Ordering::SeqCst);
+    });
+    (noted, script_on(&m.manual, vec![(m.manual.now(), event)]))
+}
+
+/// After a retry of a commit ended: is a slot reservation left, and how many
+/// upload slots do new helpers fill (2 when no slot leaked)?
+fn slots_after_the_retry(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> (bool, usize) {
+    let left = fs.content().slot_reserved(false);
+    let mut again = Helpers::start(m, fs);
+    let filled = m.slow.held();
+    again.free();
+    (left, filled)
+}
+
+/// Plan 71-16, the stop: a stop signal while a `root commit` retries after
+/// a busy cut (the stop comes at the gate wait of the first try, so the cut
+/// registers the reservation and the retry then ends at the stop). The
+/// commit ends with the stop error (not busy), and the reservation ends with
+/// it: helpers fill both upload slots again. The unmount commits, and a new
+/// mount reads the file back.
+#[test]
+fn wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "stopped-cut", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(91, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow) = (Arc::clone(&slot), Arc::clone(&m.slow));
+    let seen = commit_hook(&fs, Some(crate::filesystem::Pause::CommitGateWait), Box::new(move |fs| {
+        let helpers = Helpers::spawn_on(&slow, fs, 4 << 10, Some(RIG_HAND_BACK));
+        fill_open_pack(fs, 92);
+        *h.lock().unwrap() = Some(helpers);
+        fs.stop_flag().stop_own();
+    }));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let yields = fs.content().slot_yields();
+    fs.test_set_pause_hook(None);
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        helpers.free();
+    }
+    let (left, filled) = slots_after_the_retry(&m, &fs);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("stopped-cut");
+    let Err(e) = &reply else { panic!("the root commit gave {reply:?} after a stop") };
+    assert!(e.contains("a stop signal came while the store was busy"), "the reply: {e}");
+    assert_eq!(seen.gate_waits(), 1, "one try: the retry ends at the stop");
+    assert!(yields >= 1, "the cut did not hand back: the test did not run the case");
+    assert!(!left, "the stop of the retry left its slot reservation");
+    assert_eq!(filled, 2, "helpers filled {filled} upload slots after the stop: the reservation leaked a slot");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Plan 71-16, one upload slot: the reservation of a `root commit` keeps the
+/// only slot, so the owner must be able to use it in its own pre-gate sync
+/// (else that sync waits for its own reservation, with no upload in flight,
+/// and the commit ends busy at the stall limit). Helpers fill the slot and
+/// the open pack at the gate wait of the first try; the cut hands back and
+/// registers the reservation; the helpers are freed in the pause. The second
+/// try seals the full open pack in its pre-gate sync and succeeds, with no
+/// stall wait.
+#[test]
+fn wr01_with_one_slot_the_pre_gate_sync_of_the_owner_uses_its_kept_slot() {
+    let config = crate::Config::builder().mount_stall_limit(REL03_STALL.as_secs()).build().unwrap();
+    let m = slow_mount_on(config, storage_engine::Tuning { pack_objects: 4, seals_in_flight: 1, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "one-slot", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(95, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow) = (Arc::clone(&slot), Arc::clone(&m.slow));
+    let seen = commit_hook(&fs, Some(crate::filesystem::Pause::CommitGateWait), Box::new(move |fs| {
+        let helpers = Helpers::spawn_slots(&slow, fs, 4 << 10, Some(RIG_HAND_BACK), 1);
+        fill_open_pack(fs, 96);
+        *h.lock().unwrap() = Some(helpers);
+    }));
+    // In the pause after the busy cut: the held upload ends (store
+    // progress), and the helpers stop. The helper that waits for the kept
+    // slot waits on the clock, so the helpers are joined after the commit.
+    let (manual, f2, slot2, seen_retries) = (Arc::clone(&m.manual), Arc::clone(&fs), Arc::clone(&slot), fs.store_busy_retries());
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while f2.store_busy_retries() == seen_retries && manual.now() - start < FIRST_RETRY_BOUND {
+            manual.sleep(LOOK);
+        }
+        let g = slot2.lock().unwrap();
+        let Some(helpers) = g.as_ref() else { return };
+        let before = f2.content().progress();
+        helpers.stop.store(true, Ordering::SeqCst);
+        helpers.slow.hold(false);
+        rt::until_with("the held upload ended", || helpers.slow.state(), || f2.content().progress() != before);
+    });
+    let script = script_on(&m.manual, vec![(m.manual.now(), event)]);
+    let t0 = m.manual.now();
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let waited = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        // A helper put that still waits for the kept slot ends at its
+        // hand-back (`RIG_HAND_BACK`, below one step); the helpers then see
+        // the stop and end.
+        m.manual.advance(STEP);
+        helpers.free();
+    }
+    let yields = fs.content().slot_yields();
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("one-slot");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} after {waited:?}: with one slot the owner sync must use the kept slot");
+    assert!(yields >= 1, "the cut did not hand back: the test did not run the case");
+    assert_eq!(seen.gate_waits(), 2, "two tries: the busy cut and the made one");
+    assert!(waited < REL03_STALL, "the root commit took {waited:?}: a sync waited for the stall limit");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Plan 71-16, no writer starvation: while a `root commit` waits in its
+/// pause after a busy cut (its reservation keeps one of the two slots), the
+/// held uploads end and a writer of the mount stores: its puts seal packs
+/// into the other slot and upload them, with the reservation in place. Then
+/// the commit ends with success, and a new mount reads the file back.
+#[test]
+fn wr01_a_writer_stores_while_a_root_commit_waits_for_its_reserved_slot() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "waiting-cut", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(93, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (_seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+    // (reserved before, reserved after, the results of the puts, the store progress before and after)
+    type Saw = (bool, bool, Vec<Result<(), String>>, u64, u64);
+    let saw: Arc<Mutex<Option<Saw>>> = Arc::new(Mutex::new(None));
+    let (manual, f2, s2, slot2) = (Arc::clone(&m.manual), Arc::clone(&fs), Arc::clone(&saw), Arc::clone(&slot));
+    let seen_retries = fs.store_busy_retries();
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while f2.store_busy_retries() == seen_retries && manual.now() - start < FIRST_RETRY_BOUND {
+            manual.sleep(LOOK);
+        }
+        let helpers = slot2.lock().unwrap().take();
+        if let Some(mut helpers) = helpers {
+            helpers.free();
+        }
+        let before = f2.content().slot_reserved(false);
+        let p0 = f2.content().progress();
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        let puts = (0..8u64).map(|i| f2.content().put(&seeded(9300 + i, 4 << 10)).map(drop).map_err(|e| e.to_string())).collect();
+        let after = f2.content().slot_reserved(false);
+        *s2.lock().unwrap() = Some((before, after, puts, p0, f2.content().progress()));
+    });
+    let script = script_on(&m.manual, vec![(m.manual.now(), event)]);
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    m.manual.advance_until(STEP, LIMIT, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("waiting-cut");
+    let (before, after, puts, p0, p1) = saw.lock().unwrap().take().expect("the writer of the script ran");
+    assert!(before && after, "no reservation while the writer stored (before {before}, after {after}): the test did not run the case");
+    assert!(puts.iter().all(Result::is_ok), "a put of the writer failed while a root commit waited for its reserved slot: {puts:?}");
+    assert!(p1 > p0, "the writer uploaded no pack while the reservation was in place");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// SC3 / D-20: a read and a write of other files of the mount end with no
+/// move of the clock while a `root commit` retry waits in its pause (the
+/// rig of `rel03_a_root_commit_whose_cut_hands_back_is_retried`; the wait in
+/// the pre-gate sync is the check of
+/// `rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit`).
+/// On the base the cut waited for a slot with the gate held, so the read
+/// waited behind it.
+#[test]
+fn rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "paused", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(84, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let others = Others::new(&m, &fs);
+    let (_seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+    let o = others.clone();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(move || o.check("in a retry pause")));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    others.finish();
+    let (failures, checks) = (others.failures(), others.checks.load(Ordering::SeqCst));
+    drop(others);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(failures, Vec::<String>::new(), "a read and a write of other files while the retry waits");
+    assert_eq!(checks, 1, "the check ran");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+}
+
+/// The time between two rounds of store progress in
+/// `rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds`.
+/// A round waits for the next busy try of the commit (it ends its uploads
+/// only while the retry pauses), and the retry checks its stall after each
+/// try, before its pause: so a round comes up to one try
+/// (`SHORT_SLOT_STALL`) and one pause (`PAUSE_MAX`) after its time, and the
+/// rounds must be that much below the stall limit (60 s).
+const COMMIT_ROUND: Duration = Duration::from_secs(55);
+
+/// SC3 / D-20: `root commit` on a store that is busy for five rounds of 55 s
+/// (past the stall limit of 60 s several times) and makes progress. Helpers
+/// hold both upload slots and the open pack is full; each try ends busy at
+/// the pre-gate sync (`SHORT_SLOT_STALL`). In each round, while the retry
+/// pauses, a read and a write of other files end with no clock move, then
+/// the held uploads end and the store is busy again. After round 5 the store
+/// is free and the commit succeeds; a new mount reads the file back. A gate
+/// watch also reads and writes one step after each gate wait of the commit:
+/// on the base the cut then waited for a slot with the gate held.
+#[test]
+fn rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, slot_stall: SHORT_SLOT_STALL, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "rounds", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(85, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let others = Others::new(&m, &fs);
+    let helpers = Arc::new(Mutex::new(Some(Helpers::start(&m, &fs))));
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 85));
+    let (seen, _slot) = busy_at(&m, &fs, None);
+    let t0 = m.manual.now();
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = Vec::new();
+    for s in 1..=(COMMIT_ROUND.as_secs() as u32 * ROUNDS + 10) {
+        let at = t0 + STEP * s;
+        let (o, fs2, manual, slow, seen2, helpers2) = (others.clone(), Arc::clone(&fs), Arc::clone(&m.manual), Arc::clone(&m.slow), Arc::clone(&seen), Arc::clone(&helpers));
+        let event: Box<dyn FnOnce() + Send> = if s % COMMIT_ROUND.as_secs() as u32 == 0 {
+            let n = s / COMMIT_ROUND.as_secs() as u32;
+            Box::new(move || {
+                let tries = fs2.store_busy_retries();
+                let start = manual.now();
+                while fs2.store_busy_retries() == tries {
+                    assert!(manual.now() - start < LIMIT, "round {n}: no busy try of the commit");
+                    manual.sleep(LOOK);
+                }
+                o.check(&format!("round {n}, in a retry pause"));
+                if n < ROUNDS {
+                    end_held_uploads(&slow, &fs2, 850 + u64::from(n));
+                } else if let Some(mut h) = helpers2.lock().unwrap().take() {
+                    h.free();
+                }
+            })
+        } else {
+            Box::new(move || {
+                let asked = seen2.asked.lock().unwrap().take_if(|t| manual.now() > *t);
+                if asked.is_some() {
+                    o.check("one step after a gate wait of the commit");
+                }
+            })
+        };
+        events.push((at, event));
+    }
+    let script = script_on(&m.manual, events);
+    let reply = m.manual.drive(STEP, 6 * LIMIT, || root_commit(&m, &fs));
+    let at = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
+    script.join();
+    if let Some(mut h) = helpers.lock().unwrap().take() {
+        h.free();
+    }
+    others.finish();
+    let (failures, checks) = (others.failures(), others.checks.load(Ordering::SeqCst));
+    // `others` holds the file system: the unmount must be the last holder.
+    drop(others);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.try_read_back("rounds");
+    eprintln!("rel03 rounds: the root commit got {reply:?} at {at:?}; checks {checks}; failures {failures:?}");
+    assert_eq!(failures, Vec::<String>::new(), "reads and writes of other files while the commit waits");
+    assert!(checks >= ROUNDS as usize, "a check in each round");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} at {at:?}: it must wait while the store makes progress");
+    assert!(at >= COMMIT_ROUND * ROUNDS, "the commit ended at {at:?}, before the store was free at {:?}", COMMIT_ROUND * ROUNDS);
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content.as_deref() == Ok(data.as_slice()), "a new mount reads the file back");
+}
+
+/// The time between two ends of held uploads in the sustained-writes test
+/// (an upload interval).
+const UPLOAD_EVERY: Duration = Duration::from_secs(5);
+
+/// The part of each upload interval in which the slow backend holds no
+/// write (from its start).
+const UPLOAD_FREE: Duration = Duration::from_secs(2);
+
+/// D-15, the sustained-writes test of the research: does a `root commit`
+/// retry with the hand-back of `ctl` end with success while writers keep the
+/// upload slots busy (no livelock)?
+///
+/// The rig, all on the clock: the slow backend holds each pack write on the
+/// clock (no event hold), and lets them go for `UPLOAD_FREE` at the start of
+/// each `UPLOAD_EVERY`. Two filler threads put small objects (one each 50 ms
+/// of the clock), so they keep the upload slots held. A writer thread
+/// writes 4 KiB to a file each 100 ms of the clock through the gate, as a
+/// FUSE write (`gate_shared_bounded`, with a zero hand-back: it never waits
+/// on the clock under the gate; its own pack writes are not held, see
+/// `WRITER_THREAD`). At the gate wait of the first try, the hook fills both
+/// slots and the open pack, so the first cut must meet a full store. Then
+/// `root commit` runs through `ctl`.
+///
+/// It asserts: (a) the commit returns `Ok` within 10 upload intervals while
+/// the writer still runs; (b) the writer wrote during the retry; (c) each
+/// try held the exclusive gate for less than one upload interval; (d) the
+/// cut handed back (a slot wait for each busy try, and busy tries counted);
+/// (e) the writer file reads back in full after the commit and after a new
+/// mount, and its manifest digest is not ZERO (research P17). The test
+/// prints one line `D15 ...` with the gate hold of each try.
+#[test]
+fn commit_retry_ends_with_success_while_writers_keep_the_slots_busy() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let clock = fs.clock();
+    m.slow.event.store(false, Ordering::SeqCst);
+    m.slow.hold(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let fillers: Vec<JoinHandle<()>> = (0..2u64)
+        .map(|f| {
+            let (fs, stop, clock) = (Arc::clone(&fs), Arc::clone(&stop), Arc::clone(&clock));
+            std::thread::spawn(move || {
+                let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = fs.content().put(&seeded(9000 * (f + 1) + n, 4 << 10));
+                    n += 1;
+                    clock.sleep(5 * LOOK);
+                }
+            })
+        })
+        .collect();
+    // The fillers sleep on the clock between their puts: move it.
+    m.manual.advance_until(LOOK, LIMIT, || m.slow.held() >= 2);
+    assert!(m.slow.held() >= 2, "the fillers hold both upload slots: {}", m.slow.state());
+    // The writer: a file of the mount, written as a FUSE write.
+    let (ino, fh) = fs.test_create(1, "sustained", 0o644, 0, 0, 0).unwrap();
+    let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = {
+        let (fs, stop, clock, written) = (Arc::clone(&fs), Arc::clone(&stop), Arc::clone(&clock), Arc::clone(&written));
+        std::thread::Builder::new()
+            .name(WRITER_THREAD.to_string())
+            .spawn(move || {
+                let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let off = written.lock().unwrap().len() as u64;
+                    let data = seeded(7000 + n, 4 << 10);
+                    let admit = fs.throttle_write();
+                    let r = match fs.gate_shared_bounded() {
+                        Ok(_op) => crate::handlers::handle_write_admitted(&fs, fh, off, &data, 0, admit),
+                        Err(e) => WriteResult::Error(e),
+                    };
+                    match r {
+                        WriteResult::Ok(k) => {
+                            assert_eq!(k as usize, data.len(), "a short write");
+                            written.lock().unwrap().extend_from_slice(&data);
+                            n += 1;
+                        }
+                        // A busy store: the write applied nothing; it tries again.
+                        WriteResult::Error(libc::EIO) => {}
+                        WriteResult::Error(e) => panic!("the writer: errno {e}"),
+                    }
+                    clock.sleep(10 * LOOK);
+                }
+            })
+            .unwrap()
+    };
+    // The slots are full at the gate wait of the first try.
+    let slow = Arc::clone(&m.slow);
+    let seen = commit_hook(&fs, Some(crate::filesystem::Pause::CommitGateWait), Box::new(move |fs| {
+        slow.hold(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let plugs: Vec<JoinHandle<()>> = (0..2u64)
+            .map(|p| {
+                let (fs, done) = (Arc::clone(fs), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+                    let mut n = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let _ = fs.content().put(&seeded(8000 * (p + 1) + n, 4 << 10));
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        rt::until_with("the plugs hold both upload slots", || slow.state(), || slow.held() >= 2);
+        done.store(true, Ordering::SeqCst);
+        // The open pack to its object count: the next put needs a slot.
+        let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+        for i in 0u64..64 {
+            if fs.content().put(&seeded(8500 + i, 4 << 10)).is_err() {
+                break;
+            }
+        }
+        // The plugs end at the next end of the held writes.
+        drop(plugs);
+    }));
+    // The held writes end for `UPLOAD_FREE` at the start of each interval.
+    // The intervals end with the commit (`rounds_on`): then the disk is free.
+    let t0 = m.manual.now();
+    let rounds_on = Arc::new(AtomicBool::new(true));
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = Vec::new();
+    for k in 1..=20u32 {
+        let (on, off, run, run2) = (Arc::clone(&m.slow), Arc::clone(&m.slow), Arc::clone(&rounds_on), Arc::clone(&rounds_on));
+        events.push((t0 + UPLOAD_EVERY * k, Box::new(move || on.hold(!run.load(Ordering::SeqCst)))));
+        events.push((t0 + UPLOAD_EVERY * k + UPLOAD_FREE, Box::new(move || off.hold(run2.load(Ordering::SeqCst)))));
+    }
+    let script = script_on(&m.manual, events);
+    let wrote_before = written.lock().unwrap().len();
+    let retries = fs.store_busy_retries();
+    let reply = m.manual.drive(STEP, 10 * UPLOAD_EVERY, || root_commit(&m, &fs));
+    let took = m.manual.now() - t0;
+    let writer_ran = !writer.is_finished();
+    let wrote_during = written.lock().unwrap().len() - wrote_before;
+    let tries = fs.store_busy_retries() - retries;
+    let holds = seen.holds(&fs);
+    let slot_waits = seen.slot_waits_since_armed(&fs);
+    fs.test_set_pause_hook(None);
+    println!(
+        "D15 hand_back=ctl took_s={:.1} tries={} busy_tries={tries} holds_ms={:?} slot_waits_since_armed={slot_waits} writer_bytes_during={wrote_during}",
+        took.as_secs_f64(),
+        holds.len(),
+        holds.iter().map(Duration::as_millis).collect::<Vec<_>>()
+    );
+    // The end: the writer and the fillers stop, the disk is free.
+    rounds_on.store(false, Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    m.slow.hold(false);
+    m.manual.advance_until(STEP, LIMIT, || writer.is_finished() && fillers.iter().all(JoinHandle::is_finished));
+    writer.join().expect("the writer");
+    for f in fillers {
+        f.join().expect("a filler");
+    }
+    m.manual.advance_until(STEP, 30 * UPLOAD_EVERY, || script.ended());
+    script.join();
+    let model = written.lock().unwrap().clone();
+    let live = fs.test_read(ino, 0, model.len() as u32 + 1);
+    let released = fs.test_release(ino, fh);
+    let digest = fs.meta().manifest_digest(ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back_all(&["sustained"], model.len() + 1).remove(0);
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} after {took:?}: it must end with success while writers keep the slots busy");
+    assert!(writer_ran, "the writer stopped before the commit ended");
+    assert!(wrote_during > 0, "the writer wrote nothing during the retry: it was starved");
+    for (i, h) in holds.iter().enumerate() {
+        assert!(*h < UPLOAD_EVERY, "try {i} held the exclusive gate for {h:?} (holds {holds:?}): not below one upload interval");
+    }
+    assert!(tries > 0, "the commit met no busy store: the test did not run the case");
+    assert!(slot_waits >= tries, "{tries} busy tries but {slot_waits} slot waits after the store was busy at the cut");
+    assert!(live.as_deref() == Ok(model.as_slice()), "the writer file does not read back after the commit");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(digest.is_some_and(|d| d != slicefs_traits::key::ObjectKey::ZERO), "the manifest digest of the writer file: {digest:?}");
+    assert!(committed, "the unmount commits");
+    assert!(content == model, "a new mount reads back every byte of the writer ({} of {} bytes)", content.len(), model.len());
+}
+
+// ── Phase 71 (#422, REL-03): the final unit at the unmount (Plan 71-09) ─────
+
+/// The FUSE `destroy` of a mount (`MountedFs::destroy`: the own stop flag,
+/// the drains, then `shutdown`), with the clock moved for at most `bound`.
+/// It gives `final_commit_ok` after the destroy.
+fn destroy_on(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, bound: Duration) -> bool {
+    m.manual.drive(STEP, bound, || {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
+        fs.final_commit_ok()
+    })
+}
+
+/// A new mount of `m` reads the file `name` (see
+/// [`SlowMount::try_read_back`]); also the `Replayed` lines of its start (a
+/// replay of a write log that the last mount left).
+fn read_back_replayed(m: &SlowMount, name: &str) -> (Result<Vec<u8>, String>, Vec<String>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&lines);
+    let r = m.try_read_back_to(name, Arc::new(move |l: &str| keep.lock().unwrap().push(l.to_string())));
+    let replayed = lines.lock().unwrap().iter().filter(|l| l.starts_with("Replayed ")).cloned().collect();
+    (r, replayed)
+}
+
+/// Helpers that hold both upload slots of `m` and an open pack at its
+/// object count, so the next put of a thread needs a slot. The helpers go
+/// into the slot that it returns.
+fn busy_store(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, seed: u64) -> HelperSlot {
+    let slot: HelperSlot = Arc::new(Mutex::new(Some(Helpers::start(m, fs))));
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, seed));
+    slot
+}
+
+/// REL-03 / D-14 / D-17 (the tracer of Plan 71-09): a file is written and
+/// released before the unmount, so no cell is live at the destroy and the
+/// first busy step of the final unit is the final commit. The store is busy
+/// (helpers hold both upload slots, the open pack is at its object count),
+/// so the commit waits in a stall wait of the engine and ends busy at
+/// `SHORT_SLOT_STALL` with no upload end. The destroy set the own stop flag
+/// first. The final unit must try again in spite of the flag: the store is
+/// free in the pause of the retry, the next try commits, and a new mount
+/// reads the file with no replay to do. On the plan start the final commit
+/// fails at the first busy result.
+#[test]
+fn rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(91, CHUNK);
+    let (ino, fh) = create_logged(&fs, "final");
+    write_logged(&fs, fh, 0, &data);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "the release before the unmount");
+    let slot = busy_store(&m, &fs, 91);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let retries = fs.store_busy_retries();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let stopped = fs.stop_flag().is_set();
+    let (waits, tries) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries);
+    let failure = fs.final_failure();
+    drop(fs);
+    let report = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "final");
+    eprintln!(
+        "final unit with progress: committed={committed} took={took:?} slot_waits={waits} busy_tries={tries} stop={stopped} failure={failure:?}; report={report:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(committed, "the final commit failed after {took:?} ({waits} slot waits): a busy final commit must be tried again after the stop flag while the store makes progress");
+    assert!(waits >= 1 && tries >= 1, "the final commit met no busy store: the test did not run the case ({waits} slot waits, {tries} busy tries)");
+    assert!(stopped, "the destroy sets the own stop flag before the final commit");
+    assert_eq!(failure, None, "a final unit that succeeds has no failure text");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "the final commit covers the write log: the next mount must replay nothing: {replayed:?}");
+}
+
+/// A file written and released through the handlers (its records go into
+/// the write log) before the unmount: no cell of it is live at the destroy.
+fn released_file(fs: &SliceFsFilesystem, name: &str, data: &[u8]) {
+    let (ino, fh) = create_logged(fs, name);
+    write_logged(fs, fh, 0, data);
+    assert!(matches!(crate::handlers::handle_release(fs, ino, fh), EmptyResult::Ok), "the release of {name} before the unmount");
+}
+
+/// Free the helpers of `slot` (if a hook or a script did not free them yet).
+fn free_slot(slot: &HelperSlot) {
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        helpers.free();
+    }
+}
+
+/// A script that frees the helpers of `slot` (with the clock held) when the
+/// count `count` of the busy counters of `fs` moves. It waits on the clock
+/// for at most `bound`.
+fn free_at_count(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, bound: Duration, count: fn(&BusySnapshot) -> u64) -> Script {
+    let (manual, fs, slot) = (Arc::clone(&m.manual), Arc::clone(fs), Arc::clone(slot));
+    let seen = count(&fs.busy_counters().snapshot());
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while count(&fs.busy_counters().snapshot()) == seen && manual.now() - start < bound {
+            manual.sleep(LOOK);
+        }
+        free_slot(&slot);
+    });
+    script_on(&m.manual, vec![(m.manual.now(), event)])
+}
+
+/// [`free_at_count`] at the give-up of a busy retry (the `busy_limit` count
+/// moved): a commit after the give-up would then find a free store and move
+/// the head (M36).
+fn free_at_give_up(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, bound: Duration) -> Script {
+    free_at_count(m, fs, slot, bound, |b| b.busy_limit)
+}
+
+/// SC3 / D-17 / D-18: the final commit on a store with no progress. The
+/// final unit tries again after the stop flag, and gives up after the stall
+/// limit with no progress (one try of the retry at most after it). It
+/// makes no final commit; the record of the final failure is busy and says
+/// why (the store made no progress), that the next mount replays the write
+/// log, and that the lease stays. The lease stays at the drop. The store is
+/// free from the give-up on, so a commit after the give-up would move the
+/// head. A new mount replays the log and reads the file in full. On the plan
+/// start (and at the commit of Task 1) the record has no busy kind and no
+/// text (#850 leaves the text to the default of the stop report).
+#[test]
+fn rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(92, CHUNK);
+    released_file(&fs, "stalled", &data);
+    let head = fs.meta().head_commit();
+    let slot = busy_store(&m, &fs, 92);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let (waits, busy, failure) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let report = started.stop();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "stalled");
+    eprintln!(
+        "final unit with no progress: committed={committed} took={took:?} slot_waits={waits} busy={busy} head_moved={moved} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(!committed && waits >= 1, "the final commit must fail on a store with no progress ({waits} slot waits)");
+    assert!(busy, "the record of the final failure must be busy after a give-up on a busy store: {failure:?}");
+    let text = failure.expect("a busy give-up keeps a failure text");
+    assert!(text.contains("made no progress for"), "the text names the busy reason: {text}");
+    assert!(text.contains("the next mount replays a write log that the mount left"), "{text}");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{text}");
+    // The retry checks the stall after each try, and a try that runs at the
+    // stall limit ends at its own engine stall (`SHORT_SLOT_STALL`): the
+    // give-up comes at most one try and one step of the drive after the limit.
+    assert!(took >= REL03_STALL && took <= REL03_STALL + SHORT_SLOT_STALL + STEP, "the give-up must come at the stall limit {REL03_STALL:?} (after the start of the retry), not at {took:?}");
+    assert!(!moved, "no final commit after a give-up: the head moved");
+    assert!(report.final_commit_failed && report.failure.as_deref() == Some(text.as_str()), "{report:?}");
+    assert!(lease.is_some(), "a give-up that leaves the write log must keep the lease of the branch");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}
+
+/// D-14 / D-28 / #849: a file is still open at the unmount, so its cell is
+/// live at the destroy. Its finalize meets the busy store (helpers hold both
+/// upload slots, the open pack is at its object count) and ends busy at
+/// `SHORT_SLOT_STALL`. The try ends there with no commit and no keep of the
+/// lease. The store is free at the end of that slot wait (the `slot_wait`
+/// count moved), so a commit in the same try would be made with the cell not
+/// stored (M28). The next try of the retry finalizes the cell and commits. The final commit is made, there is no
+/// failure text, and the drop gives the lease back (a success after a busy
+/// try resets the keep of #849). A new mount reads the bytes with nothing
+/// to replay. On the commit of Task 1 (#850 rule) the busy finalize gives up
+/// at once: no commit, the log and the lease stay.
+#[test]
+fn rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject: with no pass it does not store the
+    // open file before the destroy work.
+    fs.test_pause_flusher(true);
+    let data = seeded(93, CHUNK);
+    let (_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &data);
+    // No release: the program still has the file open at the unmount.
+    let slot = busy_store(&m, &fs, 93);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let retries = fs.store_busy_retries();
+    let script = free_at_count(&m, &fs, &slot, 2 * FIRST_RETRY_BOUND, |b| b.slot_wait);
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let (waits, tries, failure) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries, fs.final_failure());
+    let open = fs.has_open_writes();
+    drop(fs);
+    let report = started.stop();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "open.bin");
+    eprintln!(
+        "final unit with a busy cell: committed={committed} slot_waits={waits} busy_tries={tries} open_writes={open} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(waits >= 1, "the finalize met no busy store: the test did not run the case");
+    assert!(committed, "a busy finalize at the destroy must be tried again with its commit while the store makes progress: {failure:?}");
+    assert!(tries >= 1, "the final unit made no busy try");
+    assert!(!open, "the cell was stored");
+    assert_eq!(failure, None, "a final unit that succeeds has no failure text");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert_eq!(lease, None, "a success after a busy try must give the lease back at the drop (#849 keep reset)");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the bytes of the open file: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
+}
+
+/// Owner answer Q2, D-17 (Plan 71-12): the rig of
+/// `rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log`
+/// (helpers hold both upload slots, the open pack is at its object count,
+/// the disk is free from the give-up on). The final commit of the unmount
+/// gives up at the stall limit. The stop of the mount gives the busy kind
+/// (read before the drop of the file system); `StopReport` keeps its v2.9.2
+/// fields, and its `failure` has the busy text. The end result of the mount
+/// process has `MetaError::Busy` in its chain (the CLI exits 75) and the
+/// text of `StopReport::result`.
+#[test]
+fn a_mount_whose_final_commit_gives_up_busy_reports_it() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(95, CHUNK);
+    released_file(&fs, "busy-end", &data);
+    let slot = busy_store(&m, &fs, 95);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let waits = fs.busy_counters().snapshot().slot_wait - slot_waits;
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let (content, replayed) = read_back_replayed(&m, "busy-end");
+    eprintln!("a busy final commit at the stop: committed={committed} slot_waits={waits} busy={busy} report={report:?} end={end:?} replayed={replayed:?}");
+    assert!(!committed && waits >= 1, "the final commit must give up on a store with no progress ({waits} slot waits)");
+    assert!(busy, "the stop must give the busy kind of a final unit that gave up on a busy store: {report:?}");
+    let crate::mount::StopReport { temp, final_commit_failed, failure } = &report;
+    assert!(temp.is_none() && *final_commit_failed, "{report:?}");
+    let text = failure.as_deref().expect("a busy give-up keeps a failure text");
+    assert!(text.contains("made no progress for") && text.contains("the next mount replays a write log that the mount left"), "{text}");
+    let e = end.expect_err("a busy give-up ends the mount with an error");
+    assert!(crate::is_busy_error(&*e), "the end result of a busy give-up has no busy type: {e:?}");
+    assert_eq!(e.to_string(), report.result().expect_err("the same failure").to_string(), "the end keeps the text of StopReport::result");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}
+
+/// The gap of Plan 71-09 (closed in Plan 71-12): a file is still open at the
+/// unmount, so the first busy step of the final unit is the finalize of
+/// its cell, not the commit (the rig of
+/// `rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together`, with
+/// no progress: the disk is free only from the give-up on). The final unit
+/// gives up at the stall limit. Its record is busy and names the busy
+/// reason, the open file, the replay and `LEASE_STAYS`; the lease stays; the
+/// stop gives the busy kind and the end result is busy (exit 75). A new
+/// mount replays the log and reads every byte of the open file.
+#[test]
+fn a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject: with no pass it does not store the
+    // open file before the destroy work.
+    fs.test_pause_flusher(true);
+    let data = seeded(96, CHUNK);
+    let (ino, fh) = create_logged(&fs, "open-busy.bin");
+    write_logged(&fs, fh, 0, &data);
+    // No release: the program still has the file open at the unmount.
+    let head = fs.meta().head_commit();
+    let slot = busy_store(&m, &fs, 96);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let (waits, record_busy, failure) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "open-busy.bin");
+    eprintln!(
+        "a busy finalize at the unmount with no progress: committed={committed} took={took:?} slot_waits={waits} record_busy={record_busy} busy={busy} head_moved={moved} failure={failure:?}; report={report:?}; end={end:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(!committed && waits >= 1, "the final unit must fail on a store with no progress ({waits} slot waits)");
+    assert!(record_busy, "the record of the final failure must be busy after a busy finalize gave up: {failure:?}");
+    let text = failure.expect("a busy give-up keeps a failure text");
+    assert!(text.contains("made no progress for"), "the text names the busy reason: {text}");
+    assert!(text.contains(&format!("the store of open file inode {ino} failed at the unmount")), "the text names the open file: {text}");
+    assert!(text.contains("the next mount replays a write log that the mount left"), "{text}");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{text}");
+    assert!(took >= REL03_STALL && took <= REL03_STALL + SHORT_SLOT_STALL + STEP, "the give-up must come at the stall limit {REL03_STALL:?}, not at {took:?}");
+    assert!(!moved, "no final commit after a give-up: the head moved");
+    assert!(busy, "the stop must give the busy kind: {report:?}");
+    assert!(report.final_commit_failed && report.failure.as_deref() == Some(text.as_str()), "{report:?}");
+    let e = end.expect_err("a busy give-up ends the mount with an error");
+    assert!(crate::is_busy_error(&*e), "the end result has no busy type: {e:?}");
+    assert!(lease.is_some(), "a give-up that leaves the write log must keep the lease of the branch");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the open file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}
+
+/// A pause hook on `fs`: at `Pause::FinalCommitMade` (the first one), on the
+/// destroy thread, the close of the chunk store is made busy. Helpers hold
+/// both upload slots, and one small object goes into the open pack (with a
+/// zero hand-back, so the put does not wait), so the flush of the close
+/// waits for a slot (`flush_wait_slot`). The helpers go into the slot that
+/// it returns.
+fn busy_close_at_commit_made(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> HelperSlot {
+    use crate::filesystem::Pause;
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow, weak) = (Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs));
+    let armed = AtomicBool::new(false);
+    fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        if p != Pause::FinalCommitMade || armed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(fs) = weak.upgrade() else { return };
+        let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+        {
+            let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+            let _ = fs.content().put(&seeded(9400, 4 << 10));
+        }
+        *h.lock().unwrap() = Some(helpers);
+    })));
+    slot
+}
+
+/// True when a put on the chunk store of `fs` gives the error of a closed
+/// store (the close ended).
+fn store_is_closed(fs: &SliceFsFilesystem) -> bool {
+    fs.content().put(&seeded(9401, 4 << 10)).is_err_and(|e| e.to_string().contains("the chunk store is closed"))
+}
+
+/// R3-W2: the final commit is made, and then the close of the chunk store
+/// meets a busy store (see [`busy_close_at_commit_made`]) and ends busy at
+/// `SHORT_SLOT_STALL`. One held upload ends in the pause of the retry, and
+/// the disk is free. The next try runs only the close, which ends: a put
+/// after the unit gives the error of a closed store. `final_commit_ok` is
+/// true. On the commit of Task 1 the close is one try: its busy error is
+/// printed, the writer stays, and a put still works.
+#[test]
+fn rel03_a_busy_close_after_the_final_commit_is_tried_again_and_ends() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(94, CHUNK);
+    released_file(&fs, "closed", &data);
+    let slot = busy_close_at_commit_made(&m, &fs);
+    let retries = fs.store_busy_retries();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    free_slot(&slot);
+    let tries = fs.store_busy_retries() - retries;
+    let closed = store_is_closed(&fs);
+    let failure = fs.final_failure();
+    drop(fs);
+    let report = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "closed");
+    eprintln!(
+        "busy close after the final commit: committed={committed} busy_tries={tries} closed={closed} failure={failure:?}; report={report:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(committed, "the final commit is made: {failure:?}");
+    assert!(closed, "a busy close after the final commit must be tried again and end ({tries} busy tries)");
+    assert!(tries >= 1, "the close met no busy store: the test did not run the case");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
+}
+
+/// R3-W2 (a guard: green on the base, where #850 prints a close error after
+/// a made commit and returns true): the rig of the test above with no
+/// progress. The close gives up at the stall. The final commit is made, so
+/// `final_commit_ok` stays true and the record is not busy: the mount must
+/// not say that the next mount replays a write log, and must not exit 75.
+/// The head moved to the final commit, and a new mount (after the disk is
+/// free) reads the file with nothing to replay.
+#[test]
+fn rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(95, CHUNK);
+    released_file(&fs, "kept", &data);
+    let head = fs.meta().head_commit();
+    let slot = busy_close_at_commit_made(&m, &fs);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    fs.test_set_pause_hook(None);
+    let (ok, busy, failure) = (fs.final_commit_ok(), fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let report = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "kept");
+    eprintln!(
+        "busy close with no progress: committed={committed} took={took:?} busy={busy} head_moved={moved} failure={failure:?}; report={report:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(committed && ok, "the final commit is made: a close that gives up after it must keep final_commit_ok");
+    assert!(!busy && failure.is_none(), "a close give-up after the final commit is not a busy final failure: {failure:?}");
+    assert!(moved, "the head must move to the final commit");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
+}
+
+/// The give-up of the final unit with no usable write log (`no-wal`): the
+/// rule of #850 (the commit is the only copy of the changes; a give-up of
+/// it loses them). The record is not busy: a new try cannot give the lost
+/// changes back (exit code 1, not 75). The text names the busy error of the
+/// commit and the mode, and promises no replay. The lease is given back.
+#[test]
+fn rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    released_file(&fs, "lost", &seeded(96, CHUNK));
+    let slot = busy_store(&m, &fs, 96);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    let (busy, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    free_slot(&slot);
+    drop(fs);
+    let report = started.stop();
+    let lease = lease_of_the_branch(&m);
+    eprintln!("final unit with no progress, no-wal: committed={committed} took={took:?} busy={busy} failure={failure:?}; report={report:?}; lease={lease:?}");
+    assert!(!committed, "the final commit cannot be made on a store with no progress");
+    assert!(took >= REL03_STALL, "the retry gives up at the stall limit, not at {took:?}");
+    assert!(!busy, "no usable log: the record is not busy (a new try cannot give the changes back)");
+    let text = failure.expect("the failure text");
+    assert!(text.contains("the final commit at the unmount failed (the store is busy") && text.contains("no-wal"), "{text}");
+    assert!(!text.contains("replay") && !text.contains(crate::filesystem::LEASE_STAYS), "no write log: no replay and no kept lease: {text}");
+    assert!(report.final_commit_failed && report.failure.as_deref() == Some(text.as_str()), "{report:?}");
+    assert_eq!(lease, None, "no usable log stays: the drop gives the lease back");
+}
+
+/// #849 under the retry (M47): a busy finalize ends the first try, the next
+/// try finalizes the cell and commits, and then the close of the chunk store
+/// gives up (no progress after the commit, see
+/// [`busy_close_at_commit_made`]). The drop of the front then decides the
+/// lease (a close that ended gives it back in any case). The final commit is
+/// made, so the drop must give the lease back: the keep of a busy try must
+/// not stay after the try. A new mount reads the bytes with nothing to
+/// replay.
+#[test]
+fn rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(97, CHUNK);
+    let (_ino, fh) = create_logged(&fs, "kept.bin");
+    write_logged(&fs, fh, 0, &data);
+    // No release: the cell is live at the destroy.
+    let slot = busy_store(&m, &fs, 97);
+    let close_slot = busy_close_at_commit_made(&m, &fs);
+    let retries = fs.store_busy_retries();
+    let script = free_at_count(&m, &fs, &slot, 2 * FIRST_RETRY_BOUND, |b| b.slot_wait);
+    let committed = destroy_on(&m, &fs, 8 * REL03_STALL);
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let (tries, closed, failure) = (fs.store_busy_retries() - retries, store_is_closed(&fs), fs.final_failure());
+    free_slot(&close_slot);
+    drop(fs);
+    let report = started.stop();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "kept.bin");
+    eprintln!(
+        "busy finalize, then a close give-up: committed={committed} busy_tries={tries} closed={closed} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(committed && tries >= 2, "a busy finalize, then a commit, then busy closes ({tries} busy tries): the test did not run the case");
+    assert!(!closed, "the close gave up: the writer stays for the drop");
+    assert_eq!(failure, None, "{failure:?}");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert_eq!(lease, None, "the final commit is made: the drop must give the lease back (the keep of a busy try must not stay)");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the bytes: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
 }

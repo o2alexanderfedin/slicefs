@@ -1,0 +1,311 @@
+# HEAD e9bb365a37c12bb4520efb2398bcca15b7e64d6a
+# Plan 71-14 final gate. <repo> = the phase worktree. Each cargo command runs under timeout 590, one at a time.
+
+## step 0: up to date
+$ git fetch origin develop; git merge-base --is-ancestor origin/develop HEAD
+origin/develop=593aacc9a34674a5203e5871455fc17fc5835b26
+exit=0
+$ git merge-base --is-ancestor 28afd524d3b74b07e26da1fcecd9552ff013ed2d HEAD
+exit=0
+
+## step 0b: the D-28 regression tests (each test= line of 71-d28.txt; no run says 0 passed)
+D28 ok: -p chunk-store --lib engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
+D28 ok: -p metadata --lib store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 182 filtered out; finished in 1.43s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_makes_no_final_commit -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.46s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.39s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_truncate_in_a_replay_fails_the_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.28s
+D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.21s
+D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.23s
+D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.61s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.39s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_destroy_syncs_the_write_log_before_the_finalize_waits -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.37s
+D28 ok: -p slicefs-cli --test store_busy_tests a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.04s
+D28 ok: -p slicefs-cli --test temp_branch_tests a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 2.00s
+D28 ok: -p slicefs-cli --test temp_branch_tests a_start_whose_replay_fails_keeps_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.59s
+D28 ok: -p slicefs-cli --test temp_branch_tests a_start_whose_commit_after_the_replay_fails_keeps_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.73s
+D28 ok: -p slicefs --lib filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 3.03s
+D28 ok: -p slicefs --lib filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.96s
+D28 ok: -p slicefs --lib filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.72s
+D28 ok: -p slicefs --lib filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 1.03s
+D28 ok: -p slicefs --lib filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.35s
+D28 ok: -p slicefs --lib filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.60s
+D28 ok: -p slicefs --lib mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.62s
+D28 ok: -p slicefs --lib mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.25s
+D28 ok: -p slicefs --lib mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.59s
+D28 ok: -p slicefs --lib mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.40s
+D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 2.35s
+D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.78s
+D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.78s
+D28 ok: -p slicefs --lib mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.61s
+D28 ok: -p slicefs --lib mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.40s
+D28 ok: -p slicefs --lib oplog::tests::a_setattr_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.68s
+D28 ok: -p slicefs --lib oplog::tests::a_truncate_that_does_not_apply_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.22s
+D28 ok: -p slicefs --lib oplog::tests::a_truncate_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.23s
+D28 ok: -p slicefs --lib oplog::tests::a_write_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.22s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.07s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.09s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.10s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.14s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.11s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 946 filtered out; finished in 0.10s
+D28 tests=39 failed=0
+
+## step 2a: clippy (the safety script, toolchain 1.100.0: cargo +1.100.0 clippy --locked --workspace --all-targets -- -D warnings, plus the reason rule)
+$ scripts/safety/clippy.sh
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+warning: `fuser` (lib) generated 5 warnings
+CLIPPY os=Darwin toolchain=1.100.0 result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit=0
+
+## step 1b: cargo check --workspace --all-targets
+$ cargo check --workspace --all-targets
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+warning: `fuser` (lib) generated 5 warnings
+exit=0
+
+## step 2b: the loom models (background job, bound 1800 s)
+$ scripts/safety/model.sh
+6722 |     fn sent_error(e: &(dyn std::error::Error + 'static)) -> SentError {
+     |        ^^^^^^^^^^
+warning: `slicefs` (lib test) generated 6 warnings (run `cargo fix --lib -p slicefs --tests` to apply 1 suggestion)
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 849 filtered out; finished in 13.10s
+MODEL crate=slicefs passed=14
+MODEL ok
+exit=0
+
+## step 2c: inventory gates
+$ scripts/time-inventory.sh --gate
+rule	wall	1	the time part of the id of a ctl request (UUIDv7)
+rule	wall	1	the age of a ctl/mount-<id>.end file from its modification time, not a wait (WR-07 of the Phase 60 review)
+rule	wall	2	the wall time of a file time (mtime, ctime)
+rule	wall	1	a timestamp, not a wait: the wall time that a touch sets as a file time
+rule	other-process	2	the flock retry of a ctl lock that another process holds
+rule	other-process	1	the ctl client poll of the reply file that the server process writes
+rule	other-process	1	the poll of a joined mount client for the lock of its mount, which the store process holds
+rule	other-process	2	the flock retry of store.lock that another process holds
+rule	other-process	1	the pause after the kill of the processes that hold a mount
+rule	other-process	11	the wait for daemon processes to end and to free their locks
+rule	other-process	3	the time limit of an external command (lsof, ps, an unmount program) that can stall on a mount that does not answer, from its start to its exit
+rule	other-process	1	the time limit of the forced unmount call of a signal stop on macOS (#786), which can stall on a mount whose server does not answer; the cap comes from the clock of the stop
+spike	crates/slicefs-cli/tests/stress_harness.rs	s5_gate_fairness	6	spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
+unbounded	crates/slicefs-cli/tests/stress_harness.rs	start_deadlock_watchdog	1	the lock-cycle check of the stress builds with deadlock-detect: a detached thread that asks parking_lot for a cycle once each second for the life of the process; no test waits for it, and the stall watchdog of each run bounds the run
+total	prod=55	test=271	out-of-scope=85	bench=25	clock=15	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=54	event-wait=151	watchdog=56	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit=0
+$ bash scripts/storage-inventory.sh --gate
+switch	take_fail_read_once_after	195	crates/metadata/tests/scrub_walk_tests.rs:230	an_io_error_is_io	test	-
+switch	take_fail_read_once_after	195	crates/storage/tests/mem_shared.rs:125	fail_read_once_after_fails_one_read_then_reads_work	test	-
+switch	take_fail_read_once_after	195	crates/storage/tests/mem_shared.rs:128	fail_read_once_after_fails_one_read_then_reads_work	test	-
+check	gc-tmp	found	crates/object-core/src/extsort.rs:437
+check	rehash-tmp	found	crates/metadata/src/rehash/mod.rs:725
+check	"ctl"	found	crates/slicefs/src/app.rs:316
+check	gc.request	found	crates/slicefs/src/mount.rs:4199
+check	gc.running	found	crates/slicefs/src/mount.rs:4199
+check	gc.result	found	crates/slicefs/src/mount.rs:4199
+check	gc.active	found	crates/slicefs/src/mount.rs:4199
+check	FORMAT	found	crates/slicefs/src/backend/dir.rs:181
+check	TryLockError	found	crates/chunk-store/src/lock_stats.rs:168
+check	struct Flock	found	crates/slicefs/src/header.rs:1030
+check	extsort	found	crates/chunk-store/src/engine.rs:41
+total	prod=409	test=2284	bench=68	local-backend=109	host-local=196	not-storage=104	store-path=0	unclassified=0	switches=18	sites=235
+exit=0
+$ scripts/fault-ledger.sh --strict
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+exit=0
+
+## step 3: docs (the CI forms of the Docs check step of ci.yml)
+$ python3 -I scripts/docs-check.py selftest
+docs/a.md: 3 fact rows
+docs/a.md: 3 fact rows
+docs/a.md: 3 fact rows
+docs/a.md: 4 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 3 fact rows
+docs/a.md: 6 fact rows
+docs/a.md: 1 fact rows
+docs/a.md: 3 fact rows
+SELFTEST ok
+exit=0
+# changed pages vs base: README.md docs/design/request-handling.md docs/design/write-log.md docs/releases/whats-new.md docs/research/mounted-filesystem-benchmarks.md docs/research/mounted-s3ql-benchmark.md docs/research/real-workload-benchmarks.md docs/user/README.md docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/roots.md 
+$ python3 -I scripts/docs-check.py pages docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/machine-id.md docs/user/quick-start.md docs/user/README.md docs/user/refs-overview.md docs/user/reporting-bugs.md docs/user/roots.md docs/user/scrub.md docs/user/troubleshooting.md docs/user/upgrade.md README.md docs/design/request-handling.md docs/design/write-log.md docs/releases/whats-new.md
+pages: ok
+exit=0
+$ python3 -I scripts/docs-check.py index
+index: ok
+exit=0
+$ python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+NOTE row R1: the token is at crates/slicefs-cli/src/cli.rs:649, the table says line 604
+NOTE row R2: the token is at crates/slicefs-cli/src/cli.rs:654, the table says line 609
+NOTE row R3: the token is at crates/slicefs-cli/src/cli.rs:658, the table says line 613
+NOTE row R4: the token is at crates/slicefs-cli/src/cli.rs:673, the table says line 628
+NOTE row R5: the token is at crates/slicefs-cli/src/cli.rs:678, the table says line 633
+NOTE row R6: the token is at crates/slicefs-cli/src/cli.rs:680, the table says line 635
+NOTE row R11: the token is at crates/slicefs/src/fuse_callbacks.rs:620, the table says line 400
+NOTE row R12: the token is at crates/slicefs/src/mount.rs:1912, the table says line 1810
+NOTE row R18: the token is at crates/slicefs-cli/src/cli.rs:674, the table says line 629
+docs/user/reporting-bugs.md: 18 fact rows
+facts: ok
+exit=0
+$ python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+NOTE row F22: the token is at crates/slicefs/src/unmount.rs:838, the table says line 810
+NOTE row F23: the token is at crates/slicefs/src/unmount.rs:421, the table says line 393
+NOTE row F34: the token is at crates/slicefs/src/unmount.rs:860, the table says line 832
+NOTE row F35: the token is at crates/slicefs/src/ctl.rs:385, the table says line 369
+NOTE row F36: the token is at crates/slicefs-cli/src/cmd/mount.rs:73, the table says line 70
+NOTE row F37: the token is at crates/slicefs/src/unmount.rs:818, the table says line 790
+NOTE row F38: the token is at crates/slicefs/src/unmount.rs:498, the table says line 470
+NOTE row F42: the token is at crates/slicefs/src/ctl.rs:1898, the table says line 1782
+NOTE row F44: the token is at crates/slicefs/src/ctl.rs:619, the table says line 545
+NOTE row F50: the token is at crates/slicefs-cli/src/cli.rs:234, the table says line 208
+NOTE row F51: the token is at crates/slicefs-cli/src/cli.rs:159, the table says line 134
+NOTE row F53: the token is at crates/slicefs/src/ctl.rs:422, the table says line 408
+NOTE row F54: the token is at crates/slicefs/src/ctl.rs:439, the table says line 425
+docs/user/troubleshooting.md: 52 fact rows
+facts: ok
+exit=0
+$ python3 -I scripts/docs-check.py inbound README.md docs/design/request-handling.md docs/design/write-log.md docs/releases/whats-new.md docs/research/mounted-filesystem-benchmarks.md docs/research/mounted-s3ql-benchmark.md docs/research/real-workload-benchmarks.md docs/user/README.md docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/roots.md
+inbound: ok
+exit=0
+$ cargo build -q -p slicefs-cli
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+exit=0
+$ python3 -I scripts/docs-check.py commands target/debug/slicefs
+commands: ok
+exit=0
+$ bash scripts/release/make-notes.sh --self-test
+  ok: pr: the image
+  ok: pr: the mount flags
+  ok: pr: the install guide
+  ok: pr: no image digest
+  ok: notes above 120,000 bytes
+  ok: says the size
+  ok: README no longer names FUSE-T 1.2
+  ok: README no longer names macOS 26
+  ok: no min-glibc.txt
+  ok: a bad mode
+  ok: a short SHA
+  ok: the release text of the repo
+  ok: read the notes of the repo
+  ok: the repo: heading what is new
+SELFTEST make-notes.sh ok cases=108
+exit=0
+
+## step 5: no ignored red test
+$ git grep -n "red until 71-" -- crates
+lines=0
+
+## step 6: no dependency change, no raised limit, format 11
+$ git diff --quiet <base> -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt
+exit=0
+limit SUBMIT_WAIT (crates/slicefs/src/pool.rs): same | now: const SUBMIT_WAIT: Duration = Duration::from_secs(200); | base: const SUBMIT_WAIT: Duration = Duration::from_secs(200);
+limit DRAIN_WAIT (crates/slicefs/src/pool.rs): same | now: const DRAIN_WAIT: Duration = Duration::from_secs(200); | base: const DRAIN_WAIT: Duration = Duration::from_secs(200);
+limit QUEUE_BYTES (crates/slicefs/src/pool.rs): same | now: const QUEUE_BYTES: usize = 8 << 20; | base: const QUEUE_BYTES: usize = 8 << 20;
+limit PAUSE_MIN (crates/slicefs/src/retry.rs): same | now: const PAUSE_MIN: Duration = Duration::from_millis(50); | base: const PAUSE_MIN: Duration = Duration::from_millis(50);
+limit PAUSE_MAX (crates/slicefs/src/retry.rs): same | now: const PAUSE_MAX: Duration = Duration::from_secs(1); | base: const PAUSE_MAX: Duration = Duration::from_secs(1);
+limit SLOT_YIELD (crates/slicefs/src/retry.rs): same | now: const SLOT_YIELD: Duration = Duration::from_secs(10); | base: const SLOT_YIELD: Duration = Duration::from_secs(10);
+limit STALL_LIMIT_DEFAULT (crates/slicefs/src/config.rs): same | now: const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60); | base: const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+limit EVENT (crates/slicefs/src/patient_wait_tests.rs): same | now: const EVENT: Duration = Duration::from_secs(10); | base: const EVENT: Duration = Duration::from_secs(10);
+(visibility is not compared: rt::EVENT went from pub(super) to pub(crate) at 71-0x; the value is the same)
+52:pub const FORMAT_NUMBER: u32 = 11;
+124:pub const FORMAT: u32 = 11;
+
+## step 7: mutation tally
+RESULT M<n>: red distinct=46
+numbers: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 
+M31 again on the final head (gc_exit_code asks exit_code before the index-step check): the three gc_exit tests of cmd::offline (with the 71-13 test gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step) pass: 3 passed, 0 failed. M31 stays equivalent (71-12 deviation 9: no error is both an IndexStepFailed and busy). Its killing forms M31k1 and M31k2 are red in 71-12-mutations.log. Reverted (git diff --quiet: exit=0).
+So the tally is 46 of M1-M47 red, plus M31 equivalent with two red killing forms. The plan gate (-eq 47) gives 46.
+Extra (not in the tally): X-hook-background red, 71-14-mutations.log.
+
+# mutations
+| M | plan | break | test | red |
+|---|------|-------|------|-----|
+| M1 | 71-05 | crates/slicefs/src/filesystem.rs: release_detach reads the handle (handle(fh)) and does not take it from the table, so a second call finds it again | patient_wait_tests::rel01_a_second_detach_is_a_no_op | red |
+| M2 | 71-05 | crates/slicefs/src/filesystem.rs: finalize_released ignores write_handles > 0: no guard, and its finalize (the steps, then the retire) does not look at the count | patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns | red |
+| M3 | 71-06 | crates/slicefs/src/retry.rs: an endless item gives up at Stalled like other items (before and after an attempt), at HEAD | retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period | red |
+| M4 | 71-06 | crates/slicefs/src/fuse_callbacks.rs: the release request waits for its parked item and replies at its end | patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later | red |
+| M5 | 71-06 | crates/slicefs/src/retry.rs: a park close does not make an endless item due (pick), at HEAD | retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it | red |
+| M6 | 71-05 | crates/slicefs/src/filesystem.rs: gate_shared_bounded: the early return of a plain hold for no deadline is back | patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress | red |
+| M7 | 71-05 | crates/slicefs/src/fuse_callbacks.rs: releasedir_request does not free the handle after its gate wait ended | patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall | red |
+| M8 | 71-07 | crates/slicefs/src/oplog.rs: the Write arm calls handle_write once, with no retry (the smaller busy write test) | mount::tests::a_busy_write_in_a_replay_is_tried_again | red |
+| M9 | 71-07 | crates/slicefs/src/oplog.rs: the Truncate open has one try, with no retry_busy (the #847 rule of the base) | mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits | red |
+| M10 | 71-07 | crates/slicefs/src/oplog.rs: replay_log calls note_replayed also when finish returned an error (killing form, the test with the fixed free) | mount::tests::a_failed_replay_marks_nothing_as_replayed | red |
+| M11 | 71-07 | crates/slicefs/src/mount.rs: recovery_fs passes the default stall limit, not opts.stall_limit | mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit | red |
+| M12 | 71-04 | crates/metadata/src/store.rs: the busy_or call at the store sync (cs.sync) of a commit is removed; the old Corrupted mapping comes back | a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy | red |
+| M13 | 71-08 | crates/slicefs/src/commit_timer.rs: the pre-gate sync is swallowed again (let _ = fs.content().sync()) | patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit | red |
+| M14 | 71-08 | crates/slicefs/src/ctl.rs: the other D-15 value: the cut of root commit hands back after SLOT_YIELD (10 s), not at once | patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried | red |
+| M15 | 71-08 | crates/slicefs/src/commit_timer.rs: the exclusive gate is taken once in commit_retrying around the whole loop and kept through each pause (Rank::Gate allowed in the pause); commit takes no gate | patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits | red |
+| M16 | 71-09 | crates/slicefs/src/filesystem.rs: the final-commit retry reads the stop flag (heed_stop: true) | patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress | red |
+| M17 | 71-11 | crates/slicefs/src/lib.rs: is_busy_error (the walk that exit_code uses) does not look for MetaError::Busy, only for the chunk-store busy error | cmd::tests::exit_code_of_meta_error_busy_is_75 | red |
+| M18 | 71-03 | crates/storage-engine/src/writer.rs: flush_turn does not read core.lost | flush_a_lost_lease_ends_the_waiting_flush | red |
+| M19 | 71-03 | crates/storage-engine/src/writer.rs: flush_turn returns Error::Stopped when core.closing is set | eng02_flush_does_not_read_the_close_flag | red |
+| M20 | 71-03 | crates/storage-engine/src/writer.rs: flush_turn makes a new Stall at each turn | flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress | red |
+| M21 | 71-09 | crates/slicefs-cli/tests/stress_harness.rs: remove the clock driver of the final stage (the loop that moves the clock until the commit loop ended) | sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free | red |
+| M22 | 71-02 | crates/slicefs/src/patient_wait_tests.rs rig(): the store line goes back to the disk store | patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk | red |
+| M23 | 71-11 | crates/slicefs/src/ctl.rs: the server writes Outcome::Error for a busy failure (Failed::outcome never gives Outcome::Busy) | mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply | red |
+| M24 | 71-04 | crates/slicefs/src/filesystem.rs: the explicit Busy arm of meta_error_to_errno is removed, so Busy falls into the wildcard arm | test_meta_error_to_errno_all_variants | red |
+| M25 | 71-10 | crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the load calls the one-try path (commit_timer::commit_now) in place of commit_retrying | commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try | red |
+| M26 | 71-12 | crates/slicefs/src/mount.rs: end_result ignores the busy kind (a text error only) | mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error | red |
+| M27 | 71-11 | crates/slicefs/src/mount.rs: recover_pending turns the error of the replay into text again (format!(..).into()) | mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up | red |
+| M28 | 71-09 | crates/slicefs/src/filesystem.rs: the final unit runs the commit also when a finalize gave a busy error (the busy cell is skipped, the try goes on to the commit) | patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together | red |
+| M29 | 71-06 | crates/slicefs/src/fuse_callbacks.rs: a parked release whose detached is false skips the detach (the item sets the flag before its attempt) | patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate | red |
+| M30 | 71-08 | crates/slicefs/src/ctl.rs: the root commit retry passes no allowed rank | patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit | red |
+| M31 | 71-12 | crates/slicefs-cli/src/cmd/offline.rs: gc_exit_code asks exit_code before the index-step check (75 before 3) | - | equivalent |
+| M32 | 71-04 | crates/metadata/src/store_io.rs: the same break, run on the unit tests of the metadata crate | busy_map_tests::tree_err_of_a_busy_store_error_is_busy | red |
+| M33 | 71-06 | crates/slicefs/src/fuse_callbacks.rs: the release request does not park behind the items of its inode (no park_behind): it runs its own first attempt | patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order | red |
+| M34 | 71-06 | crates/slicefs/src/filesystem.rs: finalize_released ignores write_handles > 0 in its whole finalize path (no guard; the count is 0 for its finalize) | patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file | red |
+| M35 | 71-07 | crates/slicefs/src/oplog.rs: the Write arm counts every failed open as skipped (again, after the open moved onto the retry) | oplog::tests::a_write_whose_inode_read_fails_is_an_error | red |
+| M36 | 71-09 | crates/slicefs/src/filesystem.rs: at a give-up of the retry, shutdown makes the final commit anyway (one more meta.commit() after GaveUp) | patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log | red |
+| M37 | 71-09 | crates/slicefs/src/filesystem.rs: the busy kind of the final-failure record is never set (busy: false at the give-up) | patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log | red |
+| M38 | 71-09 | crates/slicefs/src/filesystem.rs: a close that gives up after the final commit is made sets final_commit_ok to false again (the give-up try ends Lost) | patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok | red |
+| M39 | 71-09 | crates/slicefs-cli/tests/stress_harness.rs: the commit retry of the harness goes back to the rule of the busy mark (retry_busy with Result::is_err in commit_retry) | sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark | red |
+| M40 | 71-11 | crates/slicefs/src/oplog.rs: a Stopped give-up of the replay attaches a busy source (MetaError::busy for GiveUp::Stopped too) | oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error | red |
+| M41 | 71-11 | crates/slicefs/src/mount.rs: the error of the commit after replay goes back to text (format!("commit after replay failed: {e}").into()); the replay error stays typed | mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up | red |
+| M42 | 71-12 | crates/slicefs/src/mount.rs: run_joined (joined_result) ignores MountEnd.busy: the plain text error of the record | mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error | red |
+| M43 | 71-03 | crates/storage-engine/src/writer.rs: flush_turn reads store.progress and then store.clock.now() in two plain reads (no progress_at) | flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock | red |
+| M44 | 71-05 | crates/slicefs/src/filesystem.rs, crates/slicefs/src/request.rs: the Patience of the gate wait starts through a local copy of Patience::start (start_plain, used only by gate_shared_bounded) that reads content.progress() and then clock.now() in two plain reads (no progress_at) | patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock | red |
+| M45 | 71-06 | crates/slicefs/src/request.rs: Patience::restart reads the store count and then the clock in two plain reads (no progress_at) | request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot | red |
+| M46 | 71-08 | crates/slicefs/src/request.rs: the Patience with no stop reads content.progress() and then clock.now() in two plain reads (its own copy, no progress_at) | request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot | red |
+| M47 | 71-09 | crates/slicefs/src/filesystem.rs: the start of a try no longer resets the keep of the lease (keep_lease_at_drop(false) only at the start of the final unit in shutdown), and a busy finalize runs the keep of the per-WAL branch before it returns busy | patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up | red |

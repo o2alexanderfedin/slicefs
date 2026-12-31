@@ -7,7 +7,7 @@ use slicefs::{App, Config};
 use crate::cli::Cmd;
 use crate::{gc, import, rehash, scrub, seed, stats};
 
-use super::fail;
+use super::{exit_code, fail};
 
 /// The read buffer of the input of `import`: the scanner reads 512-byte
 /// blocks.
@@ -21,7 +21,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             let jobs = jobs.map(usize::from);
             let opts = seed::SeedOptions { name, dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
             if let Err(e) = seed::run_seed_opts(app, &store, &source_dir, &opts) {
-                fail(json, "seed", &e, 1);
+                fail(json, "seed", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Import { store, input, name, tar_view, dedup_from } => {
@@ -31,13 +31,13 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             } else {
                 match std::fs::File::open(&input) {
                     Ok(f) => Box::new(f),
-                    Err(e) => fail(json, "import", &format!("{}: {e}", input.display()), 1),
+                    Err(e) => fail(json, "import", &format!("{}: {e}", input.display()), exit_code(&e, 1)),
                 }
             };
             let opts = import::ImportOptions { name, tar_view, dedup_from, ..import::ImportOptions::default() };
             let input = std::io::BufReader::with_capacity(IMPORT_READ_BUF, reader);
             if let Err(e) = import::run_import(app, &store, input, &opts) {
-                fail(json, "import", &e, 1);
+                fail(json, "import", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Gc { store, grace, name_grace, stay, .. } => {
@@ -47,19 +47,19 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay) };
             if let Err(e) = gc::run_gc(app, &store, &opts) {
                 // 3: the store-index step failed, the next gc tries again;
-                // 1: every other error, also damaged packs or missing live
-                // objects.
+                // 75: the store is busy; 1: every other error, also damaged
+                // packs or missing live objects.
                 fail(json, "gc", &e, gc_exit_code(&*e));
             }
         }
         Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
             if let Err(e) = rehash::run_rehash(app, &src, dst.as_deref(), to.as_deref(), chunk_profile, dry_run) {
-                fail(json, "rehash", &e, 1);
+                fail(json, "rehash", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Stats { store } => {
             if let Err(e) = stats::run_stats(app, &store, json) {
-                fail(json, "stats", &e, 1);
+                fail(json, "stats", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Scrub { store } => {
@@ -77,9 +77,11 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
 }
 
 /// The exit status of a failed `slicefs gc`: 3 for [`gc::IndexStepFailed`],
-/// 1 for every other error.
+/// else [`exit_code`] (75 for a busy store, 1 for every other error). The
+/// decision of Plan 71-12 (reversible): 3 wins over 75, because the
+/// store-index step has its own contract (the next gc tries it again).
 fn gc_exit_code(e: &(dyn std::error::Error + 'static)) -> i32 {
-    if e.downcast_ref::<gc::IndexStepFailed>().is_some() { 3 } else { 1 }
+    if e.downcast_ref::<gc::IndexStepFailed>().is_some() { 3 } else { exit_code(e, 1) }
 }
 
 /// `slicefs report <store>`; `config_status` is the state of the config load.
@@ -98,12 +100,14 @@ pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, c
     // Only the fact that a branch was given, never its name.
     let inputs = slicefs::report::Inputs { build: &build, probe: &probe, env: &env, branch_given: config.host.branch.is_some(), config_status: config_status.word(), clock: app.clock(), stats_limit: slicefs::report::STATS_LIMIT };
     if let Err(e) = slicefs::report::run_report(app, store, &inputs, json) {
-        fail(json, "report", &e, 1);
+        fail(json, "report", &e, exit_code(&e, 1));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::gc_exit_code;
 
     /// A failed store-index step gives 3; damage and every other error give 1.
@@ -118,5 +122,68 @@ mod tests {
         assert_eq!(gc_exit_code(&*damage), 1);
         let io: Box<dyn std::error::Error> = Box::new(std::io::Error::other("x"));
         assert_eq!(gc_exit_code(&*io), 1);
+    }
+
+    /// Owner answer Q2: `gc_exit_code` maps each kind of error on its own:
+    /// an index-step error gives 3, a busy error (a `MetaError::Busy` or a
+    /// busy error of the chunk store) gives 75, and each other error gives
+    /// code 1. No error is both kinds (an `IndexStepFailed` has no source).
+    /// The rule "3 wins over 75" of Plan 71-12 is made in the gc run itself
+    /// (`gc_with`), and the run-level test below checks it
+    /// (`gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step`).
+    #[test]
+    fn gc_exit_code_maps_an_index_step_error_and_a_busy_error() {
+        use slicefs_traits::metadata::MetaError;
+        let index: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed::default());
+        assert_eq!(gc_exit_code(&*index), 3);
+        let busy: Box<dyn std::error::Error> = Box::new(MetaError::busy(Some(Duration::from_secs(60)), None));
+        assert_eq!(gc_exit_code(&*busy), 75, "a busy gc with no index-step failure");
+        let store_busy: Box<dyn std::error::Error> = Box::new(chunk_store::test_busy_error(Duration::from_secs(60), true));
+        assert_eq!(gc_exit_code(&*store_busy), 75, "a busy error of the chunk store");
+        let text: Box<dyn std::error::Error> = "gc: the store is gone".into();
+        assert_eq!(gc_exit_code(&*text), 1);
+    }
+
+    /// A collector that ignores its step and gives the next scripted result
+    /// (a round or an error), then empty rounds.
+    struct Results(std::sync::Mutex<std::collections::VecDeque<storage_engine::Result<storage_engine::Collected>>>);
+
+    impl crate::collector::Collector for Results {
+        fn collect(&self, _step: &crate::collector::CollectStep<'_>, _opts: &storage_engine::CollectOptions) -> storage_engine::Result<storage_engine::Collected> {
+            self.0.lock().unwrap().pop_front().unwrap_or_else(|| Ok(storage_engine::Collected::default()))
+        }
+    }
+
+    /// The exit status of `slicefs gc` for the error that `gc_report` gives
+    /// on a new seeded store whose collector gives `rounds`. On a manual clock.
+    fn gc_exit_of(rounds: Vec<storage_engine::Result<storage_engine::Collected>>) -> i32 {
+        let clock = storage_engine::ManualClock::new();
+        let collector = std::sync::Arc::new(Results(std::sync::Mutex::new(rounds.into_iter().collect())));
+        let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).collector(collector).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        let store = dir.path().join("store");
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+        let poll = storage_engine::Tuning::default().poll;
+        let e = clock.drive(poll, Duration::from_secs(600), || crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default())).unwrap_err();
+        gc_exit_code(&*e)
+    }
+
+    /// Owner answer Q2 and the gc decision of Plan 71-12, through the real
+    /// gc run: a round that gives up on a busy store (the engine error
+    /// `Busy`) gives 75; the same busy round after a round that failed the
+    /// store-index step gives 3 (3 wins over 75); a round error that is not
+    /// busy gives 1.
+    #[test]
+    fn gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step() {
+        use storage_engine::{Collected, Error, IndexBuild};
+        let worked = Collected { packs: 1, ..Collected::default() };
+        let index_failed = Collected { packs: 1, index: IndexBuild::Failed, index_errors: 1, ..Collected::default() };
+        let busy = || Error::Busy(Duration::from_secs(60));
+        assert_eq!(gc_exit_of(vec![Ok(worked), Err(busy())]), 75, "a busy gc round");
+        assert_eq!(gc_exit_of(vec![Ok(index_failed), Err(busy())]), 3, "a busy gc round after a failed index step");
+        assert_eq!(gc_exit_of(vec![Ok(worked), Err(Error::Corrupt("a test pack".to_owned()))]), 1, "a failed gc round");
     }
 }

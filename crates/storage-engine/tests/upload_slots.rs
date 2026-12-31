@@ -10,12 +10,13 @@
 //! says so. Each test runs on a `ManualClock`; real time only bounds the
 //! events of other threads.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, PackName, SharedPacks, Space, StoreError, Values};
-use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotWait, Store, Tuning, Writer};
+use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotReservation, SlotWait, Store, Tuning, Writer};
 
 /// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -79,16 +80,19 @@ fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
 struct Spy {
     clock: Arc<ManualClock>,
     reads: Mutex<std::collections::HashMap<ThreadId, Vec<Duration>>>,
-    sliced: Mutex<std::collections::HashSet<ThreadId>>,
+    /// The slices of each thread so far.
+    sliced: Mutex<std::collections::HashMap<ThreadId, usize>>,
     /// When on, `slice` records the wait on the `ManualClock` and then gives
     /// `left` itself, as `SystemClock` does: one condvar wait blocks for the
     /// whole time that is left, unless a notify wakes it.
     whole: bool,
+    /// See [`Spy::bump_at`].
+    bump: Mutex<Option<(ThreadId, Duration, Arc<AtomicU64>)>>,
 }
 
 impl Spy {
     fn new(clock: Arc<ManualClock>, whole: bool) -> Arc<Spy> {
-        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default(), whole })
+        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default(), whole, bump: Mutex::new(None) })
     }
 
     /// The first time at or after `t` that `id` read, if there is one.
@@ -96,14 +100,47 @@ impl Spy {
         self.reads.lock().unwrap().get(&id)?.iter().copied().find(|r| *r >= t)
     }
 
+    /// The number of clock reads of `id` so far.
+    fn reads_of(&self, id: ThreadId) -> usize {
+        self.reads.lock().unwrap().get(&id).map_or(0, Vec::len)
+    }
+
     /// True when `id` has waited in slices.
     fn has_sliced(&self, id: ThreadId) -> bool {
-        self.sliced.lock().unwrap().contains(&id)
+        self.slices_of(id) > 0
+    }
+
+    /// The slices of `id` so far.
+    fn slices_of(&self, id: ThreadId) -> usize {
+        self.sliced.lock().unwrap().get(&id).copied().unwrap_or(0)
+    }
+
+    /// Arms the clock for the thread `id` and the time `at`: the first
+    /// `now()` of that thread at or after that time adds 1 to `progress`
+    /// before it reads the time (an upload of the store that ends between
+    /// the read of the count and the read of the clock of that turn, #853).
+    /// A read of that thread before that time does not use it up.
+    fn bump_at(&self, id: ThreadId, at: Duration, progress: Arc<AtomicU64>) {
+        *self.bump.lock().unwrap() = Some((id, at, progress));
+    }
+
+    /// True when the armed change of the count came (see `bump_at`).
+    fn bumped(&self) -> bool {
+        self.bump.lock().unwrap().is_none()
     }
 }
 
 impl Clock for Spy {
     fn now(&self) -> Duration {
+        let mut bump = self.bump.lock().unwrap();
+        if let Some((id, at, progress)) = &*bump
+            && *id == std::thread::current().id()
+            && self.clock.now() >= *at
+        {
+            progress.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *bump = None;
+        }
+        drop(bump);
         let t = self.clock.now();
         self.reads.lock().unwrap().entry(std::thread::current().id()).or_default().push(t);
         t
@@ -117,7 +154,7 @@ impl Clock for Spy {
         let got = self.clock.slice(left, s);
         // Mark only after the clock has the record of the wait: a test that
         // sees the mark moves the clock at once.
-        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        *self.sliced.lock().unwrap().entry(std::thread::current().id()).or_default() += 1;
         if self.whole { left } else { got }
     }
 
@@ -382,24 +419,24 @@ impl Values for Forge {
     }
 }
 
-/// The result of a put on its own thread, and the time of the clock when it
-/// returned.
-type Got = (Result<ObjectId, Error>, Duration);
+/// The result of a call on its own thread (a put gives an `ObjectId`, a
+/// flush gives `()`), and the time of the clock when it returned.
+type Got<T = ObjectId> = (Result<T, Error>, Duration);
 
-/// A put P that runs on its own thread.
-struct Pending {
-    rx: mpsc::Receiver<Got>,
+/// A call (a put P, or a flush F) that runs on its own thread.
+struct Pending<T = ObjectId> {
+    rx: mpsc::Receiver<Got<T>>,
     id: ThreadId,
 }
 
-impl Pending {
-    /// The result, if P has returned.
-    fn now(&self) -> Option<Got> {
+impl<T> Pending<T> {
+    /// The result, if the call has returned.
+    fn now(&self) -> Option<Got<T>> {
         self.rx.try_recv().ok()
     }
 
-    /// The result, when P returns within `EVENT` of real time.
-    fn wait(&self) -> Option<Got> {
+    /// The result, when the call returns within `EVENT` of real time.
+    fn wait(&self) -> Option<Got<T>> {
         // real time: watchdog: the bound of the result of the put on its own thread; a put that does not return fails the test
         self.rx.recv_timeout(EVENT).ok()
     }
@@ -660,7 +697,13 @@ fn stall(r: &mut Two, p: &Pending, data: &[u8], case: u32) {
         "case {case}: the put did not read the clock at the stall limit"
     );
     assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    // The #851 rule: the new put comes after the engine counted the ends of
+    // the two held uploads, not only after their writes ended in the
+    // backend. Since plan 71-18 a put in that gap starts in the state of the
+    // give-up of P and gives `Busy` at once (seen once on Linux).
+    let given_up = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
     r.gate.open();
+    until(&|| "the engine did not count the ends of the two held uploads".to_string(), || r.s.progress.load(std::sync::atomic::Ordering::Acquire) >= given_up + 2);
     let id = r.a.put(data).unwrap();
     assert_eq!(r.a.get(&id).unwrap(), data);
     r.reads_back(&[data.to_vec()], 0);
@@ -1275,42 +1318,50 @@ fn eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope() {
     hands_back(r, &noise(54, OBJECT), 3);
 }
 
-/// Deferred (Phase 71/73): `flush` keeps its wait with no limit. Writer A
-/// has two held uploads and an open pack; its flush waits for a slot while
-/// the clock goes to three stall limits with no progress. When the holds
-/// end, the flush gives Ok and each object reads back.
+/// Owner answer Q3 of Phase 71 (before, the Deferred rule: `flush` waited
+/// with no limit). Writer A has two held uploads and an open pack; its flush
+/// waits for a slot (row 1). While writer B ends an upload every 59 s for 10
+/// rounds (590 s), the flush waits on, past many stall limits. After the last
+/// round no upload ends, and the flush gives `Busy(LIMIT)` at exactly one
+/// stall limit after the last upload end. After the holds end, each object
+/// reads back.
 #[test]
-fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
-    let _dog = watchdog("eng01_a_flush_waits_past_the_stall_limit_for_its_uploads", DOG);
+fn eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall() {
+    let _dog = watchdog("eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall", DOG);
     let mut r = Two::case1();
     r.fill_a();
-    let (tx, rx) = mpsc::channel();
-    let (a, manual) = (r.a.clone(), r.manual.clone());
     assert_eq!(r.a.slot_waits(), 0);
-    let flusher = std::thread::Builder::new()
-        .name("flush".to_string())
-        .spawn(move || {
-            let got = a.flush();
-            tx.send((got, manual.now())).ok();
-        })
-        .unwrap();
-    // The flush is at its wait for a slot before the clock moves.
+    let f = r.flush_a();
+    // The flush is at its wait for a slot, on the clock, before the clock
+    // moves.
     until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
-    // Three stall limits pass from the start, and from the first read of the
-    // clock by the flush if it reads it (its wait reads no clock, but a wait
-    // on the stall turn does, and maybe late).
-    let (fid, start) = (flusher.thread().id(), r.manual.now());
-    while r.manual.now() < r.spy.first_read_from(fid, start).unwrap_or(start) + 3 * LIMIT {
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    let script = r.rounds_b(start);
+    for k in 1..=ROUNDS {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = f.now() {
+            panic!("the flush gave {got:?} at {at:?} (round {k}) while writer B ended an upload every {ROUND:?}");
+        }
+    }
+    script.join().expect("the rounds of writer B");
+    // A clock read of the flush after the last round: the turn of that read
+    // has the count of the last upload end in its snapshot (#853), so the
+    // stall counts from the time of the last round.
+    let last = r.manual.now();
+    let reads = r.spy.reads_of(f.id);
+    let read_after = soon(|| r.spy.reads_of(f.id) > reads);
+    for _ in 0..(LIMIT + STEP).as_secs() {
         r.manual.advance(STEP);
     }
-    if let Ok((got, at)) = rx.try_recv() {
-        panic!("the flush gave {got:?} at {at:?}: it must wait for its uploads with no limit");
-    }
-    r.gate.open();
-    // real time: watchdog: the bound of the result of the flush on its own thread; a flush that does not return fails the test
-    let (got, at) = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
-    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
-    flusher.join().unwrap();
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy at the stall limit after the last upload end: the flush wait has no limit");
+    };
+    assert!(sliced, "the flush did not wait on the clock before the clock moved");
+    assert!(read_after, "the flush did not read the clock after the last round");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == LIMIT), "the flush gave {got:?} at {at:?}; it must give Busy({LIMIT:?}) one stall limit after the last upload end");
+    assert_eq!(r.spy.first_read_from(f.id, last + LIMIT), Some(last + LIMIT), "the flush did not read the clock at the stall limit");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
     r.reads_back(&[], 0);
 }
 
@@ -1438,4 +1489,955 @@ fn eng02_wait_slot_event_returns_at_once_after_an_event_since_seen() {
     assert_eq!(r.manual.now(), t, "the clock moved");
     waiter.join().unwrap();
     r.reads_back(&[], 0);
+}
+
+// ── Owner answer Q3 of Phase 71: the waits of `flush` end at the stall ───────
+
+/// Waits (real time, at most 5 s) until `cond` is true, and gives false at
+/// the bound. A test uses it as a soft gate before it moves the clock: a
+/// wait with no clock never slices, and the test then fails at its result
+/// with the reason of the missing rule, not here.
+fn soon(mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        // real time: event poll: a wait of a flush on the clock; false at the bound, and the test then fails at its result
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl Two {
+    /// Row 2 of the flush waits: `n` helper threads (at most 2) each put one
+    /// object on writer A and flush. Each flush seals the open pack and
+    /// uploads it on its helper thread, where the upload holds. After it the
+    /// open packs of writer A are empty: a flush of writer A seals nothing,
+    /// makes no slot wait and no upload of its own, and waits only in its
+    /// final loop for the packs of the helpers.
+    fn seal_a(&mut self, n: usize) {
+        self.gate.hold_next(n);
+        for k in 1..=n {
+            let d = noise(200 + k as u64, OBJECT);
+            let (a, put) = (self.a.clone(), d.clone());
+            let h = std::thread::Builder::new()
+                .name(format!("sealed-{k}"))
+                .spawn(move || {
+                    let got = a.put(&put);
+                    let flushed = a.flush().map(|()| storage_engine::object_id(&put));
+                    vec![got, flushed]
+                })
+                .unwrap();
+            self.fillers.push(h);
+            self.gate.wait_held(k);
+            self.filled.push(d);
+        }
+    }
+
+    /// Starts F: a flush of writer A on its own thread.
+    fn flush_a(&self) -> Pending<()> {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual) = (self.a.clone(), self.manual.clone());
+        let h = std::thread::Builder::new()
+            .name("flush".to_string())
+            .spawn(move || {
+                let got = a.flush();
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// True when the thread `id` waits on the clock within 5 s of real time
+    /// (see `soon`).
+    fn waits_on_clock(&self, id: ThreadId) -> bool {
+        soon(|| self.spy.has_sliced(id))
+    }
+}
+
+/// F gives `Busy(LIMIT)` at exactly the stall limit with no progress: the
+/// clock moves in steps of 1 s from `start` to `start + LIMIT + 1 s`. F read
+/// the clock at the limit, and the stall counts once on `busy.slot_wait`.
+/// `sliced` is the result of the gate before the first step.
+fn flush_stall(r: &Two, f: &Pending<()>, sliced: bool, start: Duration) {
+    for _ in 0..(LIMIT + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy at the stall limit: the flush wait has no limit");
+    };
+    assert!(sliced, "the flush did not wait on the clock before the clock moved");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == LIMIT), "the flush gave {got:?} at {at:?}; it must give Busy({LIMIT:?}) at the stall limit");
+    assert_eq!(r.spy.first_read_from(f.id, start + LIMIT), Some(start + LIMIT), "the flush did not read the clock at the stall limit");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+}
+
+/// Q3, row 2: the wait of `flush` for the packs sealed before the call. Two
+/// helper threads hold both slots with the uploads of their own flushes, and
+/// the open packs of writer A are empty. F makes no slot wait; with no
+/// upload end it gives `Busy(LIMIT)` at exactly the stall limit. After the
+/// holds end, each object reads back.
+#[test]
+fn flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case1();
+    r.seal_a(2);
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    flush_stall(&r, &f, sliced, start);
+    assert_eq!(r.a.slot_waits(), waits, "the flush made a slot wait: the test must reach the wait for the sealed packs");
+    r.reads_back(&[], 0);
+}
+
+/// Q3, a guard: the flush of row 2 waits while writer B ends an upload every
+/// 59 s for 10 rounds (590 s). F gives no `Busy`; when the holds end, it
+/// gives Ok, and each object reads back.
+#[test]
+fn flush_waits_through_ten_rounds_of_store_progress() {
+    let _dog = watchdog("flush_waits_through_ten_rounds_of_store_progress", DOG);
+    let mut r = Two::case1();
+    r.seal_a(2);
+    let f = r.flush_a();
+    // The base waits off the clock: there is no slice to wait for.
+    r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    let script = r.rounds_b(start);
+    for k in 1..=ROUNDS {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = f.now() {
+            panic!("the flush gave {got:?} at {at:?} (round {k}) while writer B ended an upload every {ROUND:?}");
+        }
+    }
+    script.join().expect("the rounds of writer B");
+    r.gate.open();
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush did not return after the held uploads ended");
+    };
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?} while writer B ended an upload every {ROUND:?}"));
+    assert!(at >= start + ROUND * ROUNDS, "the flush returned at {at:?}, before the last round");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
+    r.reads_back(&[], 0);
+}
+
+/// Q3, row 1: the wait of `flush` for a slot of a pack of many objects. Both
+/// slots hold uploads of the helper threads, and the open pack of writer A
+/// has an object, so the flush must seal it and finds no slot. With no
+/// upload end, F gives `Busy(LIMIT)` at exactly the stall limit, from its
+/// slot wait.
+#[test]
+fn flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() > waits);
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    flush_stall(&r, &f, sliced, start);
+    assert!(r.a.slot_waits() > waits, "the flush made no slot wait: the test must reach the slot wait of flush");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-15, a guard of the 71-14 hypothesis (it holds today): each flush
+/// wait counts its stall from its own first turn (its own snapshot of the
+/// progress count and the clock), not from an older time. The store makes
+/// no progress, and the clock moves two stall limits before the flush
+/// starts. Then F waits: row 1 (`slot`, the slot wait of `flush`) or row 2
+/// (the wait for the packs sealed before the call). F must give
+/// `Busy(LIMIT)` exactly one stall limit after its own start, not at once.
+fn a_flush_counts_its_stall_from_its_own_start(slot: bool) {
+    let mut r = Two::case1();
+    match slot {
+        true => r.fill_a(),
+        false => r.seal_a(2),
+    }
+    for _ in 0..(2 * LIMIT).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    if slot {
+        until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() > waits);
+    }
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    flush_stall(&r, &f, sliced, start);
+    r.reads_back(&[], 0);
+}
+
+/// See [`a_flush_counts_its_stall_from_its_own_start`]: row 1, the slot
+/// wait of `flush`.
+#[test]
+fn a_flush_slot_wait_counts_its_stall_from_its_own_start() {
+    let _dog = watchdog("a_flush_slot_wait_counts_its_stall_from_its_own_start", DOG);
+    a_flush_counts_its_stall_from_its_own_start(true);
+}
+
+/// See [`a_flush_counts_its_stall_from_its_own_start`]: row 2, the wait for
+/// the packs sealed before the call.
+#[test]
+fn a_flush_upload_wait_counts_its_stall_from_its_own_start() {
+    let _dog = watchdog("a_flush_upload_wait_counts_its_stall_from_its_own_start", DOG);
+    a_flush_counts_its_stall_from_its_own_start(false);
+}
+
+/// Q3: a lost lease ends a waiting flush with `LeaseLost` (before, the flush
+/// waited again). F waits for a slot (row 1). Another writer takes branch
+/// "a" by force, and the renewal of writer A finds the lost lease. The rig
+/// is the one of the notify tests: with no notify the slice lasts an hour.
+/// F ends within the event bound, with no move of the clock.
+#[test]
+fn flush_a_lost_lease_ends_the_waiting_flush() {
+    let _dog = watchdog("flush_a_lost_lease_ends_the_waiting_flush", DOG);
+    let mut r = notify_rig();
+    r.fill_a();
+    let f = r.flush_a();
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
+    r.waits_on_clock(f.id);
+    let t = r.manual.now();
+    let other = take_a(&r);
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    let Some((got, at)) = f.wait() else {
+        panic!("the waiting flush did not end at the lost lease");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the flush gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+/// Q3, a guard: an upload end wakes the flush that waits for the pack that a
+/// helper thread sealed (row 2), with no move of the clock. The rig is the
+/// one of the notify tests, so only the notify of the upload end can end the
+/// wait in time. F gives Ok, and the object reads back.
+#[test]
+fn flush_wakes_at_an_upload_end_with_no_clock_move() {
+    let _dog = watchdog("flush_wakes_at_an_upload_end_with_no_clock_move", DOG);
+    let mut r = notify_rig();
+    r.seal_a(1);
+    let f = r.flush_a();
+    assert!(r.waits_on_clock(f.id), "the flush does not wait on the clock");
+    let t = r.manual.now();
+    r.gate.release_one();
+    let Some((got, at)) = f.wait() else {
+        panic!("the waiting flush did not end at the upload end");
+    };
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.reads_back(&[], 0);
+}
+
+/// Q3, a guard: an upload failure wakes the flush that waits for the pack
+/// (row 2). The flush takes the failed pack and uploads it again on its own
+/// thread (no hold is armed then), with no move of the clock, and gives Ok.
+/// The helper flush whose upload failed gives the error.
+#[test]
+fn flush_ends_at_an_upload_failure_and_uploads_the_pack_again() {
+    let _dog = watchdog("flush_ends_at_an_upload_failure_and_uploads_the_pack_again", DOG);
+    let mut r = notify_rig();
+    r.seal_a(1);
+    let f = r.flush_a();
+    assert!(r.waits_on_clock(f.id), "the flush does not wait on the clock");
+    let t = r.manual.now();
+    let before = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    r.gate.fail_one();
+    let Some((got, at)) = f.wait() else {
+        panic!("the waiting flush did not end at the upload failure");
+    };
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    let after = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    // The failed upload and the upload again of its pack.
+    assert!(after >= before + 2, "progress went from {before} to {after}");
+    r.reads_back(&[], 1);
+}
+
+/// #853 for the flush wait: each turn reads the progress count and the
+/// clock as one snapshot. F waits for the packs that the helper threads
+/// sealed (row 2). In the turn at its stall deadline, an upload of the store
+/// ends between its read of the count and its read of the clock (the clock
+/// of the test adds 1 to the count inside that `now()`). The change came
+/// before the time that the turn reads, so F must wait on, and give
+/// `Busy(LIMIT)` one stall limit after that change. With two plain reads the
+/// turn pairs the old count with the new time: a false `Busy` at the first
+/// deadline.
+#[test]
+fn flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock() {
+    let _dog = watchdog("flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock", DOG);
+    let mut r = Two::case1();
+    r.seal_a(2);
+    let f = r.flush_a();
+    assert!(r.waits_on_clock(f.id), "the flush does not wait on the clock");
+    let start = r.manual.now();
+    r.spy.bump_at(f.id, start + LIMIT, r.s.progress.clone());
+    r.manual.advance(LIMIT);
+    assert!(r.spy.bumped(), "the upload end in the turn at the deadline did not come: the test did not run the case");
+    // The turn at the deadline has read the clock. It returns (a false
+    // `Busy`) or waits again (one more slice).
+    let slices = r.spy.slices_of(f.id);
+    let mut early = None;
+    let waits_on = soon(|| {
+        if early.is_none() {
+            early = f.now();
+        }
+        early.is_some() || r.spy.slices_of(f.id) > slices
+    });
+    if let Some((got, at)) = early {
+        panic!("the flush gave {got:?} at {at:?}: at its stall deadline it missed the upload end that came before the time it read");
+    }
+    assert!(waits_on, "the flush did not return and did not wait again after its stall deadline");
+    for _ in 0..(LIMIT + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy one stall limit after the upload end");
+    };
+    assert!(matches!(got, Err(Error::Busy(d)) if d == LIMIT), "the flush gave {got:?} at {at:?}; it must give Busy({LIMIT:?})");
+    assert_eq!(r.spy.first_read_from(f.id, start + 2 * LIMIT), Some(start + 2 * LIMIT), "the flush did not read the clock one stall limit after the upload end");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    r.reads_back(&[], 0);
+}
+
+// ── Plan 71-16 (review WR-01 of Phase 71): the slot reservation ─────────────
+
+/// Runs `f` on a new thread in the owner scope of `res`, with the hand-back
+/// `hand` (as the cut of a `root commit`: zero), and gives the result
+/// within `EVENT` of real time (`None`: the call did not return).
+fn as_owner<T: Send + 'static>(res: &Arc<SlotReservation>, hand: Option<Duration>, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    let res = Arc::clone(res);
+    std::thread::Builder::new()
+        .name("the owner".to_string())
+        .spawn(move || {
+            let got = {
+                let _hand = HandBack::enter(hand);
+                let _own = res.enter();
+                f()
+            };
+            // The handle of this thread goes before the result: a drop of
+            // the reservation by the test after the result is then the last
+            // drop.
+            drop(res);
+            tx.send(got).ok();
+        })
+        .unwrap();
+    // real time: watchdog: the bound of the result of the owner call on its own thread
+    rx.recv_timeout(EVENT).ok()
+}
+
+/// Case 1 with both slots of writer A held, and a put of the owner of `res`
+/// that hands back at once: it registers the reservation. Then one held
+/// upload ends, so one slot is free.
+fn reserved_with_one_free_slot(r: &mut Two, res: &Arc<SlotReservation>) {
+    r.fill_a();
+    let a = r.a.clone();
+    let got = as_owner(res, Some(Duration::ZERO), move || a.put(&noise(500, OBJECT))).expect("the put of the owner returns at its hand-back");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == Duration::ZERO), "the put of the owner gave {got:?}: it must hand back at once");
+    assert!(r.a.slot_reserved(false), "the hand-back of the owner did not register the reservation");
+    release_one_freed(r);
+}
+
+/// One held upload of writer A ends, and its slot is free: the turnstile
+/// says that the backend write ended, but the writer frees the slot (and
+/// counts the event) after that, on the thread of the upload. So the call
+/// waits for the event of writer A (a real-time event poll). Before, a try
+/// right after `release_one` could still find the slot taken (#71-16, a
+/// flake of res03 in the suites).
+fn release_one_freed(r: &Two) {
+    let events = r.a.slot_events();
+    r.gate.release_one();
+    until(&|| "the upload end of writer A did not free its slot".to_string(), || r.a.slot_events() > events);
+}
+
+/// The next free slot is kept for the owner: after one held upload ends, a
+/// put that is not the owner finds no slot (`try_put`: `NoSlot`, nothing
+/// changes), and a put of the owner gets the slot at once (no wait). The
+/// release ends the reservation.
+#[test]
+fn res01_the_next_free_slot_goes_to_the_owner_of_the_reservation() {
+    let _dog = watchdog("res01_the_next_free_slot_goes_to_the_owner_of_the_reservation", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let other = noise(501, OBJECT);
+    assert_eq!(r.a.try_put(&other).unwrap(), Put::NoSlot { large: false }, "a put that is not the owner took the kept slot");
+    let (a, mine) = (r.a.clone(), noise(502, OBJECT));
+    let waits = r.a.slot_waits();
+    let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&mine)).expect("the put of the owner returns");
+    assert!(got.is_ok(), "the put of the owner gave {got:?}: the kept slot is for it");
+    assert_eq!(r.a.slot_waits(), waits, "the put of the owner waited for a slot");
+    res.release();
+    assert!(!r.a.slot_reserved(false), "the release did not end the reservation");
+    r.reads_back(&[noise(502, OBJECT)], 0);
+}
+
+/// The drop of the reservation (every end of a retry) gives the kept slot
+/// back: a put that waits for it wakes at once by the notify (the rig of
+/// the notify tests: each slice lasts until a wake, up to one hour, and the
+/// clock does not move), and stores. No slot leaks.
+#[test]
+fn res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back() {
+    let _dog = watchdog("res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back", DOG);
+    let mut r = notify_rig();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let data = noise(503, OBJECT);
+    let (waits, t0) = (r.a.slot_waits(), r.manual.now());
+    let p = r.put_a(&data);
+    until(&|| "the put does not wait for the kept slot".to_string(), || r.a.slot_waits() > waits && r.spy.has_sliced(p.id));
+    assert!(p.now().is_none(), "the put that is not the owner did not wait for the kept slot");
+    drop(res);
+    let Some((got, at)) = p.wait() else {
+        panic!("the put did not wake at the drop of the reservation: the kept slot leaked, or the drop did not wake it");
+    };
+    assert!(got.is_ok(), "the put gave {got:?} at {at:?}");
+    assert_eq!(at, t0, "the clock moved: the put woke at a slice, not by the notify");
+    assert!(!r.a.slot_reserved(false), "the drop did not end the reservation");
+    r.reads_back(&[data], 0);
+}
+
+/// No writer starvation: with two slots, a reservation keeps one slot only.
+/// When the held uploads end, a put that is not the owner stores at once
+/// (it seals a pack into the other slot) while the reservation is in place.
+#[test]
+fn res03_with_two_slots_other_puts_still_store_while_a_reservation_waits() {
+    let _dog = watchdog("res03_with_two_slots_other_puts_still_store_while_a_reservation_waits", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    release_one_freed(&r);
+    let data = noise(504, OBJECT);
+    let progress = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    assert!(matches!(r.a.try_put(&data).unwrap(), Put::Stored(_)), "a put that is not the owner found no slot: the reservation keeps more than one slot");
+    assert!(r.a.slot_reserved(false), "the reservation ended: the test did not run the case");
+    r.a.flush().unwrap();
+    assert!(r.s.progress.load(std::sync::atomic::Ordering::Acquire) > progress, "the put of the other writer uploaded no pack");
+    drop(res);
+    r.reads_back(&[data], 0);
+}
+
+/// The close of the front ends the reservation (its owner gets `Stopped`
+/// as each other put does), with a wake of the slot waiters.
+#[test]
+fn res04_the_close_flag_ends_the_reservation() {
+    let _dog = watchdog("res04_the_close_flag_ends_the_reservation", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let events = r.a.slot_events();
+    r.a.set_closing(true);
+    assert!(!r.a.slot_reserved(false), "the close did not end the reservation");
+    assert!(r.a.slot_events() > events, "the close did not count an event");
+    r.a.set_closing(false);
+    drop(res);
+    r.reads_back(&[], 0);
+}
+
+/// A flush of a thread that is not the owner does not take the kept slot:
+/// it waits for a slot (one more slot wait) while the reservation is in
+/// place. The flush of the owner takes it at once: with one slot, an owner
+/// whose own sync could not use the kept slot would wait for itself.
+#[test]
+fn res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner() {
+    let _dog = watchdog("res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    until(&|| "the flush that is not the owner does not wait for a slot".to_string(), || r.a.slot_waits() > waits);
+    assert!(f.now().is_none(), "the flush that is not the owner returned");
+    r.gate.open();
+    let Some((got, _)) = f.wait() else { panic!("the flush did not return after the holds ended") };
+    assert!(got.is_ok(), "the flush gave {got:?}");
+    drop(res);
+
+    // One slot: the owner flush uses the slot that its reservation keeps.
+    let mut one = Two::new(Tuning { pack_objects: 1, seals_in_flight: 1, ..Tuning::default() });
+    one.gate.hold_next(1);
+    let filled: Vec<Vec<u8>> = (1..=2).map(|n| noise(600 + n, OBJECT)).collect();
+    one.fillers.push(one.spawn_puts("held-1", filled.clone()));
+    one.gate.wait_held(1);
+    one.filled = filled;
+    let res = Arc::new(SlotReservation::new());
+    let a = one.a.clone();
+    let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&noise(610, OBJECT))).expect("the put of the owner returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the put of the owner gave {got:?}");
+    assert!(one.a.slot_reserved(false), "no reservation: the test did not run the case");
+    release_one_freed(&one);
+    let (a, waits) = (one.a.clone(), one.a.slot_waits());
+    let got = as_owner(&res, None, move || a.flush()).expect("the flush of the owner did not return: it waited for its own reservation");
+    assert!(got.is_ok(), "the flush of the owner gave {got:?}");
+    assert_eq!(one.a.slot_waits(), waits, "the flush of the owner waited for a slot");
+    drop(res);
+    one.reads_back(&[], 0);
+}
+
+/// One reservation of a kind for each writer: a second owner whose put
+/// hands back does not register. It is not the owner of the kept slot, so
+/// it finds no slot; after the drop of the first reservation its next
+/// hand-back registers its own.
+#[test]
+fn res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot() {
+    let _dog = watchdog("res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot", DOG);
+    let mut r = Two::case1();
+    let first = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &first);
+    let second = Arc::new(SlotReservation::new());
+    let a = r.a.clone();
+    let got = as_owner(&second, Some(Duration::ZERO), move || a.put(&noise(700, OBJECT))).expect("the put of the second owner returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the second owner got {got:?}: the kept slot is for the first owner");
+    let (a, mine) = (r.a.clone(), noise(701, OBJECT));
+    let got = as_owner(&first, Some(Duration::ZERO), move || a.put(&mine)).expect("the put of the first owner returns");
+    assert!(got.is_ok(), "the first owner gave {got:?}: the hand-back of the second owner took its reservation");
+    drop(first);
+    assert!(!r.a.slot_reserved(false), "the drop of the first reservation did not end it");
+    r.gate.release_one();
+    // Both slots are free: fill one, then the hand-back of the second owner
+    // on a full writer registers its own reservation.
+    r.gate.hold_next(2);
+    let held: Vec<Vec<u8>> = (1..=2).map(|n| noise(710 + n, OBJECT)).collect();
+    r.fillers.push(r.spawn_puts("held-3", held.clone()));
+    r.gate.wait_held(1);
+    r.fillers.push(r.spawn_puts("held-4", vec![noise(713, OBJECT)]));
+    r.gate.wait_held(2);
+    let a = r.a.clone();
+    let got = as_owner(&second, Some(Duration::ZERO), move || a.put(&noise(714, OBJECT))).expect("the put of the second owner returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the put of the second owner gave {got:?}");
+    assert!(r.a.slot_reserved(false), "the second owner did not register after the first one ended");
+    drop(second);
+    r.filled.extend(held);
+    r.filled.push(noise(713, OBJECT));
+    r.reads_back(&[noise(701, OBJECT)], 0);
+}
+
+/// One writer for each reservation: a reservation that writer A keeps does
+/// not register in writer B when a put of the owner on B hands back.
+#[test]
+fn res07_a_reservation_kept_by_one_writer_does_not_register_in_another() {
+    let _dog = watchdog("res07_a_reservation_kept_by_one_writer_does_not_register_in_another", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    // Fill both slots of writer B with held uploads (one upload of writer A
+    // is still held).
+    r.gate.hold_next(2);
+    let mut fill_b = Vec::new();
+    for (k, data) in [vec![noise(801, OBJECT), noise(802, OBJECT)], vec![noise(803, OBJECT)]].into_iter().enumerate() {
+        let b = r.b.clone();
+        fill_b.push(std::thread::Builder::new().name(format!("b-held-{k}")).spawn(move || data.iter().map(|d| b.put(d)).collect::<Vec<_>>()).unwrap());
+        r.gate.wait_held(k + 2);
+    }
+    r.gate.wait_held(3);
+    let b = r.b.clone();
+    let got = as_owner(&res, Some(Duration::ZERO), move || b.put(&noise(804, OBJECT))).expect("the put of the owner on writer B returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the put of the owner on writer B gave {got:?}");
+    assert!(r.a.slot_reserved(false), "writer A lost the reservation");
+    assert!(!r.b.slot_reserved(false), "writer B registered a reservation that writer A keeps");
+    drop(res);
+    r.gate.open();
+    for h in fill_b {
+        assert!(h.join().unwrap().iter().all(Result::is_ok), "a put of writer B failed");
+    }
+    r.reads_back(&[], 0);
+}
+
+/// The kind of the reservation comes from the put that handed back: a large
+/// put (case 2: the large slots, held by the upload threads) registers a
+/// reservation of the large slots only. When a large upload ends, the
+/// owner gets the freed large slot.
+#[test]
+fn res08_a_large_put_of_the_owner_reserves_a_large_slot() {
+    let _dog = watchdog("res08_a_large_put_of_the_owner_reserves_a_large_slot", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let res = Arc::new(SlotReservation::new());
+    let a = r.a.clone();
+    let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&noise(900, LARGE))).expect("the large put of the owner returns");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == Duration::ZERO), "the large put of the owner gave {got:?}");
+    assert!(r.a.slot_reserved(true), "no reservation of the large slots");
+    assert!(!r.a.slot_reserved(false), "a large put reserved a slot of the packs of many objects");
+    r.gate.release_one();
+    // The owner waits (no hand-back) until the upload thread frees its
+    // large slot: the event wakes it, and the clock does not move.
+    let (a, mine) = (r.a.clone(), noise(902, LARGE));
+    let got = as_owner(&res, None, move || a.put(&mine)).expect("the large put of the owner did not get the freed large slot");
+    assert!(got.is_ok(), "the large put of the owner gave {got:?}: the kept large slot is for it");
+    drop(res);
+    r.reads_back(&[noise(902, LARGE)], 0);
+}
+
+// ── Plan 71-18: a later wait after a give-up of the store ends at once ──────
+
+impl Two {
+    /// Runs `call` on writer A on its own thread named `name`.
+    fn call_a<T: Send + 'static>(&self, name: &str, call: impl FnOnce(&Writer) -> Result<T, Error> + Send + 'static) -> Pending<T> {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual) = (self.a.clone(), self.manual.clone());
+        let h = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let got = call(&a);
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// The result of `p`, which must end with no wait on the clock: it fails
+    /// the test as soon as `p` waits in a slice of the clock (it does not end
+    /// at once), or when no result comes within `EVENT` of real time.
+    fn at_once<T>(&self, p: &Pending<T>, what: &str) -> Got<T> {
+        let start = Instant::now();
+        loop {
+            if let Some(got) = p.now() {
+                return got;
+            }
+            assert!(!self.spy.has_sliced(p.id), "{what} waits on the clock: it does not end at once");
+            // real time: event-wait: the bound of the result of the call on its own thread
+            assert!(start.elapsed() < EVENT, "{what} gave no result");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Waits (real time) until `p` waits on the clock.
+    fn on_clock<T>(&self, p: &Pending<T>, what: &str) {
+        until(&|| format!("{what} does not wait on the clock"), || self.spy.has_sliced(p.id));
+    }
+
+    /// Writer B puts one object and flushes: its pack passes the turnstile
+    /// (no hold is armed), so `Store::progress` moves.
+    fn end_one_upload_of_b(&self, n: u64) {
+        let before = self.s.progress.load(std::sync::atomic::Ordering::Acquire);
+        self.b.put(&noise(n, OBJECT)).unwrap();
+        self.b.flush().unwrap();
+        assert!(self.s.progress.load(std::sync::atomic::Ordering::Acquire) > before, "writer B ended no upload");
+    }
+}
+
+/// The busy result of a stall: `Busy(LIMIT)`.
+fn stalled<T: std::fmt::Debug>(got: &Result<T, Error>) -> bool {
+    matches!(got, Err(Error::Busy(d)) if *d == LIMIT)
+}
+
+/// Plan 71-18 (owner decision): a put P of writer A gives up at the stall
+/// limit with no store progress. Then a new put and a flush of writer A end
+/// with `Busy(slot_stall)` at once, with no move of the clock: the store
+/// made no progress since the give-up. Each at-once end counts once on
+/// `busy.slot_wait` and is no hand-back. After one upload end of writer B (on
+/// the same store), a new put waits the whole stall limit again.
+#[test]
+fn gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends() {
+    let _dog = watchdog("gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(60, OBJECT));
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    assert!(p.now().is_none(), "P ended before the stall limit");
+    r.manual.advance(STEP);
+    let (got, at) = p.wait().expect("P did not end at the stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "P gave {got:?} at {at:?}");
+    let gave_up = r.manual.now();
+
+    let (got, at) = r.at_once(&r.put_a(&noise(61, OBJECT)), "a put after the give-up");
+    assert!(stalled(&got), "a put after the give-up gave {got:?}");
+    assert_eq!(at, gave_up, "a put after the give-up ended at {at:?}, not at once");
+    let (got, at) = r.at_once(&r.call_a("flush", |a| a.flush()), "a flush after the give-up");
+    assert!(stalled(&got), "a flush after the give-up gave {got:?}");
+    assert_eq!(at, gave_up, "a flush after the give-up ended at {at:?}, not at once");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 3, ..BusySnapshot::default() }, "each busy end counts once on slot_wait");
+    assert_eq!(r.a.slot_yields(), 0, "an at-once end is no hand-back");
+
+    // One upload end of the store: a new wait gets the whole stall limit.
+    r.end_one_upload_of_b(62);
+    let p3 = r.put_a(&noise(63, OBJECT));
+    r.on_clock(&p3, "a put after the upload end");
+    let start3 = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    if let Some((got, at)) = p3.now() {
+        panic!("a put after the upload end gave {got:?} at {at:?}, before its own stall limit");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = p3.wait().expect("the put after the upload end did not end at its stall limit");
+    assert!(stalled(&got) && at == start3 + LIMIT, "the put after the upload end gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: a wait that started before the give-up of another wait keeps
+/// its own stall limit from its own start (the rule of 71-03 for it). P1
+/// waits from 0 s, P2 from 3 s; P1 gives up at 60 s, P2 runs a turn right
+/// after that, and gives up at 63 s.
+#[test]
+fn gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall() {
+    let _dog = watchdog("gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p1 = r.put_a(&noise(70, OBJECT));
+    r.wait_turn(&p1, true);
+    let start = r.manual.now();
+    r.manual.advance(Duration::from_secs(3));
+    let p2 = r.put_a(&noise(71, OBJECT));
+    r.on_clock(&p2, "P2");
+    r.manual.advance(LIMIT - Duration::from_secs(3));
+    let (got, at) = p1.wait().expect("P1 did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "P1 gave {got:?} at {at:?}");
+    // A slot event with no progress (the close flag is set to off again):
+    // P2 runs a turn after the give-up, and it keeps its own stall there.
+    let turns = r.spy.slices_of(p2.id);
+    r.a.set_closing(false);
+    until(&|| "P2 ran no turn after the slot event".to_string(), || r.spy.slices_of(p2.id) > turns || p2.now().is_some());
+    r.manual.advance(Duration::from_secs(2));
+    if let Some((got, at)) = p2.now() {
+        panic!("P2 gave {got:?} at {at:?}, before its own stall limit (it started before the give-up)");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = p2.wait().expect("P2 did not end at its stall limit");
+    assert!(stalled(&got) && at == start + Duration::from_secs(3) + LIMIT, "P2 gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: the hand-back of a caller with a park is no give-up of the
+/// store (it comes on a store that makes progress too). After P hands back
+/// at 5 s, a put with no hand-back waits its whole stall limit.
+#[test]
+fn gu03_a_hand_back_is_no_give_up() {
+    let _dog = watchdog("gu03_a_hand_back_is_no_give_up", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let five = Duration::from_secs(5);
+    let p = r.put_a_in(&noise(80, OBJECT), &[Some(five)]);
+    r.wait_turn(&p, true);
+    r.manual.advance(five);
+    let (got, _) = p.wait().expect("P did not hand back");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == five), "P gave {got:?}");
+    let p2 = r.put_a(&noise(81, OBJECT));
+    r.on_clock(&p2, "a put after the hand-back");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    if let Some((got, at)) = p2.now() {
+        panic!("a put after a hand-back gave {got:?} at {at:?}, before its stall limit");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = p2.wait().expect("the put did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the put gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: a wait that starts in the state still uploads again a pack of
+/// its writer whose upload failed: that upload is progress. Writer A has a
+/// failed pack in a slot; writer B (on the same store) gives up at its
+/// stall limit; then a put of writer A takes the failed pack, uploads it and
+/// stores its own object, with no move of the clock.
+#[test]
+fn gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again() {
+    let _dog = watchdog("gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    // The #851 rule: the failed pack is in a slot when the engine counted
+    // its end (in the same hold it marks the pack for an upload again), not
+    // when its write ended in the backend.
+    let before = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    r.gate.fail_one();
+    until(&|| "the engine did not count the failed upload".to_string(), || r.s.progress.load(std::sync::atomic::Ordering::Acquire) > before);
+    // Both slots of writer B wait in held uploads, as `fill_a` does it for A.
+    r.gate.hold_next(2);
+    let spawn_b = |name: &str, data: Vec<Vec<u8>>| {
+        let b = r.b.clone();
+        std::thread::Builder::new().name(name.to_string()).spawn(move || data.iter().map(|d| b.put(d)).collect::<Vec<_>>()).unwrap()
+    };
+    let b_data: Vec<Vec<u8>> = (91..=93).map(|n| noise(n, OBJECT)).collect();
+    let b1 = spawn_b("held-b1", b_data[..2].to_vec());
+    r.gate.wait_held(2);
+    let b2 = spawn_b("held-b2", b_data[2..].to_vec());
+    r.gate.wait_held(3);
+    let (tx, rx) = mpsc::channel();
+    let (b, manual) = (r.b.clone(), r.manual.clone());
+    let pb = std::thread::Builder::new()
+        .name("pb".to_string())
+        .spawn(move || {
+            let got = b.put(&noise(94, OBJECT));
+            tx.send((got, manual.now())).ok();
+        })
+        .unwrap();
+    let pb = Pending { rx, id: pb.thread().id() };
+    r.on_clock(&pb, "the put of writer B");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT);
+    let (got, at) = pb.wait().expect("the put of writer B did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the put of writer B gave {got:?} at {at:?}");
+
+    let data = noise(95, OBJECT);
+    let put = data.clone();
+    let (got, at) = r.at_once(&r.call_a("p", move |a| a.put(&put)), "the put of writer A");
+    let id = got.unwrap_or_else(|e| panic!("the put of writer A gave {e:?} at {at:?}: it did not upload the failed pack again"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.gate.open();
+    for h in [b1, b2] {
+        for got in h.join().unwrap() {
+            got.unwrap();
+        }
+    }
+    r.reads_back(&[data], 1);
+}
+
+/// Plan 71-18: a flush wait that gives up at its stall limit is a give-up of
+/// the store too. Writer A has two sealed packs in held uploads; a flush
+/// gives up at the stall limit; then a second flush and a put of writer A
+/// end busy at once.
+#[test]
+fn gu05_a_flush_that_gives_up_is_a_give_up_too() {
+    let _dog = watchdog("gu05_a_flush_that_gives_up_is_a_give_up_too", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let f = r.call_a("f1", |a| a.flush());
+    r.on_clock(&f, "the first flush");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    assert!(f.now().is_none(), "the first flush ended before the stall limit");
+    r.manual.advance(STEP);
+    let (got, at) = f.wait().expect("the first flush did not end at the stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the first flush gave {got:?} at {at:?}");
+    let (got, at) = r.at_once(&r.call_a("f2", |a| a.flush()), "a flush after the give-up of a flush");
+    assert!(stalled(&got) && at == start + LIMIT, "a flush after the give-up of a flush gave {got:?} at {at:?}");
+    let (got, at) = r.at_once(&r.put_a(&noise(100, OBJECT)), "a put after the give-up of a flush");
+    assert!(stalled(&got) && at == start + LIMIT, "a put after the give-up of a flush gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: in a scope of `OwnStall` (the final commit of an unmount) a
+/// wait that starts after a give-up with no progress since still waits its
+/// own stall limit; outside the scope the same wait ends at once.
+#[test]
+fn gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up() {
+    let _dog = watchdog("gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(110, OBJECT));
+    r.wait_turn(&p, true);
+    r.manual.advance(LIMIT);
+    let (got, _) = p.wait().expect("P did not end at the stall limit");
+    assert!(stalled(&got), "P gave {got:?}");
+    let data = noise(111, OBJECT);
+    let own = r.call_a("own", move |a| {
+        let _own = storage_engine::OwnStall::enter();
+        a.put(&data)
+    });
+    r.on_clock(&own, "the put in the scope");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    if let Some((got, at)) = own.now() {
+        panic!("the put in an own-stall scope gave {got:?} at {at:?}, before its own stall limit");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = own.wait().expect("the put in the scope did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the put in the scope gave {got:?} at {at:?}");
+    let (got, _) = r.at_once(&r.put_a(&noise(112, OBJECT)), "a put out of the scope");
+    assert!(stalled(&got), "a put out of the scope gave {got:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: a write that returned is progress of the store, also before
+/// the engine counts the end of its upload (the gap of #851). P gives up at
+/// the stall limit. Then the two held uploads of writer A end their writes
+/// and stop in that gap (a test hook). A new put of writer A must not end
+/// busy at once: the store made progress since the give-up. It waits, and
+/// it stores its object when the uploads are counted.
+#[test]
+fn gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count() {
+    let _dog = watchdog("gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(120, OBJECT));
+    r.wait_turn(&p, true);
+    r.manual.advance(LIMIT);
+    let (got, _) = p.wait().expect("P did not end at the stall limit");
+    assert!(stalled(&got), "P gave {got:?}");
+    // (writes in the gap, go on)
+    let gap = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let hook_gap = Arc::clone(&gap);
+    r.a.test_after_write(Some(Arc::new(move || {
+        let (m, cv) = &*hook_gap;
+        let mut g = m.lock().unwrap();
+        g.0 += 1;
+        cv.notify_all();
+        // real time: watchdog: a write waits in the gap until the test lets it go; bounded so a failed test does not hang
+        let _ = cv.wait_timeout_while(g, EVENT, |g| !g.1).unwrap();
+    })));
+    r.gate.open();
+    until(&|| "the two held uploads did not reach the gap".to_string(), || gap.0.lock().unwrap().0 >= 2);
+    let data = noise(121, OBJECT);
+    let p2 = r.put_a(&data);
+    let t = Instant::now();
+    while !r.spy.has_sliced(p2.id) {
+        if let Some((got, at)) = p2.now() {
+            panic!("a put after the writes returned ended at once with {got:?} at {at:?}: the store made progress since the give-up");
+        }
+        // real time: event-wait: the put starts its wait on the clock
+        assert!(t.elapsed() < EVENT, "the put neither waited nor ended");
+        std::thread::yield_now();
+    }
+    {
+        let (m, cv) = &*gap;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    let (got, at) = p2.wait().expect("the put did not end after the uploads were counted");
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?} after the uploads were counted"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.a.test_after_write(None);
+    r.reads_back(&[data], 0);
+}
+
+/// Plan 71-18: a write that returned is progress of the store for the
+/// stall of a wait too, before its end is counted (the gap of #851). P
+/// waits from 0 s. At 59 s one held upload of writer A ends its write and
+/// stops in the gap (a test hook). At 60 s P must not give up: the store
+/// made progress at 59 s. When the upload is counted, P stores its object.
+#[test]
+fn gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count() {
+    let _dog = watchdog("gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(130, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let gap = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let hook_gap = Arc::clone(&gap);
+    r.a.test_after_write(Some(Arc::new(move || {
+        let (m, cv) = &*hook_gap;
+        let mut g = m.lock().unwrap();
+        g.0 += 1;
+        cv.notify_all();
+        // real time: watchdog: a write waits in the gap until the test lets it go; bounded so a failed test does not hang
+        let _ = cv.wait_timeout_while(g, EVENT, |g| !g.1).unwrap();
+    })));
+    r.manual.advance(LIMIT - STEP);
+    r.gate.release_one();
+    until(&|| "the released upload did not reach the gap".to_string(), || gap.0.lock().unwrap().0 >= 1);
+    r.manual.advance(STEP);
+    // P runs its turn at 60 s and must go on waiting.
+    let turns = r.spy.slices_of(p.id);
+    until(&|| "P ran no turn at the stall limit".to_string(), || r.spy.slices_of(p.id) > turns || p.now().is_some());
+    if let Some((got, at)) = p.now() {
+        panic!("P gave {got:?} at {at:?}: a write returned at 59 s, so the store made progress");
+    }
+    {
+        let (m, cv) = &*gap;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    let (got, at) = p.wait().expect("P did not end after the upload was counted");
+    let id = got.unwrap_or_else(|e| panic!("P gave {e:?} at {at:?} after the upload was counted"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.a.test_after_write(None);
+    r.reads_back(&[data], 0);
 }
