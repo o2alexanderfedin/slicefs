@@ -7355,7 +7355,10 @@ fn review72_wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_wai
 ///
 /// A design check, so not red on the code base: its red evidence is a
 /// mutation that makes the locked step try its put again after the stall
-/// (72-09-mutations.log), and then the reader never ends.
+/// (72-09-mutations.log), and then the reader never ends. Since plan 72-10
+/// the stop ends the slot wait of the locked step at its next turn
+/// (`review72_a_stop_ends_the_slot_wait_of_a_locked_step_with_no_move_of_the_clock`
+/// checks that). This test keeps the outer bound.
 #[test]
 fn in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit() {
     const STALL: Duration = Duration::from_secs(7);
@@ -7420,4 +7423,76 @@ fn in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit() {
     assert!(at - t0 <= STALL + STEP, "the locked step ended {:?} after the stop: more than the stall limit {STALL:?}", at - t0);
     assert!(read_at - t0 <= STALL + 2 * STEP, "the reader of A ended {:?} after the stop: more than the stall limit {STALL:?}", read_at - t0);
     assert!(read.is_ok_and(|b| b == first), "the reader of A sees the first chunk");
+}
+
+/// Plan 72-10 (the owner answer to IN-06): the slot wait of a locked fallback
+/// step ends at its next turn when the stop flag of the store is set. The
+/// upload slots stay full with no upload end, the locked step of A waits for
+/// a slot with the cell of A held, a reader of A waits for the cell, and the
+/// first stop signal of the process comes. The clock does not move after the
+/// stop: the locked step gives EIO, the reader of A gets the cell and reads
+/// the stored chunk, and the stop exit counts no `slot_wait`. Before the fix
+/// the step waited for the whole stall limit (IN-06), so this test was red.
+#[test]
+fn review72_a_stop_ends_the_slot_wait_of_a_locked_step_with_no_move_of_the_clock() {
+    const STALL: Duration = Duration::from_secs(7);
+    const WRITER: &str = "the writer of file A";
+    let config = crate::Config::builder().mount_stall_limit(STALL.as_secs()).build().unwrap();
+    let tuning = storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() };
+    let m = slow_mount_built(config, tuning, None, Some(Arc::new(AlwaysLocked)));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino_a, fh_a) = fs.test_create(1, "a", 0o644, 0, 0, 0).unwrap();
+    let first = seeded(83, CHUNK);
+    assert_eq!(fs.test_write(fh_a, 0, &first), Ok(CHUNK as u32));
+    // Store the tail of the stream while the store is free (see spike a), so
+    // a read of A needs no upload slot.
+    assert!(fs.test_read(ino_a, 0, 1 << 20).unwrap() == first, "the first read of A");
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 2));
+
+    let (write_tx, write_rx) = channel();
+    let writer = {
+        let (f, data, clock) = (Arc::clone(&fs), seeded(84, CHUNK), fs.clock());
+        std::thread::Builder::new()
+            .name(WRITER.to_string())
+            .spawn(move || {
+                let _track = clock.track(WRITER);
+                let _gate = f.gate_shared();
+                let r = f.test_write(fh_a, CHUNK as u64, &data);
+                write_tx.send((r, clock.now())).ok();
+            })
+            .unwrap()
+    };
+    let waits = || m.manual.describe().contains(&format!("{WRITER} until"));
+    rt::until_with("the locked step waits for a slot on the clock", || m.manual.describe(), || waits() || writer.is_finished());
+    assert!(waits(), "the writer returned with no wait for a slot: the test did not run the case");
+    let (read_tx, read_rx) = channel();
+    let reader = {
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            read_tx.send(f.test_read(ino_a, 0, 1 << 20)).ok();
+        })
+    };
+    rt::until("the reader of A waits on the cell lock", || fs.test_cell_waiters() >= 1);
+    let (t0, before) = (m.manual.now(), fs.busy_counters().snapshot());
+    // The first stop signal of the process, while both wait. The clock does
+    // not move from here.
+    fs.stop_flag().stop_process();
+    let written = rt::within(&write_rx);
+    let read = written.is_ok().then(|| rt::within(&read_rx));
+    let after = fs.busy_counters().snapshot();
+    eprintln!("stop ends a locked step: writer {written:?}; reader {:?}; clock {:?} after the stop", read.as_ref().map(|r| r.as_ref().map(|r| r.as_ref().map(Vec::len))), m.manual.now() - t0);
+    helpers.free();
+    writer.join().expect("the writer thread");
+    reader.join().expect("the reader thread");
+    let _ = fs.test_release(ino_a, fh_a);
+    drop(fs);
+    let _ = m.unmount(started);
+    let (result, at) = written.expect("the locked step did not end at the stop with no move of the clock");
+    assert_eq!(result, Err(libc::EIO), "the stopped locked step gives EIO");
+    assert_eq!(at, t0, "the locked step ended after a move of the clock");
+    let read = read.expect("the writer ended").expect("the reader of A ends after the locked step gave the cell back");
+    assert!(read.is_ok_and(|b| b == first), "the reader of A sees the first chunk");
+    assert_eq!(after.slot_wait, before.slot_wait, "the stop exit of the slot wait counts no slot_wait");
 }

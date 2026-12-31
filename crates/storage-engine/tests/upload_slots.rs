@@ -569,6 +569,22 @@ impl Two {
         Pending { rx, id: h.thread().id() }
     }
 
+    /// [`Two::put_a`] inside a scope of the stop rule
+    /// ([`storage_engine::StopEnds`]) on the thread of P.
+    fn put_a_stop_ends(&self, data: &[u8]) -> Pending {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual, data) = (self.a.clone(), self.manual.clone(), data.to_vec());
+        let h = std::thread::Builder::new()
+            .name("p".to_string())
+            .spawn(move || {
+                let _stop_ends = storage_engine::StopEnds::enter();
+                let got = a.put(&data);
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
     /// Waits until P waits for a slot. With `on_clock`, also until P has
     /// started its wait on the clock (a slice), so the clock does not move
     /// before P reads its start.
@@ -1239,6 +1255,61 @@ fn eng01_the_slot_wait_does_not_end_at_the_stop_flag() {
     assert_eq!(r.manual.now(), t, "the clock moved");
     assert_eq!(r.a.get(&id).unwrap(), data);
     r.reads_back(std::slice::from_ref(&data), 0);
+}
+
+/// Plan 72-10: in a scope of the stop rule ([`storage_engine::StopEnds`], the
+/// locked fallback step of a write in `slicefs`), a stop of the store ends
+/// the slot wait at its next turn, with no move of the clock: the put gives
+/// `Stopped`. The stop exit counts no `slot_wait` and marks no give-up, so a
+/// later wait on the store keeps its whole stall limit.
+#[test]
+fn eng01_a_stop_ends_the_slot_wait_in_a_scope_of_the_stop_rule() {
+    let _dog = watchdog("eng01_a_stop_ends_the_slot_wait_in_a_scope_of_the_stop_rule", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(53, OBJECT);
+    let p = r.put_a_stop_ends(&data);
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?} before the stop");
+    }
+    let busy = r.s.busy.snapshot().slot_wait;
+    r.s.stop.stop_own();
+    let Some((got, at)) = p.wait() else {
+        panic!("the put in the scope of the stop rule did not end at the stop");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?}: the stop must end it with Stopped");
+    assert_eq!(at, t, "the clock moved before the put ended");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.s.busy.snapshot().slot_wait, busy, "the stop exit counted a slot_wait");
+    assert!(!r.s.in_give_up_at(r.s.activity()), "the stop exit marked a give-up");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 72-10: a put that enters the scope of the stop rule when the stop
+/// flag is already set ends at its first wait turn with `Stopped`; a put
+/// with a free slot is not touched by the scope and gives Ok.
+#[test]
+fn eng01_the_stop_rule_ends_only_a_wait_and_ends_it_at_the_first_turn() {
+    let _dog = watchdog("eng01_the_stop_rule_ends_only_a_wait_and_ends_it_at_the_first_turn", DOG);
+    let mut r = Two::case1();
+    r.s.stop.stop_own();
+    let free = noise(54, OBJECT);
+    {
+        let _stop_ends = storage_engine::StopEnds::enter();
+        r.a.put(&free).expect("a put with a free slot gives Ok in the scope of the stop rule");
+    }
+    r.fill_a();
+    let t = r.manual.now();
+    let data = noise(55, OBJECT);
+    let p = r.put_a_stop_ends(&data);
+    let Some((got, at)) = p.wait() else {
+        panic!("the put in the scope of the stop rule did not end at its first turn");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?}");
+    assert_eq!(at, t, "the clock moved");
+    r.reads_back(std::slice::from_ref(&free), 0);
 }
 
 /// D-03: each slice of the wait blocks at most the wake cap of the writer.

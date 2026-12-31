@@ -305,9 +305,13 @@ impl<'a> Tries<'a> {
         self.in_a_row = 0;
     }
 
-    /// A locked fallback step is about to run.
-    fn fell_back(&self) {
+    /// A locked fallback step is about to run. Keep the scope for the I/O of
+    /// the step: a stop of the store ends its wait for a free upload slot at
+    /// the next turn (`storage_engine::StopEnds`, plan 72-10), so the other
+    /// requests of the file do not wait for the whole stall limit.
+    fn fell_back(&self) -> storage_engine::StopEnds {
         self.counters.step_fallbacks.fetch_add(1, Ordering::Relaxed);
+        storage_engine::StopEnds::enter()
     }
 
     /// The call ends with EIO because of its dropped steps.
@@ -3678,7 +3682,7 @@ impl SliceFsFilesystem {
                 // is unlocked and clears it before the cell is locked again,
                 // so no other step can start meanwhile (WR-04).
                 debug_assert!(g.stepping.is_none(), "a locked drain step runs with no step in flight");
-                tries.fell_back();
+                let _stop_ends = tries.fell_back();
                 let r = self.stream_step_fallback(g, o, &v, Some(o));
                 locked_step_done(r, &mut g.notes, "drain")?;
                 tries.published();
@@ -3816,7 +3820,7 @@ impl SliceFsFilesystem {
         let free = excess.max(REBASE_STEP).min(most);
         if tries.decide() == StepDecision::Locked {
             // No token is in flight (the wait above); the cell stays locked.
-            tries.fell_back();
+            let _stop_ends = tries.fell_back();
             let ino = g.file.ino;
             if let Some(line) = self.rebase_step_counted(ino, &mut g.file, free)? {
                 g.notes.push(line);
@@ -4520,7 +4524,7 @@ impl SliceFsFilesystem {
                         // The fallback (#655, D-01): the read runs with the
                         // cell locked, takes no token, and cannot be dropped
                         // (no step is in flight: a stream writer waited above).
-                        tries.fell_back();
+                        let _stop_ends = tries.fell_back();
                         self.committed_size(ino)
                     } else {
                         g.run_step(|| self.committed_size(ino))
@@ -4576,7 +4580,7 @@ impl SliceFsFilesystem {
                 let has = if decision == StepDecision::Locked {
                     // The fallback (#655, D-01): the check runs with the cell
                     // locked, takes no token, and cannot be dropped.
-                    tries.fell_back();
+                    let _stop_ends = tries.fell_back();
                     self.has_content(ino)
                 } else {
                     g.run_step(|| self.has_content(ino))
@@ -4610,7 +4614,7 @@ impl SliceFsFilesystem {
                     // for the token at the top of this turn, and a locked
                     // turn does not unlock the cell before here (WR-04).
                     debug_assert!(g.stepping.is_none(), "a locked gap step runs with no step in flight");
-                    tries.fell_back();
+                    let _stop_ends = tries.fell_back();
                     let r = self.stream_step_fallback(&mut g, zeros_to, bytes, key);
                     if let Err(e) = locked_step_done(r, &mut g.notes, "gap") {
                         eprintln!("[{}][FUSE] test_write: CAS I/O error while filling a gap", ts());
@@ -4640,7 +4644,7 @@ impl SliceFsFilesystem {
                     // (a locked turn does not unlock the cell before here,
                     // WR-04).
                     debug_assert!(g.stepping.is_none(), "a locked in-order step runs with no step in flight");
-                    tries.fell_back();
+                    let _stop_ends = tries.fell_back();
                     let r = self.stream_step_fallback(&mut g, next, data, None);
                     locked_step_done(r, &mut g.notes, "stream")?;
                 } else if !self.stream_step(&mut g, next, data, None)? {
@@ -4680,7 +4684,7 @@ impl SliceFsFilesystem {
                 // writer waited for the token at the top of this turn (a
                 // locked turn does not unlock the cell before here, WR-04).
                 debug_assert!(g.stepping.is_none(), "a locked switch runs with no step in flight");
-                tries.fell_back();
+                let _stop_ends = tries.fell_back();
                 let r = self.to_overlay_fallback(&mut g);
                 locked_step_done(r, &mut g.notes, "switch")?;
                 tries.published();
@@ -5956,7 +5960,7 @@ impl SliceFsFilesystem {
                     let has = if locked {
                         // The fallback (#655, D-01): the check runs with the
                         // cell locked, takes no token, and cannot be dropped.
-                        tries.fell_back();
+                        let _stop_ends = tries.fell_back();
                         self.has_content(ino)
                     } else {
                         g.run_step(|| self.has_content(ino))
@@ -5994,7 +5998,7 @@ impl SliceFsFilesystem {
                 let digest = if locked {
                     // The fallback (#655, D-01): the node is made with the
                     // cell locked; no token, no drop.
-                    tries.fell_back();
+                    let _stop_ends = tries.fell_back();
                     let digest = self.meta.prepare_manifest(&[]).map_err(manifest_err)?;
                     // A test seam, as in `overlay_base` (#655): with the cell
                     // held, a hook must not lock this file.
@@ -6036,7 +6040,7 @@ impl SliceFsFilesystem {
                     // The fallback (#655, D-01): the step runs with the cell
                     // locked and cannot be dropped (`wait_step` above left
                     // no token in flight).
-                    tries.fell_back();
+                    let _stop_ends = tries.fell_back();
                     let r = match first {
                         Some((o, v)) => self.stream_step_fallback(g, o, &v, Some(o)),
                         None => self.to_overlay_fallback(g),

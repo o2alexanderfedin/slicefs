@@ -2484,13 +2484,14 @@ impl Writer {
     ///    and a clock that a test moves must not wait for it).
     /// 2. The lease is lost (`Core::lost`): the put gives `LeaseLost`.
     /// 3. The front closes (`Core::closing`, see [`Writer::set_closing`]):
-    ///    the put gives `Stopped`.
+    ///    the put gives `Stopped`. In a scope of [`crate::StopEnds`], a set
+    ///    stop flag of the store ([`Store::stop`]) also gives `Stopped`.
     /// 4. The stall: the activity count ([`Store::activity`]: the pack
     ///    writes that returned and the counted upload ends) did not change
     ///    for [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An
     ///    upload of any writer of the store is progress, from the return of
-    ///    its write (the gap of #851, plan 71-18). The stop flag is not read
-    ///    (D-04): this wait waits for uploads that end by themselves, as
+    ///    its write (the gap of #851, plan 71-18). Outside a scope of
+    ///    [`crate::StopEnds`] the stop flag is not read (D-04): this wait waits for uploads that end by themselves, as
     ///    `flush` does. The stall exit records the give-up
     ///    ([`Store::note_give_up`]). A wait whose first turn finds the count
     ///    of a give-up ([`Store::in_give_up_at`], plan 71-18) is stalled at
@@ -2531,6 +2532,11 @@ impl Writer {
             return Err(Error::LeaseLost);
         }
         if self.core.closing.load(Ordering::SeqCst) {
+            return Err(Error::Stopped);
+        }
+        // Only in a scope of the stop rule (a step that holds a lock): no
+        // `slot_wait`, no give-up mark.
+        if crate::StopEnds::current() && self.store.stop.is_set() {
             return Err(Error::Stopped);
         }
         if stall.observe(progress, now) {
