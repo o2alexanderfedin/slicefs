@@ -374,6 +374,25 @@ mod locked_step_tests {
     }
 }
 
+#[cfg(test)]
+mod meta_read_err_tests {
+    use super::{clear_store_busy, meta_read_err, take_store_busy, MetaError};
+
+    /// A read error of the committed state that is `MetaError::Busy` (Phase
+    /// 71) is EIO and sets the busy mark of the thread, as `manifest_err`
+    /// does. So a caller that can wait tries again and does not take the
+    /// busy store for a real failure. Another error sets no mark.
+    #[test]
+    fn a_busy_read_error_is_eio_and_sets_the_busy_mark() {
+        clear_store_busy();
+        assert_eq!(meta_read_err(MetaError::busy_unknown()), libc::EIO);
+        assert!(take_store_busy(), "a busy read error must set the busy mark of the thread");
+        clear_store_busy();
+        assert_eq!(meta_read_err(MetaError::Io(std::io::Error::other("a disk error"))), libc::EIO);
+        assert!(!take_store_busy(), "a disk error is not a busy store");
+    }
+}
+
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
 /// all are dropped the write returns (its bytes are in the overlay, under
 /// the hard cap); the next write, the release or a budget step tries again
@@ -449,8 +468,11 @@ fn manifest_err(e: MetaError) -> i32 {
 /// this thread, as `manifest_err` does. The caller maps `NotFound` first.
 fn meta_read_err(e: MetaError) -> i32 {
     eprintln!("[{}][FUSE] metadata read error: {e}", ts());
-    if let MetaError::Io(io) = &e {
-        note_store_busy(io);
+    match &e {
+        // The typed busy error of Phase 71 (`store_io::busy_or`).
+        MetaError::Busy { .. } => chunk_store::mark_store_busy(),
+        MetaError::Io(io) => note_store_busy(io),
+        _ => {}
     }
     meta_error_to_errno(&e)
 }

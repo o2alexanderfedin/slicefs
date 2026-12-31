@@ -1,0 +1,8 @@
+# 72-10 red runs before each fix (head 810cc189 + the test only)
+
+## RED 1: meta_read_err and MetaError::Busy (rebase onto Phase 71)
+cargo test -p slicefs --lib meta_read_err_tests
+test filesystem::meta_read_err_tests::a_busy_read_error_is_eio_and_sets_the_busy_mark ... FAILED
+panicked at crates/slicefs/src/filesystem.rs:389:9: a busy read error must set the busy mark of the thread
+test result: FAILED. 0 passed; 1 failed
+
