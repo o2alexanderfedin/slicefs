@@ -1,0 +1,226 @@
+# HEAD 219e77dc0e33ffa7ee05924b5b0e582d0277dd79
+# SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/safety/coverage.sh (the command of the Safety job coverage); holds origin/develop dd8aba51; bound 9000 s
+coverage.sh: floor 95.00
+coverage: cargo-llvm-cov 0.9.2 cargo-nextest 0.9.152 (26ebeda79 2026-11-13) rustc 1.100.0 (0ef1bc386 2026-11-09)
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+warning: workspace (manifest) generated 5 warnings
+   Compiling pools v2.9.2 (/src/crates/pools)
+   Compiling storage v2.9.2 (/src/crates/storage)
+   Compiling fuser v0.19.0 (/src/vendor/fuser)
+   Compiling slicefs-traits v2.9.2 (/src/crates/slicefs-traits)
+   Compiling slicefs v2.9.2 (/src/crates/slicefs)
+   Compiling object-core v2.9.2 (/src/crates/object-core)
+   Compiling slicefs-cli v2.9.2 (/src/crates/slicefs-cli)
+   Compiling prolly-bench v2.9.2 (/src/benchmarks/prolly-bench)
+   Compiling chunk-bench v2.9.2 (/src/benchmarks/chunk-bench)
+   Compiling storage-engine v2.9.2 (/src/crates/storage-engine)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+   Compiling chunk-store v2.9.2 (/src/crates/chunk-store)
+   Compiling storage-s3 v2.9.2 (/src/crates/storage-s3)
+   Compiling prolly v2.9.2 (/src/crates/prolly)
+   Compiling metadata v2.9.2 (/src/crates/metadata)
+   Compiling index-bench v2.9.2 (/src/benchmarks/index-bench)
+   Compiling storage-cli v2.9.2 (/src/crates/storage-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 17s
+────────────
+ Nextest run ID c73da21d-5500-4133-9f87-7c12bc8adc23 with nextest profile: default
+    Starting 3716 tests across 206 binaries (33 tests skipped)
+────────────
+     Summary [ 272.585s] 3716 tests run: 3716 passed (10 slow), 33 skipped
+        SLOW [  94.526s] (2531/3716) metadata::scrub_walk_memory_tests scrub_memory_does_not_grow_with_the_object_count
+        SLOW [ 102.399s] (2603/3716) storage-engine::each_step a_second_writer_with_a_sibling
+        SLOW [  63.432s] (3709/3716) storage-engine::pack_list a_commit_names_more_than_453000_packs
+        SLOW [  72.262s] (3710/3716) storage-engine::each_step a_second_collector
+        SLOW [  77.197s] (3711/3716) storage-engine::each_step a_collector_of_the_store_index
+        SLOW [  77.912s] (3712/3716) storage-engine::each_step a_writer_of_deltas
+        SLOW [  95.341s] (3713/3716) storage-engine::each_step a_collector
+        SLOW [ 237.109s] (3714/3716) storage-engine::each_step a_writer_with_a_sibling
+        SLOW [  99.932s] (3715/3716) storage-engine::pack_list seeded_merges_keep_every_pack_and_the_pages_of_a_new_build
+        SLOW [ 272.548s] (3716/3716) storage-engine::each_step a_collector_beside_siblings
+
+    Finished report saved to /tmp/cov-tests.json
+COVERAGE tests workspace=95.59 chunk-store=95.29 metadata=96.32 object-core=95.77 pools=99.21 prolly=97.69 slicefs=94.81 slicefs-cli=94.63 slicefs-traits=100.00 storage=97.85 storage-cli=90.27 storage-engine=96.52 storage-s3=91.77 fuse_callbacks=84.73
+
+    Finished report saved to /target/cov/coverage/lcov.info
+
+    Finished report saved to /target/cov/coverage/html
+TOTAL                                           115506              6811    94.10%       10553               676    93.59%       70322              3102    95.59%           0                 0         -
+COVERAGE floor=95.00 result=ok
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+warning: workspace (manifest) generated 5 warnings
+   Compiling storage v2.9.2 (/src/crates/storage)
+   Compiling slicefs v2.9.2 (/src/crates/slicefs)
+   Compiling object-core v2.9.2 (/src/crates/object-core)
+   Compiling fuser v0.19.0 (/src/vendor/fuser)
+   Compiling storage-engine v2.9.2 (/src/crates/storage-engine)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+   Compiling chunk-store v2.9.2 (/src/crates/chunk-store)
+   Compiling prolly v2.9.2 (/src/crates/prolly)
+   Compiling metadata v2.9.2 (/src/crates/metadata)
+   Compiling slicefs-cli v2.9.2 (/src/crates/slicefs-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 15s
+  read: ok
+  echo-write: ok
+  cp-3MB: ok
+  cp-again: ok
+  readback: ok
+  mkdir-mv: ok
+  chmod: ok
+  truncate: ok
+  xattr: ok
+  xattr-big: ok
+  xattr-many: ok
+  xattr-remove: ok
+  readdir-many: ok
+  rmdir-notempty: ok
+  rmdir: ok
+  readdir-unlink: ok
+  rm: ok
+  unmount: ok
+  daemon-exit: ok
+  workers-line: Workers: 8 (default)
+  pool-line: pool: workers=8 jobs=27949 max_weight=131072 max_queue_wait_ms=2 queue_max=2 jobs_per_worker=3633,3505,3542,3459,3589,3499,3407,3315
+  allocator-line: Allocator: mmap threshold 131072 bytes (fixed)
+  steps-line: steps: save_steps=1 steps_per_s=0.14 freed_per_step=0 freed_bytes=0
+CAS bytes        : 2.95 MiB (3088114 bytes) (5 packs)
+File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+Overall ratio    : 0.97x (logical / CAS bytes; block dedup and format cost included)
+coverage: smoke profiles=6
+
+    Finished report saved to /tmp/cov-merged.json
+COVERAGE merged workspace=95.60 fuse_callbacks=84.81
+exit=0

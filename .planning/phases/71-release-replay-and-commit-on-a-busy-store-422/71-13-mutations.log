@@ -1,0 +1,81 @@
+# Task A mutations (71-13, coordinator task). Each: apply, run the killing tests, revert. HEAD cc44d117
+## MA1 drop the engine Busy arm of is_busy_error (crates/slicefs/src/lib.rs)
+# -  || matches!(e.downcast_ref::<storage_engine::Error>(), Some(storage_engine::Error::Busy(_)))
+# +  || false
+# cargo test -p slicefs --lib -- an_engine_busy_error gc::tests::
+test tests::an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not ... FAILED
+test gc::tests::a_busy_round_after_a_failed_index_step_ends_with_the_index_error ... FAILED
+test gc::tests::a_gc_round_that_gives_up_on_a_busy_store_keeps_the_busy_type ... FAILED
+test result: FAILED. 5 passed; 3 failed; 0 ignored; 0 measured; 939 filtered out; finished in 8.96s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --lib -- gc_exit_code
+test cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step ... FAILED
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 94 filtered out; finished in 2.52s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+# cargo test -p slicefs-cli --test collector_wiring_tests -- gc_whose_round
+test gc_whose_round_gives_up_on_a_busy_store_exits_75 ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.06s
+error: test failed, to rerun pass `-p slicefs-cli --test collector_wiring_tests`
+reverted clean: MA1 drop the engine Busy arm of is_busy_error
+## MA2 the gc round error has no source (the old text-only error) (crates/slicefs/src/gc.rs)
+# -          Some(&self.0)
+    }
+# +          None
+    }
+# cargo test -p slicefs --lib -- an_engine_busy_error gc::tests::
+test gc::tests::a_busy_round_after_a_failed_index_step_ends_with_the_index_error ... FAILED
+test gc::tests::a_gc_round_that_gives_up_on_a_busy_store_keeps_the_busy_type ... FAILED
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 939 filtered out; finished in 8.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --lib -- gc_exit_code
+test cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step ... FAILED
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 94 filtered out; finished in 1.45s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+# cargo test -p slicefs-cli --test collector_wiring_tests -- gc_whose_round
+test gc_whose_round_gives_up_on_a_busy_store_exits_75 ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.05s
+error: test failed, to rerun pass `-p slicefs-cli --test collector_wiring_tests`
+reverted clean: MA2 the gc round error has no source (the old text-only error)
+## MA3 the busy arm also takes CollectorBusy and BranchBusy (crates/slicefs/src/lib.rs)
+# -  Some(storage_engine::Error::Busy(_)))
+# +  Some(storage_engine::Error::Busy(_) | storage_engine::Error::CollectorBusy | storage_engine::Error::BranchBusy))
+# cargo test -p slicefs --lib -- an_engine_busy_error gc::tests::
+test tests::an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not ... FAILED
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 939 filtered out; finished in 8.03s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --lib -- gc_exit_code
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 3.79s
+# cargo test -p slicefs-cli --test collector_wiring_tests -- gc_whose_round
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.06s
+reverted clean: MA3 the busy arm also takes CollectorBusy and BranchBusy
+## MA4 no 3-wins rule: every round error ends the run (crates/slicefs/src/gc.rs)
+# -  if total.index_errors == 0 || !crate::is_busy_error(&failed) {
+# +  if true {
+# cargo test -p slicefs --lib -- an_engine_busy_error gc::tests::
+test gc::tests::a_busy_round_after_a_failed_index_step_ends_with_the_index_error ... FAILED
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 939 filtered out; finished in 7.50s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --lib -- gc_exit_code
+test cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step ... FAILED
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 94 filtered out; finished in 2.70s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+# cargo test -p slicefs-cli --test collector_wiring_tests -- gc_whose_round
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.06s
+reverted clean: MA4 no 3-wins rule: every round error ends the run
+## MA5 the 3-wins rule takes every round error, not only a busy one (crates/slicefs/src/gc.rs)
+# -  if total.index_errors == 0 || !crate::is_busy_error(&failed) {
+# +  if total.index_errors == 0 {
+# cargo test -p slicefs --lib -- an_engine_busy_error gc::tests::
+test gc::tests::a_failed_round_after_a_failed_index_step_keeps_the_round_error ... FAILED
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 939 filtered out; finished in 7.61s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --lib -- gc_exit_code
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 3.64s
+# cargo test -p slicefs-cli --test collector_wiring_tests -- gc_whose_round
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.05s
+reverted clean: MA5 the 3-wins rule takes every round error, not only a busy one
+# RESULT MA1: red (lib, gc x2, offline, collector_wiring)
+# RESULT MA2: red (gc x2, offline, collector_wiring)
+# RESULT MA3: red (lib: an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not)
+# RESULT MA4: red (gc: a_busy_round_after_a_failed_index_step_ends_with_the_index_error; offline: gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step)
+# RESULT MA5: red (gc: a_failed_round_after_a_failed_index_step_keeps_the_round_error)

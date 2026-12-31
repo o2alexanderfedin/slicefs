@@ -1,0 +1,43 @@
+# HEAD f521aee58100e8c46f2cd7ee824203e2e41aeede + SeedHooks::on_store and the command tests, no fix
+# red: cargo test -p slicefs-cli --test busy_exit_codes -- seed_on import_
+running 3 tests
+import_on_a_busy_store_exits_75 --- FAILED
+import_whose_tar_view_finish_meets_a_busy_store_exits_75 --- FAILED
+seed_on_a_busy_store_exits_75 --- FAILED
+
+failures:
+
+---- import_on_a_busy_store_exits_75 stdout ----
+import (tar view false) on a busy store: exit 1 after 52s: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+
+thread 'import_on_a_busy_store_exits_75' (137420608) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:556:9:
+assertion `left == right` failed: import (tar view false) on a store with no progress: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+  left: 1
+ right: 75
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- import_whose_tar_view_finish_meets_a_busy_store_exits_75 stdout ----
+import --tar-view of one directory on a busy store: exit 1 after 64s: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (137420609) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:572:5:
+assertion `left == right` failed: the busy finish of the tar view lost its type: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+  left: 1
+ right: 75
+
+---- seed_on_a_busy_store_exits_75 stdout ----
+seed on a busy store: exit 1 after 75s: <tmp>: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+
+thread 'seed_on_a_busy_store_exits_75' (137420610) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:512:5:
+assertion `left == right` failed: seed on a store with no progress: <tmp>: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+  left: 1
+ right: 75
+
+
+failures:
+    import_on_a_busy_store_exits_75
+    import_whose_tar_view_finish_meets_a_busy_store_exits_75
+    seed_on_a_busy_store_exits_75
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.15s
+
+error: test failed, to rerun pass `-p slicefs-cli --test busy_exit_codes`

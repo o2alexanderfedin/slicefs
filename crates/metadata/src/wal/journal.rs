@@ -46,6 +46,14 @@ fn write_failed() -> WalError {
     ))
 }
 
+/// The write-log error of a failed head write (`ChunkStore::commit_branch`).
+/// The store error stays inside the `io::Error` (review CR-01 of Phase 71):
+/// a busy flush of the head write stays busy for `chunk_store::is_store_busy`,
+/// so the commit maps it to `MetaError::Busy` (`store::head_err`).
+pub(crate) fn head_write_err(e: chunk_store::Error) -> WalError {
+    WalError::Io(io::Error::other(e))
+}
+
 /// The bytes that a record takes in the journal: its own, and the frame.
 fn framed(record: &[u8]) -> usize {
     record.len() + 16
@@ -223,7 +231,7 @@ impl JournalLog {
         let t = std::time::Instant::now();
         cs.commit_branch(&self.log, head, crate::kinds::K_COMMIT, note, cut.last)
             .map(drop)
-            .map_err(|e| WalError::Io(io::Error::other(e.to_string())))?;
+            .map_err(head_write_err)?;
         // The head split of a commit for the S7 record (EVID-02); prints only
         // when `LOG_SYNCS` is on (the mount daemon and S7).
         if chunk_store::LOG_SYNCS.load(Ordering::Relaxed) {

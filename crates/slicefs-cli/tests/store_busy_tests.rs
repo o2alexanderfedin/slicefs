@@ -108,6 +108,14 @@ impl metadata::wal::WalStrategy for KeepsRequests {
 
 /// `rig_with`, with the write log `wal` (`None`: no write log).
 fn rig_with_wal(tune: impl FnOnce(&mut storage_engine::Tuning), wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> Rig {
+    rig_and_node_store(tune, wal).0
+}
+
+/// `rig_with_wal`, and the node store of the metadata of the file system
+/// (a test keeps a put error in it with `StoreIo::test_keep_put_error`). The
+/// node store holds the chunk store: drop it before a check of the drop of
+/// the store.
+fn rig_and_node_store(tune: impl FnOnce(&mut storage_engine::Tuning), wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Rig, Arc<Mutex<StoreIo>>) {
     let manual = ManualClock::new();
     let mem = Arc::new(MemShared::new());
     // Only an event or the test ends a hold, never real time.
@@ -119,13 +127,14 @@ fn rig_with_wal(tune: impl FnOnce(&mut storage_engine::Tuning), wal: Option<Box<
     store.clock = manual.clone() as Arc<dyn Clock>;
     let cs = Arc::new(ChunkStore::new(store, metadata::refs::options()).unwrap());
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+    let io_keep = Arc::clone(&io);
     let mut meta = DictMetadataStore::new(io.clone());
     if let Some(wal) = wal {
         meta.set_wal(wal);
     }
     let fs = Arc::new(SliceFsFilesystem::new(meta, io, None));
     fs.meta().commit().unwrap();
-    Rig { fs, cs, mem, manual, _scratch: scratch }
+    (Rig { fs, cs, mem, manual, _scratch: scratch }, io_keep)
 }
 
 /// No unbounded wait: abort the process if the test does not end.
@@ -627,6 +636,366 @@ fn a_commit_that_meets_a_busy_store_keeps_the_busy_mark() {
     assert!(took >= STORE_WAIT, "the commit did not wait for a slot: it took {took:?} on the clock ({res:?})");
 }
 
+/// The stall limit of the tests of `MetaError::Busy` (Phase 71, owner
+/// answer Q1).
+const STALL: Duration = Duration::from_secs(10);
+
+/// Run `body` on the test thread in `drive`, with no hand-back, while both
+/// upload slots wait in the held disk (`slow_disk`: the uploads of its two
+/// helpers are parked in the held backend write). The open pack is not
+/// filled to its cap, so the puts of `body` go into it and pass. Returns the
+/// result of `body`, the clock time that it took and how much
+/// `busy.slot_wait` grew during it. The disk stays held until `body` has
+/// returned: no upload ends during `body`.
+fn on_a_stalled_store<R>(r: &Rig, body: impl FnOnce() -> R) -> (R, Duration, u64) {
+    stalled(r, false, body)
+}
+
+/// [`on_a_stalled_store`], with the ordinary open pack also at its object
+/// cap (`fill_to_the_cap`, before `body`; the rig needs a small
+/// `pack_objects`): each put of a new ordinary object in `body` finds no
+/// free slot and waits in the slot wait of the put until the stall limit.
+fn on_a_full_stalled_store<R>(r: &Rig, body: impl FnOnce() -> R) -> (R, Duration, u64) {
+    stalled(r, true, body)
+}
+
+fn stalled<R>(r: &Rig, fill: bool, body: impl FnOnce() -> R) -> (R, Duration, u64) {
+    let stop = AtomicBool::new(false);
+    let got = thread::scope(|s| {
+        let _helpers = slow_disk(r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert fails.
+        let _end = FreeDisk(r, &stop);
+        if fill {
+            // Its last put gives up at its hand-back (one slot wait) and
+            // sets the busy mark of this thread.
+            r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+            chunk_store::clear_store_busy();
+        }
+        let waits = r.fs.busy_counters().snapshot().slot_wait;
+        let t0 = r.manual.now();
+        r.manual.drive(STEP, LIMIT, || {
+            let got = body();
+            (got, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - waits)
+        })
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    got
+}
+
+/// Check that `res` is `MetaError::Busy` of a stall exit at `STALL`, with
+/// a source that `is_store_busy` knows and the text of owner answer Q1.
+fn assert_stall_busy<T: std::fmt::Debug>(res: &Result<T, slicefs_traits::metadata::MetaError>, what: &str) {
+    if let Err(problem) = stall_busy(res, what) {
+        panic!("{problem}");
+    }
+}
+
+/// [`assert_stall_busy`] that gives the problem as text.
+fn stall_busy<T: std::fmt::Debug>(res: &Result<T, slicefs_traits::metadata::MetaError>, what: &str) -> Result<(), String> {
+    use slicefs_traits::metadata::MetaError;
+    use std::error::Error as _;
+    let Err(e @ MetaError::Busy { stall, .. }) = res else {
+        return Err(format!("{what} on a stalled store gave {res:?}: it must give MetaError::Busy"));
+    };
+    if *stall != Some(STALL) {
+        return Err(format!("{what}: the stall limit of the busy error is {stall:?}, not {STALL:?}: {e}"));
+    }
+    let Some(source) = e.source() else {
+        return Err(format!("{what}: the busy error has no source: {e:?}"));
+    };
+    if !chunk_store::is_store_busy(source) {
+        return Err(format!("{what}: the source is not the busy error of the store: {source:?}"));
+    }
+    let text = e.to_string();
+    if !(text.contains("made no progress for 10 s") && text.contains("try")) {
+        return Err(format!("{what}: the text: {text}"));
+    }
+    Ok(())
+}
+
+/// Owner answer Q1 of Phase 71: a commit whose store sync (`cs.sync()`)
+/// meets a stalled store gives `MetaError::Busy` with the stall limit, not
+/// `Corrupted("commit: object sync failed: ..")`.
+///
+/// The rig: both upload slots wait in the held disk (`slow_disk`), and the
+/// open pack is under its object cap. The puts of the commit go into the
+/// open pack and pass. Nodes and file content share one chunk store, so the
+/// store sync is the first flush of the commit: it finds no free slot and
+/// waits in `flush_wait_slot` (Plan 71-03). No upload ends, so the wait ends
+/// busy at the stall limit and counts one `busy.slot_wait`. The head does
+/// not move.
+#[test]
+fn a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy() {
+    let _dog = watchdog();
+    let r = rig_with(|t| t.slot_stall = STALL);
+    // A new entry, made before the disk is held: the commit must put nodes.
+    create(&r.fs, "dirty", 0);
+    let head = r.fs.meta().head_commit();
+    let (res, took, waits) = on_a_stalled_store(&r, || r.fs.meta().commit());
+    eprintln!("store sync: took={took:?} slot_waits={waits} res={res:?}");
+    assert_stall_busy(&res, "the commit");
+    let Err(e) = &res else { unreachable!() };
+    assert!(!e.to_string().contains("object sync failed"), "{e}");
+    assert_eq!(waits, 1, "the commit did not end in one stall wait of the store sync ({took:?})");
+    assert!(took >= STALL, "the commit did not wait the stall limit: {took:?}");
+    assert_eq!(r.fs.meta().head_commit(), head, "the head moved after a busy commit");
+}
+
+/// The tuning of the stalled-store tests of `MetaError::Busy`: the stall
+/// limit `STALL`, and a small object cap of a pack (`fill_to_the_cap`).
+fn stall_tuning(t: &mut storage_engine::Tuning) {
+    t.slot_stall = STALL;
+    t.pack_objects = 64;
+}
+
+/// Owner answer Q1 of Phase 71: a commit whose node write (the root record
+/// and the commit object, `NodeWriter`, checked by `w.result()`) meets a
+/// stalled store gives `MetaError::Busy`, not
+/// `Corrupted("commit: node write failed: ..")`.
+///
+/// The rig: all file times are frozen at one time. A commit stores the
+/// state with the entry "dirty". Then "gone" is made and removed again, so
+/// the map trees are the trees of that commit (their puts are hits that need
+/// no slot), and only the root record is new (its next inode number moved).
+/// Both upload slots wait in the held disk and the ordinary open pack is at
+/// its object cap, so the put of the root record waits in the slot wait of
+/// the put until the stall limit. The `NodeWriter` keeps the error and the
+/// commit checks it before any install: the head does not move.
+#[test]
+fn a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy() {
+    let _dog = watchdog();
+    let r = rig_with(stall_tuning);
+    let _time = slicefs_cli::oplog::Clock::freeze_at((1_700_000_000, 0));
+    create(&r.fs, "dirty", 0);
+    r.fs.meta().commit().expect("the commit with the disk free");
+    let (ino, fh) = create(&r.fs, "gone", 0);
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+    assert!(matches!(h::handle_unlink(&r.fs, 1, "gone"), EmptyResult::Ok));
+    let head = r.fs.meta().head_commit();
+    let (res, took, waits) = on_a_full_stalled_store(&r, || r.fs.meta().commit());
+    eprintln!("node write: took={took:?} slot_waits={waits} res={res:?}");
+    assert_stall_busy(&res, "the commit");
+    assert!(waits >= 1 && took >= STALL, "the commit did not wait the stall limit in a slot wait ({waits} waits in {took:?})");
+    assert_eq!(r.fs.meta().head_commit(), head, "the head moved after a busy node write");
+    r.fs.meta().commit().expect("the commit after the store is free");
+    assert_ne!(r.fs.meta().head_commit(), head, "the next commit moved the head");
+}
+
+/// A way to keep a busy put error for the next commit of the rig.
+type KeepBusy = fn(&Rig, &Mutex<StoreIo>);
+
+/// Owner answer Q1 of Phase 71: the put errors that a commit gets back at
+/// its object sync give `MetaError::Busy` when they are busy, not
+/// `Corrupted("commit: object sync failed: ..")`. Three ways to keep one,
+/// each made by a real stall of the store (a put with no hand-back in the
+/// slot wait of the put, `on_a_full_stalled_store`), and each given back by
+/// the next commit after the store is free:
+///
+/// - a hot-path put of the metadata store (`kept`, then `begin_put_sync`);
+/// - a flush of a map tree on the hot path (`flush_trees`, then
+///   `begin_put_sync`);
+/// - a put error kept in the node store (`StoreIo::test_keep_put_error`,
+///   then `begin_commit_sync`).
+///
+/// A commit after the busy one succeeds: the kept error is gone.
+#[test]
+fn an_object_sync_that_is_busy_gives_meta_error_busy() {
+    let _dog = watchdog();
+    let cases: [(&str, KeepBusy); 3] = [
+        ("a hot-path put", |r, _| {
+            // A page of 200 keys (above `small_object_max`): an ordinary
+            // object, so it meets the full ordinary open pack.
+            let keys: Vec<slicefs_traits::key::ObjectKey> = (1..=200u8).map(|i| slicefs_traits::key::ObjectKey([i; slicefs_traits::key::KEY_BYTES])).collect();
+            let (_, took, waits) = on_a_full_stalled_store(r, || r.fs.meta().test_prepare_raw_manifest(&keys));
+            assert!(waits >= 1 && took >= STALL, "the put did not wait the stall limit ({waits} waits in {took:?})");
+        }),
+        ("a hot-path flush of a tree", |r, _| {
+            // Each change flushes its tree on the hot path. The first change
+            // flushes every dirty tree while the store is free; on the
+            // stalled store only the xattr tree is dirty, so one flush puts.
+            r.fs.meta().test_set_tree_flush(1);
+            let ino = r.fs.meta().lookup(1, "dirty").expect("the entry");
+            r.fs.meta().set_xattr(ino, "user.a", b"free").expect("an xattr on a free store");
+            let (set, took, waits) = on_a_full_stalled_store(r, || r.fs.meta().set_xattr(ino, "user.b", b"stalled"));
+            set.expect("a change whose tree flush fails keeps the error for the commit");
+            assert!(waits >= 1 && took >= STALL, "the flush did not wait the stall limit ({waits} waits in {took:?})");
+        }),
+        ("a put error kept in the node store", |r, io| {
+            let (put, took, _) = on_a_full_stalled_store(r, || r.cs.put(&filler(9, 0)[..8192]));
+            let e = put.expect_err("a put of a new object on a stalled store");
+            assert!(chunk_store::is_store_busy(&e) && took >= STALL, "{e} after {took:?}");
+            io.lock().unwrap().test_keep_put_error(std::io::Error::other(e));
+        }),
+    ];
+    // Each case runs; the test fails at the end with every problem.
+    let mut problems = Vec::new();
+    for (what, keep) in cases {
+        let (r, io) = rig_and_node_store(stall_tuning, None);
+        create(&r.fs, "dirty", 0);
+        keep(&r, &io);
+        let head = r.fs.meta().head_commit();
+        let res = r.manual.drive(STEP, LIMIT, || r.fs.meta().commit());
+        eprintln!("{what}: res={res:?}");
+        problems.extend(stall_busy(&res, what).err());
+        assert_eq!(r.fs.meta().head_commit(), head, "{what}: the head moved after a busy object sync");
+        if let Err(e) = r.manual.drive(STEP, LIMIT, || r.fs.meta().commit()) {
+            problems.push(format!("{what}: the next commit: {e}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Owner answer Q1 of Phase 71: the cut of a commit (`commit_cut_begin`)
+/// flushes each open file under the exclusive gate. A flush that meets a
+/// stalled store gives `MetaError::Busy`, not
+/// `Corrupted("cut: flush of open file ..")`. The errno of the flush says
+/// nothing about busy; the busy mark of the flush itself does (the cut
+/// clears the mark before the flush and takes it after the error).
+///
+/// The rig: a file with written bytes is open. Both upload slots wait in
+/// the held disk and the ordinary open pack is at its object cap, so a put
+/// of the flush waits in the slot wait of the put until the stall limit.
+///
+/// Then the other case (research pitfall P6): a stale busy mark on the
+/// thread before the cut, and a flush that fails for another reason (the
+/// disk fails each pack write, and the put of the flush seals a pack and
+/// uploads it). The cut gives `Corrupted`, not `Busy`.
+#[test]
+fn a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy() {
+    use slicefs_traits::metadata::MetaError;
+    let _dog = watchdog();
+    let r = rig_with(stall_tuning);
+    let (_ino, fh) = create(&r.fs, "open.bin", 0);
+    let data = filler(12, 0);
+    assert!(matches!(request_write(&r.fs, fh, 0, &data, 0), WriteResult::Ok(_)));
+    let (got, took, waits) = on_a_full_stalled_store(&r, || {
+        chunk_store::clear_store_busy();
+        let res = r.fs.commit_cut_begin().map(drop);
+        (res, chunk_store::take_store_busy())
+    });
+    let (res, marked) = got;
+    eprintln!("cut: took={took:?} slot_waits={waits} res={res:?}");
+    assert!(matches!(res, Err(MetaError::Busy { .. })), "the cut on a stalled store gave {res:?}: it must give MetaError::Busy");
+    assert!(marked, "a busy cut cleared the busy mark: a retry loop (retry_busy) tells busy by the mark");
+    assert!(waits >= 1 && took >= STALL, "the flush of the cut did not wait the stall limit ({waits} waits in {took:?})");
+
+    // P6: a stale mark does not make a real error busy.
+    let r = rig_with(stall_tuning);
+    let (_ino, fh) = create(&r.fs, "open.bin", 0);
+    assert!(matches!(request_write(&r.fs, fh, 0, &data, 0), WriteResult::Ok(_)));
+    // The open pack is empty after the sync; then it holds `pack_objects`
+    // objects, so the next new ordinary object seals it (a free slot: the
+    // put uploads it on this thread) and the write of the pack fails.
+    r.manual.drive(STEP, LIMIT, || r.cs.sync()).expect("the sync on a free disk");
+    for n in 0..64 {
+        r.cs.put(&filler(13, n)[..4096]).expect("a put under the object cap");
+    }
+    r.mem.fail_writes(true);
+    chunk_store::mark_store_busy();
+    let (res, marked) = r.manual.drive(STEP, LIMIT, || (r.fs.commit_cut_begin().map(drop), chunk_store::take_store_busy()));
+    r.mem.fail_writes(false);
+    assert!(!marked, "a failed flush that is not busy left the busy mark set ({res:?})");
+    assert!(r.mem.fired(Switch::FailWrites) > 0, "no pack write failed: the flush did not upload ({res:?})");
+    assert!(
+        matches!(&res, Err(MetaError::Corrupted(t)) if t.starts_with("cut: flush of open file")),
+        "a failed flush after a stale busy mark gave {res:?}: it must stay Corrupted"
+    );
+}
+
+/// Holds the pack writes of `mem`, and parks two full packs of `cs` in
+/// their uploads (the shape of `slow_disk`, for a store with no file
+/// system). Returns when both uploads wait in the held disk. The helpers
+/// end after `stop` is set and the disk lets them go; the returned channel
+/// disconnects when both have ended.
+fn hold_both_slots<'s>(cs: &'s ChunkStore, mem: &'s MemShared, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool) -> mpsc::Receiver<()> {
+    mem.hold_writes(true);
+    let (alive, ended) = mpsc::channel::<()>();
+    for h in 0..2u64 {
+        let alive = alive.clone();
+        s.spawn(move || {
+            let _alive = alive;
+            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let mut n = 0;
+            while !stop.load(Ordering::SeqCst) {
+                let _ = cs.put(&filler(h + 20, n));
+                n += 1;
+            }
+        });
+    }
+    let t = Instant::now();
+    while mem.held_writes() < 2 {
+        assert!(t.elapsed() < HELD_WAIT, "the two uploads of the second store did not reach the held disk");
+        // real time: event poll: the held-writes count of the test backend (no event)
+        thread::sleep(Duration::from_millis(2));
+    }
+    ended
+}
+
+/// Owner answer Q1 of Phase 71: a commit whose content sync
+/// (`pre_root_sync`) is busy gives `MetaError::Busy`, not
+/// `Corrupted("commit: content sync failed: ..")`.
+///
+/// The rig: the node store of the commit is free, so its store sync passes.
+/// The content sync is the sync of a second chunk store on the same manual
+/// clock, with the stall limit `STALL` and its own in-memory disk. Both
+/// upload slots of the second store wait in its held disk, and one small
+/// object is in its open pack (under the object cap). So its sync waits in
+/// `flush_wait_slot` and ends busy at the stall limit; it never uploads into
+/// the held disk on the commit thread.
+#[test]
+fn a_commit_whose_content_sync_is_busy_gives_meta_error_busy() {
+    let _dog = watchdog();
+    let r = rig_with(|t| t.slot_stall = STALL);
+    let mem2 = Arc::new(MemShared::new());
+    mem2.hold_with_no_cap(true);
+    let scratch2 = tempfile::tempdir().unwrap();
+    let mut store2 = storage_engine::Store::new(mem2.clone(), mem2.clone(), scratch2.path().to_path_buf());
+    store2.t.pack_bytes = PACK;
+    store2.t.slot_stall = STALL;
+    store2.clock = r.manual.clone() as Arc<dyn Clock>;
+    let cs2 = Arc::new(ChunkStore::new(store2, chunk_store::Options::default()).unwrap());
+    create(&r.fs, "dirty", 0);
+    let head = r.fs.meta().head_commit();
+    let stop = AtomicBool::new(false);
+    let (res, took) = thread::scope(|s| {
+        let _helpers = hold_both_slots(&cs2, &mem2, s, &stop);
+        // The helpers stop and the second disk is freed also when an assert fails.
+        struct Free<'a>(&'a MemShared, &'a AtomicBool);
+        impl Drop for Free<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::SeqCst);
+                self.0.hold_writes(false);
+            }
+        }
+        let _free = Free(&mem2, &stop);
+        cs2.put(b"one small object in the open pack").expect("a put under the object cap");
+        let sync2 = Arc::clone(&cs2);
+        r.fs.meta().set_pre_root_sync(Arc::new(move || sync2.sync().map_err(std::io::Error::other)));
+        let t0 = r.manual.now();
+        r.manual.drive(STEP, LIMIT, || (r.fs.meta().commit(), r.manual.now() - t0))
+    });
+    eprintln!("content sync: took={took:?} res={res:?}");
+    assert_stall_busy(&res, "the commit");
+    assert!(took >= STALL, "the content sync did not wait the stall limit: {took:?}");
+    assert_eq!(r.fs.meta().head_commit(), head, "the head moved after a busy content sync");
+    r.fs.meta().set_pre_root_sync(Arc::new(|| Ok(())));
+}
+
+/// Owner answer Q1 of Phase 71: an xattr value that is too big for its
+/// leaf entry is put like file content (`xattr::spill`). On a stalled store
+/// that put gives `MetaError::Busy` with the stall limit, not a
+/// `MetaError::Io` that holds only the text of the store error.
+#[test]
+fn an_xattr_put_on_a_busy_store_keeps_the_busy_type() {
+    let _dog = watchdog();
+    let r = rig_with(stall_tuning);
+    let (ino, _fh) = create(&r.fs, "x", 0);
+    let big = filler(11, 0)[..16 * 1024].to_vec();
+    let (res, took, waits) = on_a_full_stalled_store(&r, || r.fs.meta().set_xattr(ino, "user.big", &big));
+    eprintln!("xattr spill: took={took:?} slot_waits={waits} res={res:?}");
+    assert_stall_busy(&res, "the xattr put");
+}
+
 /// One round of real uploads on the clock (for a script thread that is a
 /// tracked loop of the clock): first it waits until a busy attempt of the
 /// retry has ended (the count of busy retries moved), so the retry now
@@ -1067,6 +1436,10 @@ const DESTROY_STALL: Duration = Duration::from_secs(1);
 /// still open (a forced unmount). Returns the rig and the inode.
 fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Rig, u64) {
     let r = rig_with_wal(|t| t.slot_stall = DESTROY_STALL, wal);
+    // The no-progress form (Plan 71-09): the stall limit of the busy retry
+    // of the final unit is the slot stall, so a finalize that waits one slot
+    // stall with no upload end gives up the retry at once.
+    r.fs.test_set_stall_limit(DESTROY_STALL);
     let (ino, fh) = create(&r.fs, "open.bin", 0);
     for i in 0..2 {
         match request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
@@ -1079,11 +1452,31 @@ fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Ri
 
 /// The destroy work (`shutdown`) while both upload slots wait in the held
 /// disk and the open pack is full, so the put of the finalize gives up at
-/// the stall limit of the slot wait (`slot_stall`: no upload ends). At that
-/// event the disk is free, so a commit after the finalize can finish.
-/// Returns the result of `shutdown`, the clock time and the slot waits.
+/// the stall limit of the slot wait (`slot_stall`: no upload ends). The
+/// stall limit of the file system is the same (`open_file_at_destroy`), so
+/// the busy retry of the final unit (Plan 71-09) gives up after that first
+/// try: its no-progress time started before it. Since Plan 71-09 the disk
+/// is free only at that give-up (the retry counts `busy_limit`), not at the
+/// end of the slot wait: an upload end before the give-up is progress, and
+/// the retry then makes the final commit (D-14). After the give-up the
+/// #846 branch runs once, so a commit after the finalize (no usable log)
+/// can finish. Returns the result of `shutdown`, the clock time and the
+/// slot waits.
+///
+/// The thread that frees the disk is a tracked loop of the clock (the rule
+/// of `with_slow_disk`, #588): at each step of the clock it reads the count
+/// of busy give-ups. At the first change it stops the helpers, ends the hold,
+/// and waits until both helpers have ended, so their uploads have ended and
+/// the store counted them. The clock does not move during that pass. Since
+/// Plan 71-03 (owner answer Q3) the sync of the commit after the finalize
+/// waits for the held uploads on the clock, and gives the busy error after
+/// `slot_stall` with no progress. A free of the disk off the clock let the
+/// pump of `drive` pass the stall limit of that sync before the uploads
+/// ended.
 fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
     let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
     let got = thread::scope(|s| {
         let helpers = slow_disk(r, s, &stop);
         // The helpers stop and the disk is freed also when an assert fails.
@@ -1091,25 +1484,36 @@ fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // After the fill: its hand-back counts on `slot_wait` too.
         let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
-        let stop = &stop;
-        // The disk is free at an event: the put of the finalize gave up (it
-        // counts one slot wait). Not at a time of the clock: a commit after
-        // the finalize can wait for the held uploads in real time (a sync),
-        // and then the clock does not move. The end of the scope joins the
-        // helpers: with the disk free, their uploads end, and a put that
-        // waits for a slot looks again within the wake cap of the writer.
-        s.spawn(move || {
-            let _helpers = helpers;
-            let t = Instant::now();
-            while r.fs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < HELD_WAIT {
-                // real time: event poll: the slot-wait count of the store (no event)
-                thread::sleep(Duration::from_millis(2));
-            }
-            stop.store(true, Ordering::SeqCst);
-            r.mem.hold_writes(false);
-        });
+        let gave_up = r.fs.busy_counters().snapshot().busy_limit;
+        let (stop, done, freed) = (&stop, &done, &freed);
+        // A destroy that gives up and returns before the disk thread saw the
+        // count: the guard moves the clock one step, so the thread wakes,
+        // frees the disk and ends (also when the destroy panics).
+        let _end_disk = EndDisk { r, done, freed };
         let t0 = r.manual.now();
         r.manual.drive(STEP, LIMIT, || {
+            let (tracked, is_tracked) = mpsc::channel();
+            // The disk is free at an event: the busy retry of the final unit
+            // gave up (it counts one `busy_limit`). Not at a time of the clock.
+            s.spawn(move || {
+                // The clock does not move while this loop runs its pass.
+                let _track = r.manual.track("the free of the disk at the give-up of the final unit");
+                tracked.send(()).unwrap();
+                let start = r.manual.now();
+                while r.fs.busy_counters().snapshot().busy_limit == gave_up && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
+                    r.manual.sleep(STEP);
+                }
+                stop.store(true, Ordering::SeqCst);
+                r.mem.hold_writes(false);
+                // An event: the channel disconnects when both helpers have
+                // ended, so their uploads have ended.
+                for () in helpers.iter() {}
+                freed.store(true, Ordering::SeqCst);
+            });
+            // The destroy starts only when the clock tracks the disk thread.
+            // The clock does not move in this wait: `drive` tracks this
+            // closure as running. A hang here ends at the watchdog.
+            is_tracked.recv().expect("the disk thread ended before it was tracked");
             // No hand-back: the destroy thread waits by the rule of the engine.
             let committed = r.fs.shutdown();
             (committed, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
@@ -1173,21 +1577,25 @@ fn a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest() {
 /// The `Truncate` arm of the replay of a write log (D-10 (1) of Phase 71,
 /// the same shape as #846 and #792). The open with `O_TRUNC` of the arm puts
 /// the empty manifest page (`setattr_size_open` to 0), so it can meet a busy
-/// store. Before the fix the arm counted a failed open as a skipped record
-/// and went on: the later write of the log went on the old bytes, the
-/// replay ended Ok, and the commit after a replay covers the log. The file
-/// then kept the old tail and the old size for good.
+/// store. Before #847 the arm counted a failed open as a skipped record and
+/// went on: the later write of the log went on the old bytes, the replay
+/// ended Ok, and the commit after a replay covers the log. The file then
+/// kept the old tail and the old size for good.
 ///
 /// Here the file holds 1 MiB. The log has a truncate and a write of 3000
 /// bytes. Both upload slots wait in the held disk and the ordinary open pack
 /// is at its object count, so the new empty manifest page finds no slot and
-/// its put gives up at the stall limit. At that event the disk is free (the
-/// later puts of the replay work). A truncate that did not replay must fail
-/// the replay, so the log stays for the next mount.
+/// its put gives up at the slot stall (1 s). Since Phase 71 the open waits
+/// on the retry while the store makes progress (D-10). The disk stays held
+/// for the whole replay (no progress), so the open gives up at the stall
+/// limit of the file system (7 s here). A truncate that did not replay must
+/// fail the replay, so the log stays for the next mount. The disk is free
+/// after the replay.
 #[test]
 fn a_busy_truncate_in_a_replay_fails_the_replay() {
     use slicefs_cli::oplog::{self, Op, Record};
     const STALL: Duration = Duration::from_secs(1);
+    const STALL_LIMIT: Duration = Duration::from_secs(7);
     let _dog = watchdog();
     // The ordinary open pack is at its object count when `fill_to_the_cap`
     // ends: a new small node (the empty manifest page) finds no slot.
@@ -1195,6 +1603,7 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
         t.pack_objects = 64;
         t.slot_stall = STALL;
     });
+    r.fs.test_set_stall_limit(STALL_LIMIT);
     let (ino, fh) = create(&r.fs, "t.bin", 0);
     match request_write(&r.fs, fh, 0, &piece(0), 0) {
         WriteResult::Ok(n) => assert_eq!(n as usize, MIB),
@@ -1209,38 +1618,117 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
         Record { time, op: Op::Write { ino, offset: 0, data: short.clone() } }.encode(),
     ];
     let stop = AtomicBool::new(false);
-    let (replayed, counted) = thread::scope(|s| {
-        let helpers = slow_disk(&r, s, &stop);
-        // The helpers stop and the disk is freed also when an assert fails.
+    let (replayed, counted, waited, ended) = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed when the scope ends, also
+        // when an assert fails.
         let _end = FreeDisk(&r, &stop);
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // After the fill: its hand-back counts on `slot_wait` too.
         let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
-        let (r, stop) = (&r, &stop);
-        // The disk is free at an event: the put of the truncate gave up (it
-        // counts one slot wait). The end of the scope joins the helpers.
-        s.spawn(move || {
-            let _helpers = helpers;
-            let t = Instant::now();
-            while r.fs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < HELD_WAIT {
-                // real time: event poll: the slot-wait count of the store (no event)
-                thread::sleep(Duration::from_millis(2));
-            }
-            stop.store(true, Ordering::SeqCst);
-            r.mem.hold_writes(false);
-        });
+        let ended_before = r.fs.content().progress();
+        // The bound is above the stall limit plus one pause.
+        assert!(LIMIT > STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX);
         r.manual.drive(STEP, LIMIT, || {
+            let start = r.manual.now();
             // No hand-back: the replay runs before the park of a mount.
             let replayed = oplog::replay(&r.fs, &records);
-            (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
+            let waited = r.manual.now() - start;
+            (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits, waited, r.fs.content().progress() - ended_before)
         })
     });
     let size = r.fs.test_getattr(ino).map(|m| m.size);
-    eprintln!("busy truncate in a replay: replay={replayed:?} slot_waits={counted} size={size:?}");
+    eprintln!("busy truncate in a replay: replay={replayed:?} slot_waits={counted} waited={waited:?} size={size:?}");
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
-    assert!(counted >= 1, "no put of the replay waited the stall limit for a slot: the store was not busy for the truncate");
+    assert!(counted >= 1, "no put of the replay waited the slot stall: the store was not busy for the truncate");
+    assert_eq!(ended, 0, "an upload ended while the disk was held: the store made progress");
     let e = replayed.expect_err("a truncate that did not replay must fail the replay: the log must stay");
-    assert!(e.contains("truncate"), "the error must name the truncate: {e}");
+    assert!(e.starts_with(&format!("write log record 0 (truncate) did not replay: errno 5: Truncate {{ ino: {ino} }}")), "the error must name the truncate and its inode: {e}");
+    assert!(e.contains("; the store made no progress for 7 s"), "the error must name the stall: {e}");
+    assert!(
+        waited >= STALL_LIMIT && waited < STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX,
+        "the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause), not at the first busy result: {waited:?}"
+    );
+}
+
+/// D-10, D-11: a record of each kind that puts (a write, a symbolic link,
+/// a size change, a release and a flush of a replay handle), on a store with no
+/// progress. Both upload slots wait in the held disk, the ordinary open pack
+/// is at its object count, and a put gives up at the slot stall (1 s). The
+/// replay waits on the retry and gives up at the stall limit of the file
+/// system (7 s here), not at the first busy result. The error names the
+/// record, its kind, its inode and the reason. A give-up is never counted as
+/// applied: the replay fails, so the log stays.
+#[test]
+fn a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit() {
+    use slicefs_cli::oplog::{self, Op, Record};
+    const STALL: Duration = Duration::from_secs(1);
+    const STALL_LIMIT: Duration = Duration::from_secs(7);
+    type Ops = fn(u64) -> Vec<Op>;
+    let _dog = watchdog();
+    let cases: [(&str, Ops); 5] = [
+        // A new file (a write over stored bytes goes to an overlay in RAM)
+        // and 4 MiB: the stream steps of the write put during the record.
+        ("write", |_| {
+            vec![
+                Op::Create { parent: 1, name: "w.bin".into(), mode: S_IFREG | 0o644, umask: 0o022, uid: 501, gid: 20, flags: libc::O_RDWR, ino: 1000 },
+                Op::Write { ino: 1000, offset: 0, data: [piece(1), piece(2), piece(3), piece(4)].concat() },
+            ]
+        }),
+        ("symlink", |_| vec![Op::Symlink { parent: 1, name: "l".into(), target: "the/target/of/a/busy/symlink".into(), uid: 501, gid: 20, ino: 1000 }]),
+        ("setattr", |ino| vec![Op::Setattr { ino, mode: None, uid: None, gid: None, size: Some(3000), atime: None, mtime: None }]),
+        ("release", |ino| vec![Op::Write { ino, offset: 0, data: vec![7; 3000] }, Op::Release { ino }]),
+        // A new file: the write of 3000 bytes makes no put, the flush does.
+        ("flush", |_| {
+            vec![
+                Op::Create { parent: 1, name: "f.bin".into(), mode: S_IFREG | 0o644, umask: 0o022, uid: 501, gid: 20, flags: libc::O_RDWR, ino: 1000 },
+                Op::Write { ino: 1000, offset: 0, data: vec![7; 3000] },
+                Op::Flush { ino: 1000 },
+            ]
+        }),
+    ];
+    assert!(LIMIT > STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX);
+    for (what, ops) in cases {
+        let r = rig_with(|t| {
+            t.pack_objects = 64;
+            t.slot_stall = STALL;
+        });
+        r.fs.test_set_stall_limit(STALL_LIMIT);
+        let (ino, fh) = create(&r.fs, "t.bin", 0);
+        assert!(matches!(request_write(&r.fs, fh, 0, &piece(0), 0), WriteResult::Ok(_)), "{what}: write");
+        assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "{what}: release");
+        r.fs.meta().commit().expect("the commit of the file");
+        let ops = ops(ino);
+        let (last, of) = (ops.len() - 1, if matches!(what, "write" | "symlink" | "flush") { 1000 } else { ino });
+        let records: Vec<_> = ops.into_iter().map(|op| Record { time: (1_700_000_000, 0), op }.encode()).collect();
+        let stop = AtomicBool::new(false);
+        let (replayed, counted, waited, ended) = thread::scope(|s| {
+            slow_disk(&r, s, &stop);
+            // The helpers stop and the disk is freed when the scope ends.
+            let _end = FreeDisk(&r, &stop);
+            r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+            let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
+            let ended_before = r.fs.content().progress();
+            r.manual.drive(STEP, LIMIT, || {
+                let start = r.manual.now();
+                // No hand-back: the replay runs before the park of a mount.
+                let replayed = oplog::replay(&r.fs, &records);
+                let waited = r.manual.now() - start;
+                (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits, waited, r.fs.content().progress() - ended_before)
+            })
+        });
+        eprintln!("busy {what} with no progress: replay={replayed:?} slot_waits={counted} waited={waited:?}");
+        assert!(counted >= 1, "{what}: no put of the replay waited the slot stall: the store was not busy for it");
+        assert_eq!(ended, 0, "{what}: an upload ended while the disk was held");
+        let e = replayed.expect_err(what);
+        assert!(e.starts_with(&format!("write log record {last} ({what}) did not replay: errno 5: ")), "{what}: {e}");
+        assert!(e.contains(&format!("ino: {of}")), "{what}: the error must name the inode {of}: {e}");
+        assert!(e.ends_with("; the store made no progress for 7 s"), "{what}: the error must name the stall: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX,
+            "{what}: the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause): {waited:?}"
+        );
+    }
 }
 
 // ── A store read error of the inode in a replay (#846 review CR-02, WR-03) ──

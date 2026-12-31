@@ -45,6 +45,8 @@ pub mod per_op;
 pub mod periodic;
 
 pub use flush_on_fsync::FlushOnFsyncWal;
+#[cfg(test)]
+pub(crate) use journal::head_write_err;
 pub use no_wal::NoWal;
 pub use per_op::PerOpWal;
 pub use periodic::PeriodicWal;

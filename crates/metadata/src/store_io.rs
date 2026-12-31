@@ -114,14 +114,39 @@ pub fn get_object(cs: &ChunkStore, key: &ObjectKey) -> chunk_store::Result<Vec<u
     cs.read(&to_id(key))
 }
 
+/// The one mapping of a store error to a [`MetaError`] at the metadata
+/// boundary (owner answer Q1 of Phase 71). A busy store error
+/// ([`chunk_store::is_store_busy`]) becomes [`MetaError::Busy`], with the
+/// stall limit of a stall exit ([`chunk_store::store_busy_limit`]) and the
+/// error as its source (inside `io::Error::other`, where `is_store_busy`
+/// still finds it). Any other error gets the old mapping of the site:
+/// `other(e)`, with the same value.
+///
+/// Give it the value that `is_store_busy` knows: a `chunk_store::Error`, or
+/// an `io::Error` that wraps one. The bare inner `io::Error` of
+/// `chunk_store::Error::Io` and a whole `prolly::Error` are never busy for
+/// it.
+pub fn busy_or<E>(e: E, other: impl FnOnce(E) -> MetaError) -> MetaError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if chunk_store::is_store_busy(&e) {
+        let stall = chunk_store::store_busy_limit(&e);
+        return MetaError::busy(stall, Some(io::Error::other(e)));
+    }
+    other(e)
+}
+
 /// The metadata error for a node `what` that could not be read: an I/O error
 /// stays an I/O error; a missing, damaged or unknown-hash node is corrupt
 /// metadata (every node that a root refers to must be there).
 pub fn node_err(what: &str, key: &ObjectKey, e: chunk_store::Error) -> MetaError {
-    match e {
+    // `busy_or` gets the whole store error: the inner `io::Error` of
+    // `Error::Io` is not busy for `is_store_busy`.
+    busy_or(e, |e| match e {
         chunk_store::Error::Io(io) => MetaError::Io(io),
         e => MetaError::Corrupted(format!("{what} {key:?}: {e}")),
-    }
+    })
 }
 
 /// Read-only node access on a shared chunk store, without the `StoreIo`
@@ -246,13 +271,24 @@ impl StoreIo {
     /// (a mount opens its branch through `slicefs_cli::content`, with the node
     /// id of the header as the store id), so it uses a fixed store id.
     pub fn open_on(root: impl Into<PathBuf>, branch: &str) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
+        Self::open_on_with(root, branch, storage::FileSync::Full)
+    }
+
+    /// [`StoreIo::open_on`] with the sync `sync` of the store folder and of
+    /// the journal. `FileSync::Skip` is only for a test whose store is in a
+    /// temporary folder: then the real time of the test does not follow the
+    /// sync time of the disk (#907). Every other opener of the same folder in
+    /// the process must use the same sync (`dir_store_with`): a handle of
+    /// another sync replaces the shared handle of the folder.
+    pub fn open_on_with(root: impl Into<PathBuf>, branch: &str, sync: storage::FileSync) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
         let root = root.into();
         let opts = crate::refs::options();
-        let store = ChunkStore::prepare(chunk_store::engine::dir_store(&root).map_err(io::Error::other)?, &opts).map_err(io::Error::other)?;
+        let store = ChunkStore::prepare(chunk_store::engine::dir_store_with(&root, sync).map_err(io::Error::other)?, &opts).map_err(io::Error::other)?;
         // A fixed id of the store: this helper has no header. A lease of a dead
         // writer on this journal folder is then taken at once (liveness proof, row 1).
         let take = storage_engine::OpenOptions { store_id: Some(*b"slicefs-test-sto"), ..storage_engine::OpenOptions::default() };
-        let (writer, log) = storage_engine::BranchLog::open_with(&store, branch, &storage_engine::DirHome::new(&root.join("local")), &take)
+        let home = storage_engine::DirHome::new(&root.join("local")).with_sync(sync);
+        let (writer, log) = storage_engine::BranchLog::open_with(&store, branch, &home, &take)
             .map_err(|e| io::Error::other(chunk_store::engine::map_err(e)))?;
         let cs = ChunkStore::on_branch(store, writer, opts).map_err(io::Error::other)?;
         Ok((Self::new(root, Arc::new(cs)), Arc::new(log)))
@@ -420,5 +456,32 @@ mod tests {
         assert_eq!((io.unsynced_count(), io.sync_count()), (0, 1));
         io.sync_written().unwrap();
         assert_eq!(io.sync_count(), 1);
+    }
+
+    /// An open of a `StoreIo` with its journal in a folder.
+    type Open = dyn Fn(&Path) -> io::Result<(StoreIo, Arc<storage_engine::BranchLog>)>;
+
+    /// The disk syncs on this thread of an open with `open`, a put, a sync
+    /// of the written nodes and a close, in a new folder.
+    fn syncs_of(open: &Open) -> u64 {
+        let dir = TempDir::new().unwrap();
+        let before = storage::syncs_on_this_thread();
+        let (mut io, log) = open(dir.path()).unwrap();
+        io.put_node(b"x");
+        io.sync_written().unwrap();
+        let cs = Arc::clone(io.store());
+        drop((io, log));
+        cs.close().unwrap();
+        storage::syncs_on_this_thread() - before
+    }
+
+    /// #907: `open_on_with` with `FileSync::Skip` makes no disk sync, in the
+    /// store folder and in the journal, so a test on it does not wait for the
+    /// disk. `open_on` keeps the full sync.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn open_on_with_skip_makes_no_disk_sync() {
+        assert_eq!(syncs_of(&|d| StoreIo::open_on_with(d, "main", storage::FileSync::Skip)), 0);
+        assert!(syncs_of(&|d| StoreIo::open_on(d, "main")) > 0, "open_on makes the store durable");
     }
 }

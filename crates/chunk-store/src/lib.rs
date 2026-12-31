@@ -70,22 +70,48 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// calling thread (see [`take_store_busy`]).
 fn slot_busy(limit: Duration) -> Error {
     mark_store_busy();
+    busy_error(limit, storage_engine::HandBack::current() != Some(limit))
+}
+
+/// The busy error of a store wait that ended after `limit`: a stall exit
+/// (`stall`: no pack upload ended for the stall limit) or a hand-back exit.
+/// It does not set the busy mark. [`slot_busy`] and [`test_busy_error`]
+/// build the error here, so both give the same value.
+fn busy_error(limit: Duration, stall: bool) -> Error {
     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
-    let msg = match storage_engine::HandBack::current() == Some(limit) {
-        true => format!("the chunk store waited {secs} for a free upload slot of a pack"),
-        false => format!("no pack upload of the store ended for {secs} (the upload slots stay full)"),
+    let msg = match stall {
+        false => format!("the chunk store waited {secs} for a free upload slot of a pack"),
+        true => format!("no pack upload of the store ended for {secs} (the upload slots stay full)"),
     };
-    Error::Io(io::Error::new(io::ErrorKind::TimedOut, StoreWaitTimeout(msg)))
+    Error::Io(io::Error::new(io::ErrorKind::TimedOut, StoreWaitTimeout { msg, limit, stall }))
+}
+
+/// The busy error of a store wait that ended after `limit`, as a real busy
+/// exit gives it: the same text, the limit and the exit kind (`stall`: no
+/// pack upload ended for the stall limit; else a hand-back exit). It does
+/// not set the busy mark of the thread: a test that needs the mark gets it
+/// from a real busy exit.
+///
+/// For tests of the workspace only (Phase 71: the exit codes of the CLI).
+/// Not a stable API.
+#[doc(hidden)]
+pub fn test_busy_error(limit: Duration, stall: bool) -> Error {
+    busy_error(limit, stall)
 }
 
 /// The inner error of `slot_busy`: a caller tells it from a disk error,
-/// which fails the store.
+/// which fails the store. It keeps the limit of the wait and the exit kind
+/// (`stall`: no upload ended for the stall limit; else a hand-back exit).
 #[derive(Debug)]
-struct StoreWaitTimeout(String);
+struct StoreWaitTimeout {
+    msg: String,
+    limit: Duration,
+    stall: bool,
+}
 
 impl std::fmt::Display for StoreWaitTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.msg)
     }
 }
 
@@ -111,6 +137,22 @@ pub fn is_store_busy(e: &(dyn std::error::Error + 'static)) -> bool {
         return e.get_ref().is_some_and(|inner| is_store_busy(inner));
     }
     false
+}
+
+/// The stall limit of a busy error ([`is_store_busy`]) whose wait ended
+/// because no pack upload of the store ended for that limit. `None` for a
+/// busy error of a hand-back exit (the store can have made progress during
+/// that wait), and for any other error. `e` is looked at as in
+/// [`is_store_busy`].
+pub fn store_busy_limit(e: &(dyn std::error::Error + 'static)) -> Option<Duration> {
+    if let Some(Error::Io(io)) = e.downcast_ref::<Error>() {
+        return io.get_ref().and_then(|r| r.downcast_ref::<StoreWaitTimeout>()).filter(|w| w.stall).map(|w| w.limit);
+    }
+    // `io::Error::source` skips the wrapped error, so look at it directly.
+    if let Some(e) = e.downcast_ref::<io::Error>() {
+        return e.get_ref().and_then(|inner| store_busy_limit(inner));
+    }
+    None
 }
 
 thread_local! {
@@ -263,6 +305,45 @@ mod store_busy_tests {
         assert!(!take_store_busy(), "a lost lease is not busy: {e}");
         let e = crate::engine::map_err(storage_engine::Error::Stopped);
         assert!(!take_store_busy(), "a stopped call is not busy: {e}");
+    }
+
+    /// The busy error keeps the exit kind of its wait (owner answer Q1 of
+    /// Phase 71): a stall exit gives its stall limit, a hand-back exit gives
+    /// none (the store can have made progress during that wait). Both are
+    /// busy, also inside an `io::Error::other` (as a commit wraps them).
+    /// `test_busy_error` gives the same value and sets no busy mark.
+    #[test]
+    fn a_hand_back_busy_error_has_no_stall_limit() {
+        use std::error::Error as _;
+        clear_store_busy();
+        let limit = Duration::from_secs(10);
+        let hand_back = {
+            let _scope = storage_engine::HandBack::enter(Some(limit));
+            crate::engine::map_err(storage_engine::Error::Busy(limit))
+        };
+        let stall = crate::engine::map_err(storage_engine::Error::Busy(limit));
+        assert!(take_store_busy(), "a real busy exit sets the mark");
+        for (e, want) in [(&hand_back, None), (&stall, Some(limit))] {
+            assert!(is_store_busy(e), "not busy: {e}");
+            assert_eq!(store_busy_limit(e), want, "{e}");
+            let wrapped = io::Error::other(Error::Io(io::Error::new(io::ErrorKind::TimedOut, e.source().unwrap().to_string())));
+            assert_eq!(store_busy_limit(&wrapped), None, "a copy of the text is not the busy error: {e}");
+        }
+        assert_eq!(store_busy_limit(&io::Error::other(stall)), Some(limit), "the limit is found through io::Error::other");
+        assert_eq!(store_busy_limit(&io::Error::other(hand_back)), None);
+        let other = crate::engine::map_err(storage_engine::Error::LeaseLost);
+        assert_eq!(store_busy_limit(&other), None, "a lost lease is not busy: {other}");
+        // The test constructor gives the value of a real exit, with no mark.
+        let made = test_busy_error(limit, true);
+        assert!(!take_store_busy(), "test_busy_error set the busy mark");
+        assert!(is_store_busy(&made));
+        assert_eq!(store_busy_limit(&made), Some(limit));
+        assert_eq!(made.to_string(), crate::engine::map_err(storage_engine::Error::Busy(limit)).to_string());
+        let made = test_busy_error(limit, false);
+        assert!(is_store_busy(&made));
+        assert_eq!(store_busy_limit(&made), None);
+        assert!(made.to_string().contains("the chunk store waited 10 s for a free upload slot of a pack"), "{made}");
+        clear_store_busy();
     }
 
     #[test]

@@ -1,0 +1,60 @@
+# 71-17 rig proof (temporary knobs, not committed: DBG_UPLOAD_DELAY_MS sleeps in Core::upload after write_pack, before the count of the upload end; DBG_OPEN_DELAY_MS sleeps in before_open of f002; DBG_RIG_NEED1 steps the clock with one waiter, as the old rig did; DBG_RIG_FULLSTEP steps a whole second, past a deadline, as the old rig did)
+
+## A. New rig + fixed product (this commit)
+[DBG_UPLOAD_DELAY_MS=30] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_UPLOAD_DELAY_MS=30] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_UPLOAD_DELAY_MS=30] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_UPLOAD_DELAY_MS=30] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_UPLOAD_DELAY_MS=30] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_OPEN_DELAY_MS=200] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_OPEN_DELAY_MS=200] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_OPEN_DELAY_MS=200] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_OPEN_DELAY_MS=200] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_OPEN_DELAY_MS=200] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_OPEN_DELAY_MS=200 DBG_RIG_NEED1=1] the seed on a busy store: exit 75 after 14s, 4 waits gave up assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s 
+[DBG_OPEN_DELAY_MS=200 DBG_RIG_NEED1=1] the seed on a busy store: exit 75 after 14s, 4 waits gave up assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s 
+[DBG_OPEN_DELAY_MS=200 DBG_RIG_NEED1=1] the seed on a busy store: exit 75 after 14s, 4 waits gave up assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s 
+[DBG_OPEN_DELAY_MS=200 DBG_RIG_NEED1=1] the seed on a busy store: exit 75 after 14s, 4 waits gave up assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s 
+[DBG_OPEN_DELAY_MS=200 DBG_RIG_NEED1=1] the seed on a busy store: exit 75 after 21s, 4 waits gave up assertion `left == right` failed: the seed gave up after 21s, not at the stall limit 7s 
+[DBG_RIG_FULLSTEP=1] the seed on a busy store: exit 75 after 7.85s, 4 waits gave up assertion `left == right` failed: the seed gave up after 7.85s, not at the stall limit 7s 
+[DBG_RIG_FULLSTEP=1] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_RIG_FULLSTEP=1] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_RIG_FULLSTEP=1] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+[DBG_RIG_FULLSTEP=1] the seed on a busy store: exit 75 after 7s, 4 waits gave up 
+
+## B. Old rig + old product (49e4cbbf): the CI failure, reproduced by the upload delay
+[no knob] seed on a busy store: exit 75 after 7s 
+[no knob] seed on a busy store: exit 75 after 7s 
+[no knob] seed on a busy store: exit 75 after 7s 
+[no knob] seed on a busy store: exit 75 after 7s 
+[no knob] seed on a busy store: exit 75 after 7s 
+[no knob] seed on a busy store: exit 75 after 7s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 28s the seed gave up after 28s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 21s the seed gave up after 21s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 28s the seed gave up after 28s, not at the stall limit 7s 
+
+## C. Old rig + fixed product: the rig alone still fails (14.85 s is the CI value)
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 7.85s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 7.85s 
+[DBG_UPLOAD_DELAY_MS=30] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 14s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 7.85s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 7s 
+[DBG_UPLOAD_DELAY_MS=100] seed on a busy store: exit 75 after 14.85s the seed gave up after 14.85s, not at the stall limit 7s 
+[DBG_UPLOAD_DELAY_MS=100] import (tar view false) on a busy store: exit 75 after 7s import (tar view true) on a busy store: exit 75 after 7s 
+[DBG_UPLOAD_DELAY_MS=100] import (tar view false) on a busy store: exit 75 after 7s import (tar view true) on a busy store: exit 75 after 7s 
+[DBG_UPLOAD_DELAY_MS=100] import (tar view false) on a busy store: exit 75 after 7s import (tar view true) on a busy store: exit 75 after 7s 

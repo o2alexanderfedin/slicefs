@@ -1,0 +1,112 @@
+# 71-18 red evidence; product of HEAD 165bd034 (engine unchanged), new tests in the working tree
+## cargo test -p slicefs-cli --test busy_exit_codes -- one_stall (command level)
+the offline root commit on a busy store: exit 75 after 14s, 2 waits gave up: write log replay failed: write log record 2 (release) did not replay: errno 5: Release { ino: 3 }; the store made no progress for 7 s; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+  left: 14s
+ right: 7s
+test offline_root_commit_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit ... FAILED
+the root keep on a busy store: exit 75 after 14s, 2 waits gave up: the write log of tmp/01a2c52c-1a68-7c09-a6f3-fe94bd0302ca did not replay, so nothing was kept: write log replay failed: write log record 2 (release) did not replay: errno 5: Release { ino: 3 }; the store made no progress for 7 s; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+  left: 14s
+ right: 7s
+test root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit ... FAILED
+the rehash on a busy store: exit 75 after 7s, 1 waits gave up: rehash stopped before the switch: cannot write a new object: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full). The copy in <tmp>/copy is not done and is refused at open; run the same slicefs rehash command again to finish it.
+test rehash_into_a_busy_copy_gives_up_at_one_stall_limit ... ok
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 4 filtered out; finished in 13.32s
+
+## cargo test -p storage-engine --test upload_slots gu0 (engine unit; gu02-gu04 are guards: green on the base)
+test gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends ... FAILED
+test gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall ... ok
+test gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again ... ok
+test gu03_a_hand_back_is_no_give_up ... ok
+
+thread 'gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends' (143064740) panicked at crates/storage-engine/tests/upload_slots.rs:2097:13:
+a put after the give-up waits on the clock: it does not end at once
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.02s
+
+
+## cargo test -p chunk-store --test upload_slots a_close_after (the embedder case)
+test a_close_after_a_busy_put_with_no_progress_ends_at_once ... FAILED
+
+thread 'a_close_after_a_busy_put_with_no_progress_ends_at_once' (143068733) panicked at crates/chunk-store/tests/upload_slots.rs:973:9:
+close() after a busy put waits on the clock: it does not end at once
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.11s
+
+
+## cargo test -p slicefs --lib a_retry_after_a_give_up (retry_busy)
+test handlers::tests::a_retry_after_a_give_up_with_no_progress_gives_up_after_its_first_attempt ... FAILED
+
+thread 'handlers::tests::a_retry_after_a_give_up_with_no_progress_gives_up_after_its_first_attempt' (143078160) panicked at crates/slicefs/src/handlers.rs:1449:9:
+assertion `left == right` failed: a retry after a give-up with no progress since then must give up at once
+  left: 10s
+ right: 0ns
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 958 filtered out; finished in 0.57s
+
+
+## The #851 gap after a give-up (seen once on Linux, 71-18-linux.log: sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress and eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall at upload_slots.rs:701, Busy(60s))
+## Rig proof with a temporary delay after write_pack (DBG_UPLOAD_DELAY_MS=30, not committed):
+== rig fixed, DBG_UPLOAD_DELAY_MS=30, run 1
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.11s
+== rig fixed, DBG_UPLOAD_DELAY_MS=30, run 2
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.11s
+== rig fixed, DBG_UPLOAD_DELAY_MS=30, run 3
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.11s
+== rig old, DBG_UPLOAD_DELAY_MS=30, run 1
+thread 'eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall' (143706458) panicked at crates/storage-engine/tests/upload_slots.rs:701:28:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+thread 'sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (143706459) panicked at crates/storage-engine/tests/upload_slots.rs:701:28:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.01s
+== rig old, DBG_UPLOAD_DELAY_MS=30, run 2
+thread 'eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall' (143706532) panicked at crates/storage-engine/tests/upload_slots.rs:701:28:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+thread 'sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (143706533) panicked at crates/storage-engine/tests/upload_slots.rs:701:28:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.01s
+== rig old, DBG_UPLOAD_DELAY_MS=30, run 3
+thread 'sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (143706620) panicked at crates/storage-engine/tests/upload_slots.rs:701:28:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+thread 'eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall' (143706619) panicked at crates/storage-engine/tests/upload_slots.rs:701:28:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.01s
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p storage-engine --test upload_slots
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p storage-engine --test seal
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p chunk-store --test upload_slots
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p slicefs-cli --test busy_exit_codes
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p slicefs-cli --test upload_slot_waits
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p storage-engine --test upload_slots
+thread 'gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again' (143713454) panicked at crates/storage-engine/tests/upload_slots.rs:2276:37:
+test result: FAILED. 53 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p storage-engine --test seal
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p chunk-store --test upload_slots
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.57s
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p slicefs-cli --test busy_exit_codes
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+== fixed rigs, DBG_UPLOAD_DELAY_MS=30: cargo test -p slicefs-cli --test upload_slot_waits
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+== gu04 fixed rig, DBG_UPLOAD_DELAY_MS=30, run 1
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+== gu04 fixed rig, DBG_UPLOAD_DELAY_MS=30, run 2
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+== gu04 fixed rig, DBG_UPLOAD_DELAY_MS=30, run 3
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+== DBG_UPLOAD_DELAY_MS=30: store_busy_tests
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.29s
+== DBG_UPLOAD_DELAY_MS=30: slicefs --lib e2e_ rel02 wr01 busy
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 925 filtered out; finished in 6.18s
+
+## gu07 on HEAD 11bb951e + the test seam (Writer::test_after_write, conformance feature): red
+test gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count ... FAILED
+
+thread 'gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count' (143759610) panicked at crates/storage-engine/tests/upload_slots.rs:2382:13:
+a put after the writes returned ended at once with Err(Busy(60s)) at 60s: the store made progress since the give-up
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.01s
+
+
+## The gap of #851 in a busy retry (advisor finding; code of c59fac98 + this test): red
+test handlers::tests::a_write_that_returned_is_progress_for_a_busy_retry ... FAILED
+panicked: the retry gave up after 10s: a write returned at 9 s, so the store made progress then
+
+## The unmount exception extended (owner decision), red on HEAD f78ab68c + the test
+test patient_wait_tests::e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes ... FAILED
+no-wal destroy after a busy release: committed=false slot_waits=1 took=4s; failure: the store of open files failed at the unmount: inode 3 (errno 5) ...; next mount: read saved.bin: errno 5

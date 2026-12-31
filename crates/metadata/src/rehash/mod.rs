@@ -140,8 +140,10 @@ pub struct Stats {
 pub enum RehashError {
     #[error("cannot read the {what} {}: {source}", .key.to_hex())]
     Read { what: &'static str, key: ObjectKey, source: chunk_store::Error },
+    /// The put failed. The chunk-store error is the source, so a busy store
+    /// stays visible in the chain (owner answer Q2 of Phase 71: exit 75).
     #[error("cannot write a new object: {0}")]
-    Write(chunk_store::Error),
+    Write(#[source] chunk_store::Error),
     #[error("damaged metadata: {0}")]
     Corrupt(String),
     #[error("rehash temp files: {0}")]
@@ -150,6 +152,22 @@ pub enum RehashError {
     WrongHasher { store: &'static str, target: &'static str },
     #[error("stopped after {0} rewritten values")]
     Stopped(u64),
+}
+
+/// The rehash error of a failed walk of the pages of `old` (a `what`).
+///
+/// A busy store (owner answer Q1 of Phase 71) is not damage: it gives
+/// `RehashError::Io` with the `MetaError::Busy` inside, and no new variant
+/// of `RehashError`. `io::Error::source` skips the wrapped error, so a
+/// caller finds it with `get_ref()` and then `downcast_ref::<MetaError>()`
+/// on that `io::Error` (the lookup of the exit code of the CLI).
+fn walk_err(what: &str, old: &ObjectKey, e: slicefs_traits::metadata::MetaError) -> RehashError {
+    use slicefs_traits::metadata::MetaError;
+    match e {
+        MetaError::Io(io) => RehashError::Io(io),
+        e @ MetaError::Busy { .. } => RehashError::Io(std::io::Error::other(e)),
+        e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
+    }
 }
 
 struct Walker<'c, 'a> {
@@ -492,10 +510,7 @@ impl Walker<'_, '_> {
         if let Some(e) = failed {
             return Err(e);
         }
-        walked.map_err(|e| match e {
-            slicefs_traits::metadata::MetaError::Io(io) => RehashError::Io(io),
-            e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
-        })?;
+        walked.map_err(|e| walk_err(what, &old, e))?;
         let new = match w {
             Some(w) => Some(w.finish().map_err(RehashError::Write)?),
             None => None,
@@ -657,6 +672,27 @@ mod tests {
 
     const KEYED: &dyn ObjectHasher = &TestKeyedBlake3;
     const BLAKE3: &dyn ObjectHasher = &Blake3_256;
+
+    /// Owner answer Q1 of Phase 71: a busy walk gives `RehashError::Io`
+    /// with the `MetaError::Busy` inside, not `RehashError::Corrupt` (a busy
+    /// store is not damage). `io::Error::source` skips the wrapped error, so
+    /// the lookup is `get_ref` and then `downcast_ref::<MetaError>`.
+    #[test]
+    fn a_busy_rehash_error_keeps_meta_error_busy_in_its_chain() {
+        use slicefs_traits::metadata::MetaError;
+        let busy = MetaError::busy(Some(std::time::Duration::from_secs(60)), None);
+        match walk_err("manifest list", &ObjectKey::ZERO, busy) {
+            RehashError::Io(io) => {
+                let inner = io.get_ref().and_then(|r| r.downcast_ref::<MetaError>());
+                assert!(matches!(inner, Some(MetaError::Busy { stall: Some(_), .. })), "{io:?}");
+            }
+            e => panic!("a busy walk gave {e:?}"),
+        }
+        let damaged = walk_err("manifest list", &ObjectKey::ZERO, MetaError::Corrupted("bad page".into()));
+        assert!(matches!(&damaged, RehashError::Corrupt(t) if t.ends_with(": corrupted data: bad page")), "{damaged:?}");
+        let io = walk_err("manifest list", &ObjectKey::ZERO, MetaError::Io(std::io::Error::other("disk")));
+        assert!(matches!(&io, RehashError::Io(e) if e.to_string() == "disk"), "{io:?}");
+    }
 
     fn open(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
         let opts = Options { hasher, ..crate::refs::options() };

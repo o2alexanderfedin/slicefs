@@ -16,29 +16,68 @@ use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
-use storage::{Listed, PackName, SharedPacks, SnapName};
+use storage::{FileSync, Listed, PackName, SharedPacks, SnapName};
 use storage_engine::{CollectOptions, ManualClock, collect};
 use tempfile::TempDir;
 
 const NODE: [u8; 16] = [7; 16];
 const LIMIT: Duration = Duration::from_secs(120);
 
-/// A real-time watchdog: the process aborts when the test has not dropped the
-/// returned sender after `limit`, so a hang fails CI and does not block it.
-fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+/// The sync of every store and journal of these tests: none (see [`Guard`]).
+/// Every opener of a test folder uses it: a handle of another sync replaces
+/// the shared handle of the folder.
+const SYNC: FileSync = FileSync::Skip;
+
+/// The guard of one test: a real-time watchdog, and the check that the test
+/// made no disk sync (#907).
+///
+/// The watchdog aborts the process when the guard is not dropped after
+/// `limit`, so a hang fails CI and does not block it.
+///
+/// At its drop (the end of the test, after the drop of the stores) the guard
+/// checks that the thread of the test made no disk sync. The stores are in
+/// temporary folders and no test crashes the system, so they use
+/// `FileSync::Skip` ([`SYNC`]). With full syncs each test made 45 to 127
+/// disk syncs, and the real time of this file followed the disk: under disk
+/// load all 13 tests ran for more than 60 s at the same time, and the
+/// watchdog stopped the process (#907, as #463 and #728). Most syncs of a
+/// test run on its own thread, and the upload threads use the same folder
+/// handle, so a store or a journal that syncs again shows here.
+struct Guard {
+    _dog: mpsc::Sender<()>,
+    syncs: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let made = storage::syncs_on_this_thread() - self.syncs;
+        if !std::thread::panicking() {
+            assert_eq!(made, 0, "the test made {made} disk syncs on its thread: its real time follows the disk (#907)");
+        }
+    }
+}
+
+fn watchdog(name: &'static str, limit: Duration) -> Guard {
+    let syncs = storage::syncs_on_this_thread();
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();
         }
     });
-    tx
+    Guard { _dog: tx, syncs }
+}
+
+/// The engine store of the folder `dir`, with the sync of these tests.
+fn dir_store(dir: &std::path::Path) -> storage_engine::Store {
+    chunk_store::engine::dir_store_with(dir, SYNC).unwrap()
 }
 
 fn map(dir: &std::path::Path) -> RefMap {
     let opts = metadata::refs::options();
-    let store = ChunkStore::prepare(chunk_store::engine::dir_store(dir).unwrap(), &opts).unwrap();
+    let store = ChunkStore::prepare(dir_store(dir), &opts).unwrap();
     RefMap::new(store, opts, dir.to_path_buf(), NODE, None)
 }
 
@@ -50,7 +89,7 @@ fn fresh(n: u8) -> Fresh {
 fn source(dir: &std::path::Path, name: &str, files: &[&str]) {
     let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [9; 10]), RefKind::Branch, 1_700_000_000);
     props.name = Some(name.to_owned());
-    let (io, log) = StoreIo::open_on(dir, name).unwrap();
+    let (io, log) = StoreIo::open_on_with(dir, name, SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(io)));
     meta.attach_refs(RefsInit { node_id: NODE, head: None, note: props.encode().unwrap() });
@@ -70,7 +109,7 @@ fn source(dir: &std::path::Path, name: &str, files: &[&str]) {
 fn same_tree_branch(dir: &std::path::Path, name: &str, tree: ObjectKey) {
     let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [8; 10]), RefKind::Branch, 1_700_000_000);
     props.name = Some(name.to_owned());
-    let (mut io, _log) = StoreIo::open_on(dir, name).unwrap();
+    let (mut io, _log) = StoreIo::open_on_with(dir, name, SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let c = metadata::commit::Commit { tree, parents: Vec::new(), time: 1_700_000_001, node: NODE, message: Some("the same tree".into()), view: None };
     let key = metadata::commit::write_commit(&mut io, &c);
@@ -221,7 +260,7 @@ impl SharedPacks for Counting {
 /// A map of refs on the packs of `dir`, through a counter.
 fn counting_map(dir: &std::path::Path) -> (RefMap, Arc<Counting>) {
     let opts = metadata::refs::options();
-    let mut store = ChunkStore::prepare(chunk_store::engine::dir_store(dir).unwrap(), &opts).unwrap();
+    let mut store = ChunkStore::prepare(dir_store(dir), &opts).unwrap();
     let c = Arc::new(Counting { inner: store.packs.clone(), tables: AtomicUsize::new(0), snap_reads: AtomicUsize::new(0) });
     store.packs = c.clone();
     (RefMap::new(store, opts, dir.to_path_buf(), NODE, None), c)
@@ -342,7 +381,7 @@ fn a_deleted_name_stays_taken_in_its_grace_time() {
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a", "b"]);
     let opts = metadata::refs::options();
-    let mut store = ChunkStore::prepare(chunk_store::engine::dir_store(dir.path()).unwrap(), &opts).unwrap();
+    let mut store = ChunkStore::prepare(dir_store(dir.path()), &opts).unwrap();
     let clock = ManualClock::new();
     store.clock = clock.clone();
     let refs = RefMap::new(store, opts, dir.path().to_path_buf(), NODE, None);

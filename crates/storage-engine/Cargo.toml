@@ -27,6 +27,14 @@ index-internals = []
 storage-engine = { path = ".", features = ["conformance", "index-internals"] }
 tempfile.workspace = true
 
+# Models of the slot reservation: built only with `--cfg loom`, never in a normal build.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+# The model (`loom`) cfg.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
 [[test]]
 name = "put_bench"
 path = "tests/put_bench.rs"

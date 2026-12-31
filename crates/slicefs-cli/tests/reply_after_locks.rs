@@ -146,7 +146,9 @@ fn every_request_callback_uses_serve() {
     let helpers = free_fns(FUSE_CALLBACKS);
     assert!(helpers.contains_key("serve"), "no free fn `serve`");
     // A helper reaches `serve` when its body calls it, or calls a free fn that
-    // does (`flush_request` -> `flush_attempts` -> `serve`).
+    // does (`flush_request` -> `flush_attempts` -> `serve`). A request helper
+    // has the suffix `_job`, `_request` or `_request_parked` (the release:
+    // `release_request_parked` -> `release_attempt` -> `serve`).
     let reaches_serve = |hb: &String| {
         hb.contains("serve(")
             || helpers.iter().any(|(n, b)| b.contains("serve(") && hb.contains(&format!("{n}(")))
@@ -154,7 +156,7 @@ fn every_request_callback_uses_serve() {
     let mut missing = Vec::new();
     for (name, body) in cbs.iter().filter(|(n, _)| n != "init" && n != "destroy") {
         let via_job = helpers.iter().any(|(h, hb)| {
-            (h.ends_with("_job") || h.ends_with("_request")) && body.contains(&format!("{h}(")) && reaches_serve(hb)
+            (h.ends_with("_job") || h.ends_with("_request") || h.ends_with("_request_parked")) && body.contains(&format!("{h}(")) && reaches_serve(hb)
         });
         if !body.contains("serve(") && !via_job {
             missing.push(name.as_str());

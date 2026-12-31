@@ -18,7 +18,7 @@ PATH="$HOME/.cargo/bin:$PATH"
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd -P)
 LAB=labs/storage-lab
-TOOLCHAIN=+1.100.0
+TOOLCHAIN=+1.101.0
 SC=$(mktemp -d "${TMPDIR:-/tmp}/lab-isolation.XXXXXX")
 trap 'rm -rf "$SC"' EXIT
 BAD=0
