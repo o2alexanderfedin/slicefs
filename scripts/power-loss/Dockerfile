@@ -2,7 +2,7 @@
 # one of scripts/docker-linux-test/Dockerfile. This image has FUSE 3 (for
 # LazyFS) instead of FUSE 2: the Debian packages fuse and fuse3 conflict, and
 # slicefs needs neither library (the fuser crate mounts with no libfuse).
-FROM rust:1.100.0-bookworm
+FROM rust:1.101.0-bookworm
 RUN apt-get update -q && apt-get install -y -q libfuse3-dev fuse3 cmake g++ pkg-config && rm -rf /var/lib/apt/lists/*
 # LazyFS (github.com/dsrhaslab/lazyfs), pinned to the commit of release 0.3.1.
 ARG LAZYFS_COMMIT=045a0b3a1126725e693934e29d3ba15e08cc39ec
