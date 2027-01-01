@@ -1,0 +1,66 @@
+# 72-07 mutations: the tree under crates/ is clean; one break is applied; one test runs with --exact; the file is restored with git checkout --. RESULT red only when the build worked, one test ran, it panicked and the exit is not 0.
+
+## M42: the locked cap step does not count a fallback (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test stress_harness -- --exact short_one_file_small_limit_drop_every_1_after_1 (exit 101)
+test short_one_file_small_limit_drop_every_1_after_1 ... FAILED
+thread 'short_one_file_small_limit_drop_every_1_after_1' (142330739) panicked at crates/slicefs-cli/tests/stress_harness.rs:1719:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 8.02s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+RESULT M42: red
+tree under crates/ clean after restore: True
+
+## M38: the seam call in overlay_base removed (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact real_fsync_inside_a_switch_gives_one_counted_drop (exit 101)
+test real_fsync_inside_a_switch_gives_one_counted_drop ... FAILED
+thread 'real_fsync_inside_a_switch_gives_one_counted_drop' (142409536) panicked at crates/slicefs-cli/tests/step_fallback.rs:1323:5:
+assertion `left == right` failed: the hook ran a real fsync inside the I/O phase, and it succeeded
+  left: None
+ right: Some(Ok(()))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.37s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M38: red
+tree under crates/ clean after restore: True
+
+## M39: the locked cap step ignores forced_fail (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact policy_always_locked_cap_step_store_error_gives_eio (exit 101)
+test policy_always_locked_cap_step_store_error_gives_eio ... FAILED
+thread 'policy_always_locked_cap_step_store_error_gives_eio' (142449087) panicked at crates/slicefs-cli/tests/step_fallback.rs:1439:5:
+assertion `left == right` failed: the failed locked cap step gives EIO
+  left: Ok(10485760)
+ right: Err(5)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 1.12s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M39: red
+tree under crates/ clean after restore: True
+
+## M40: a locked step maps a store error to a publish (locked_step_done swallows Err) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact step_fallback_locked_steps_keep_the_errno_of_a_store_error (exit 0)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 879 filtered out; finished in 0.01s
+RESULT M40: NOT RED (exit 0)
+tree under crates/ clean after restore: True
+(M40 first run: the test name lacked its module path, so --exact ran 0 tests: not a result. Rerun below.)
+
+## M40: a locked step maps a store error to a publish (locked_step_done swallows Err) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact patient_wait_tests::step_fallback_locked_steps_keep_the_errno_of_a_store_error (exit 101)
+test patient_wait_tests::step_fallback_locked_steps_keep_the_errno_of_a_store_error ... FAILED
+[02:59:55.759][FUSE] stream: content store error: chunk store I/O: write: Io: the test says so
+[02:59:55.799][FUSE] overlay: content store error: chunk store I/O: write: Io: the test says so
+[02:59:55.846][FUSE] overlay: content store error: chunk store I/O: read: Io: the test says so
+[02:59:55.874][FUSE] stream: content store error: chunk store I/O: write: Io: the test says so
+thread 'patient_wait_tests::step_fallback_locked_steps_keep_the_errno_of_a_store_error' (142454420) panicked at crates/slicefs/src/patient_wait_tests.rs:3830:13:
+assertion `left == right` failed: InOrder, locked=true: the store error keeps its errno
+  left: Ok(65536)
+ right: Err(5)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 878 filtered out; finished in 0.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M40: red
+tree under crates/ clean after restore: True
+
+## M41: the locked switch does not move the pending writes into the overlay (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact policy_always_locked_write_shapes_read_back (exit 101)
+test policy_always_locked_write_shapes_read_back ... FAILED
+thread 'policy_always_locked_write_shapes_read_back' (142466570) panicked at crates/slicefs-cli/tests/step_fallback.rs:1474:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.25s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M41: red
+tree under crates/ clean after restore: True

@@ -47,7 +47,7 @@ pub use bad_copies::BadCopies;
 pub use branch_log::{BranchLog, BranchRecord, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
 pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use busy::{BusyCounters, BusySnapshot};
-pub use stall::{HandBack, OwnStall, Stall, StallVerdict, StopFlag, progress_at};
+pub use stall::{HandBack, OwnStall, Stall, StallVerdict, StopEnds, StopFlag, progress_at};
 pub use reserve::{OwnerScope, SlotReservation};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until, compact_index};

@@ -1,0 +1,83 @@
+# HEAD 38ec22e66d97ee6c65c000efeace31b1e1ec9fba
+# changed vs 6bec6f9e:
+crates/slicefs-cli/tests/step_fallback.rs
+crates/slicefs-cli/tests/stress_harness.rs
+# kind: base-red
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.21s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 4 tests
+test sites_a_in_order_drop_1000 ... FAILED
+test sites_a_in_order_drop_15 ... ok
+test sites_a_in_order_drop_16 ... FAILED
+test sites_a_in_order_drop_17 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_1000 stdout ----
+[23:12:53.333][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+
+thread 'sites_a_in_order_drop_1000' (140436455) panicked at crates/slicefs-cli/tests/step_fallback.rs:85:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(16384)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- sites_a_in_order_drop_16 stdout ----
+[23:12:54.095][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+
+thread 'sites_a_in_order_drop_16' (140436501) panicked at crates/slicefs-cli/tests/step_fallback.rs:85:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(16384)
+
+---- sites_a_in_order_drop_17 stdout ----
+[23:12:54.513][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+
+thread 'sites_a_in_order_drop_17' (140436518) panicked at crates/slicefs-cli/tests/step_fallback.rs:85:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(16384)
+
+
+failures:
+    sites_a_in_order_drop_1000
+    sites_a_in_order_drop_16
+    sites_a_in_order_drop_17
+
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`

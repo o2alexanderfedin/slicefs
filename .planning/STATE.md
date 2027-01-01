@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 71
-current_phase_name: "Release, replay and commit on a busy store (#422)"
-status: phase-complete
-stopped_at: "Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)"
-last_updated: "2026-12-30T01:16:51.532Z"
+current_phase: 72
+current_phase_name: "Pessimistic step fallback (#655)"
+status: executing
+stopped_at: "Completed 72-10-PLAN.md (rebased onto develop c4c6b90c; pushed, no PR)"
+last_updated: "2026-12-30T20:30:00.000Z"
 last_activity: 2026-12-30
-last_activity_desc: Phase 71 complete (71-18 after 71-16 and the 71-17 seed flake fix: a later wait on a store with no progress since a give-up ends at once)
-state_head: b7ca69a71a3fe102a905a92e458dfd915aae2613
+last_activity_desc: Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)
+state_head: c4c6b90c
 progress:
   total_phases: 7
   completed_phases: 5
-  total_plans: 39
-  completed_plans: 39
+  total_plans: 49
+  completed_plans: 49
   percent: 71
 ---
 
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 71 (Release, replay and commit on a busy store (#422)) — COMPLETE
-Plan: 18 (71-18: a later wait on a store with no progress since a give-up ends at once; 71-17 was the seed flake fix with no plan file)
-Status: Phase complete; branch gsd/phase-71-busy-store, not pushed, no PR
-Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnStall for the final commit of the unmount, the activity count (#851 gap); all gates on the final head ed5985ed (rebased onto develop 9295e7b9)
+Phase: 72 (Pessimistic step fallback (#655)) — EXECUTING
+Plan: 10 (72-10: `#[non_exhaustive]` on the public step enums, a stop ends the slot wait of a locked step, the unmount note)
+Status: Plans 72-01 to 72-10 complete; branch gsd/phase-72-step-fallback on develop c4c6b90c (Phase 71 #893 and #908 merged); pushed, no PR (public names wait for the owner)
+Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaError::Busy, slot_stall, the give-up state, OwnStall) and the step fallback kept
 
 
 ## Performance Metrics
@@ -158,6 +158,15 @@ Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnS
 | Phase 70 P06 | 75min | 3 tasks | 11 files |
 | Phase 70 P07 | 85min | 4 tasks | 12 files |
 | Phase 71 P16 | 3h20m | 8 tasks | 16 files |
+| Phase 72 P01 | 50min | 3 tasks | 13 files |
+| Phase 72 P02 | 43min | 2 tasks | 9 files |
+| Phase 72 P03 | 85min | 3 tasks | 7 files |
+| Phase 72 P04 | 35min | 3 tasks | 5 files |
+| Phase 72 P05 | 3h | 3 tasks | 5 files |
+| Phase 72 P06 | 1h15 | 3 tasks | 9 files |
+| Phase 72 P07 | 4h | 3 tasks | 5 files |
+| Phase 72 P09 | about 9 h | 10 tasks | 13 files |
+| Phase 72 P10 | about 6 h | 6 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -360,6 +369,14 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 71]: 71-18: after a wait gives up at its stall limit, a later wait on the same store ends busy at once until a pack write returns (engine rule; the mark lives in the own part of StopFlag, Store keeps its fields)
 - [Phase 71]: 71-18: the final commit at the unmount keeps its own stall limit (storage_engine::OwnStall): with no write log it is the last chance to keep the changes (owner question)
 - [Phase 71]: 71-18: a pack write that returned is progress before its end is counted (the activity count; the gap of #851)
+- [Phase 72]: 72-01: StepPolicy (Off, After(K), default 3) injected by set_step_policy; Tries per call; locked in-order stream step is final (Ok(false) = EIO with note, never a loop); D-02 part (b) passed
+- [Phase 72]: 72-02: write.step_fallback (off | whole number >= 1, default 3, 0 refused) from Config through the App (AppBuilder::step_policy wins) to the mount and recovery file systems; D-02 part (a) passed: a locked step with no store progress ends at the stall limit; a read of a stream needs the tail stored, so the spike warms A first
+- [Phase 72]: 72-05: the post-apply loop has no count of its own; only the off policy gives up. Tries::in_a_row removed.
+- [Phase 72]: 72-06: live.steps_dropped and live.step_fallbacks are flat keys of live (busy_sources keeps seven keys); rows Steps dropped and Step fallbacks; the steps: line and the S7 line end with the counters
+- [Phase 72]: 72-07: the push hook is the seam of the real-fsync tests (overlay_base and the empty manifest of a truncate to 0); the one-file stress case uses drop_every 1 with a 1 KiB dirty limit
+- [Phase 72]: 72-09: a read error of the committed state is an errno at every write-path reader; only NotFound is no content (CR-01)
+- [Phase 72]: 72-09: with_inode_locked waits for a cell with no stripe held (try under the stripe, wait, retake); reclaim_inode left for #900
+- [Phase 72]: 72-10: a stop ends the slot wait of a locked fallback step (storage_engine::StopEnds scope, entered only by Tries::fell_back; no slot_wait, no give-up mark); StepFallback and StepDecision are #[non_exhaustive]; meta_read_err marks MetaError::Busy
 
 ### Pending Todos
 
@@ -454,8 +471,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-29T22:27:03.578Z
-Stopped at: Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)
+Last session: 2026-12-30T14:21:34.963Z
+Stopped at: Completed 72-10-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

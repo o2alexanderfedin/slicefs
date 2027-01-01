@@ -1,0 +1,138 @@
+# HEAD 4f53c7f782c47a7965268286ec1904f65736e21a
+# changed vs HEAD (uncommitted):
+ M crates/slicefs-cli/tests/step_fallback.rs
+# kind: red before the change of 72-04 (switch to an overlay: no locked twin yet)
+# cmd: timeout 590 cargo test -p slicefs-cli --test step_fallback -- --test-threads=1 sites_a_switch_
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.94s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+running 4 tests
+test sites_a_switch_drop_1000 ... FAILED
+test sites_a_switch_drop_15 ... ok
+test sites_a_switch_drop_16 ... FAILED
+test sites_a_switch_drop_17 ... FAILED
+failures:
+---- sites_a_switch_drop_1000 stdout ----
+[01:04:06.569][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+[01:04:06.569][FUSE] write: fh=1 ino=2 switches to overlay (offset=0 len=4096 expected=65536 pending=0 fresh=true overlap=false)
+thread 'sites_a_switch_drop_1000' (141622558) panicked at crates/slicefs-cli/tests/step_fallback.rs:322:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- sites_a_switch_drop_16 stdout ----
+[01:04:07.266][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+[01:04:07.266][FUSE] write: fh=1 ino=2 switches to overlay (offset=0 len=4096 expected=65536 pending=0 fresh=true overlap=false)
+thread 'sites_a_switch_drop_16' (141622592) panicked at crates/slicefs-cli/tests/step_fallback.rs:322:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+---- sites_a_switch_drop_17 stdout ----
+[01:04:07.696][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+[01:04:07.696][FUSE] write: fh=1 ino=2 switches to overlay (offset=0 len=4096 expected=65536 pending=0 fresh=true overlap=false)
+thread 'sites_a_switch_drop_17' (141622631) panicked at crates/slicefs-cli/tests/step_fallback.rs:322:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+failures:
+    sites_a_switch_drop_1000
+    sites_a_switch_drop_16
+    sites_a_switch_drop_17
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 8 filtered out; finished in 1.52s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+
+# HEAD 85b027fad257e82bfe4cb4e65c343f96dc962963
+# changed vs HEAD (uncommitted):
+ M crates/slicefs-cli/tests/step_fallback.rs
+# kind: red before the change of 72-04 (the cap step has no locked twin yet)
+# cmd: timeout 590 cargo test -p slicefs-cli --test step_fallback -- --test-threads=1 sites_a_cap_
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
+419 | fn steps_val(fs: &SliceFsFilesystem, key: &str) -> u64 {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.89s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+running 4 tests
+test sites_a_cap_drop_1000 ... FAILED
+test sites_a_cap_drop_15 ... ok
+test sites_a_cap_drop_16 ... FAILED
+test sites_a_cap_drop_17 ... FAILED
+failures:
+---- sites_a_cap_drop_1000 stdout ----
+[01:08:42.783][FUSE] write: fh=2 ino=2 switches to overlay (offset=0 len=8323072 expected=0 pending=0 fresh=false overlap=false)
+[01:08:44.151][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+thread 'sites_a_cap_drop_1000' (141669215) panicked at crates/slicefs-cli/tests/step_fallback.rs:426:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(10485760)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- sites_a_cap_drop_16 stdout ----
+[01:08:47.384][FUSE] write: fh=2 ino=2 switches to overlay (offset=0 len=8323072 expected=0 pending=0 fresh=false overlap=false)
+[01:08:48.905][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+thread 'sites_a_cap_drop_16' (141670685) panicked at crates/slicefs-cli/tests/step_fallback.rs:426:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(10485760)
+---- sites_a_cap_drop_17 stdout ----
+[01:08:49.489][FUSE] write: fh=2 ino=2 switches to overlay (offset=0 len=8323072 expected=0 pending=0 fresh=false overlap=false)
+[01:08:51.019][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+thread 'sites_a_cap_drop_17' (141671507) panicked at crates/slicefs-cli/tests/step_fallback.rs:426:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(10485760)
+failures:
+    sites_a_cap_drop_1000
+    sites_a_cap_drop_16
+    sites_a_cap_drop_17
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 12 filtered out; finished in 8.92s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+
+# HEAD 97d7b01661898b512a751f5a0807e671c8f77e56
+# changed vs HEAD (uncommitted):
+ M crates/slicefs-cli/tests/step_fallback.rs
+# kind: red before the change of 72-04 (the gap step, the content check and the append size read have no locked twin; the interim exit is still there)
+# cmd: timeout 590 cargo test -p slicefs-cli --test step_fallback -- --test-threads=1 sites_a_gap_ policy_after_20_
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
+536 | struct Gap {
+...
+543 |     before: BusySnapshot,
+544 |     after: BusySnapshot,
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.14s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+running 5 tests
+test policy_after_20_in_order_drop_1000 ... FAILED
+test sites_a_gap_drop_1000 ... FAILED
+test sites_a_gap_drop_15 ... ok
+test sites_a_gap_drop_16 ... FAILED
+test sites_a_gap_drop_17 ... FAILED
+failures:
+---- policy_after_20_in_order_drop_1000 stdout ----
+[01:15:22.251][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+thread 'policy_after_20_in_order_drop_1000' (141759993) panicked at crates/slicefs-cli/tests/step_fallback.rs:611:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(16384)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- sites_a_gap_drop_1000 stdout ----
+[01:15:27.026][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+thread 'sites_a_gap_drop_1000' (141760010) panicked at crates/slicefs-cli/tests/step_fallback.rs:565:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+---- sites_a_gap_drop_16 stdout ----
+[01:15:39.183][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+thread 'sites_a_gap_drop_16' (141761674) panicked at crates/slicefs-cli/tests/step_fallback.rs:565:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+---- sites_a_gap_drop_17 stdout ----
+[01:15:44.804][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+thread 'sites_a_gap_drop_17' (141762607) panicked at crates/slicefs-cli/tests/step_fallback.rs:565:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+failures:
+    policy_after_20_in_order_drop_1000
+    sites_a_gap_drop_1000
+    sites_a_gap_drop_16
+    sites_a_gap_drop_17
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 21 filtered out; finished in 22.85s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`

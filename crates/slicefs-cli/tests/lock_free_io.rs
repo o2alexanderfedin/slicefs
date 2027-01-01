@@ -23,6 +23,7 @@ use metadata::store_io::StoreIo;
 use metadata::wal::WalConfig;
 use slicefs_cli::filesystem::{RebaseHook, SliceFsFilesystem};
 use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, OpenResult, WriteResult};
+use slicefs_cli::step_policy::Off;
 use slicefs_traits::metadata::MetadataStore;
 use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
@@ -694,11 +695,15 @@ fn a_failed_step_after_the_apply_does_not_fail_the_write() {
     assert!(fs.test_read(ino, 0, 2 << 20).unwrap() == model, "content after release");
 }
 
-/// `STEP_TRIES` (16) dropped steps in a row: a stream write returns EIO and
-/// changes nothing; with the hook off the same write goes in.
+/// `STEP_TRIES` (16) dropped steps in a row, with the policy `off`
+/// (`write.step_fallback = off`): a stream write returns EIO and changes
+/// nothing; with the hook off the same write goes in. This is the old rule
+/// of EVID-01; with the default policy the same write succeeds (see
+/// `sixteen_dropped_stream_steps_fall_back_by_default`).
 #[test]
 fn sixteen_dropped_stream_steps_give_eio() {
-    let (fs, _dir) = fresh_fs();
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(Off));
     let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
     let mut model = seeded(95, 16 * KIB);
     fs.test_write(fh, 0, &model).unwrap();
@@ -712,14 +717,42 @@ fn sixteen_dropped_stream_steps_give_eio() {
     // EVID-01: 16 drops in a row count one step_tries, and no other source.
     assert_eq!(
         counters.snapshot(),
-        storage_engine::BusySnapshot { step_tries: before.step_tries + 1, ..before },
-        "the write that met 16 dropped steps counts one step_tries"
+        storage_engine::BusySnapshot { step_tries: before.step_tries + 1, steps_dropped: before.steps_dropped + 16, ..before },
+        "the write that met 16 dropped steps counts one step_tries and 16 steps_dropped"
     );
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "the failed write changed nothing");
     assert_eq!(fs.test_write(fh, 16 * KIB as u64, &more), Ok(more.len() as u32));
     assert_eq!(counters.snapshot().step_tries, before.step_tries + 1, "a write with the hook off adds 0");
     put(&mut model, 16 * KIB, &more);
     assert!(fs.test_is_streaming(fh), "the write stayed in order");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after release");
+}
+
+/// The default policy (`After(3)`): the same write as in
+/// `sixteen_dropped_stream_steps_give_eio`, with every step dropped by the
+/// hook, succeeds. 3 steps are dropped, then one locked step publishes.
+#[test]
+fn sixteen_dropped_stream_steps_fall_back_by_default() {
+    let (fs, _dir) = fresh_fs();
+    let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(95, 16 * KIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    let more = seeded(96, 16 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_every(1);
+    let r = fs.test_write(fh, 16 * KIB as u64, &more);
+    fs.test_drop_every(0);
+    assert_eq!(r, Ok(more.len() as u32), "the write goes in");
+    assert_eq!(
+        counters.snapshot(),
+        storage_engine::BusySnapshot { steps_dropped: before.steps_dropped + 3, step_fallbacks: before.step_fallbacks + 1, ..before },
+        "3 dropped steps, one fallback, no step_tries"
+    );
+    put(&mut model, 16 * KIB, &more);
+    assert!(fs.test_is_streaming(fh), "the write stayed in order");
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content before the release");
     fs.test_release(ino, fh).unwrap();
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after release");
 }
