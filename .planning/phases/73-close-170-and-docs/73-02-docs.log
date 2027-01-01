@@ -1,0 +1,27 @@
+# 73-02 docs checks (HEAD 3f8b128d plus the edits of Task 2)
+
+## Task 2: section Waits under load
+af:plain step: the draft text was written first, then the af:plain skill (it loads the writing-plainly rules of ASD-STE100) was invoked on it, and the final text was written from those rules and put in docs/user/limits.md.
+$ python3 -I scripts/docs-check.py same-facts <draft> <final>
+same-facts: ok
+$ python3 -I scripts/docs-check.py selftest | tail -1
+SELFTEST ok
+$ docs-check pages docs/user/*.md README.md
+pages: ok
+$ docs-check index
+index: ok
+$ docs-check inbound docs/user/limits.md
+inbound: ok
+
+## Token check of 73-02-facts.md
+rows=23 bad=0
+(a first run found F19 with 0 hits: the quote was split over two lines in write-log.md; the token was shortened to the words of one line, then the run above gave bad=0)
+
+## Errnos that the page says SliceFS never returns
+$ grep -rnE "libc::(EAGAIN|EBUSY|EWOULDBLOCK|ETIMEDOUT|ENOSPC)" over slicefs, slicefs-cli, chunk-store, metadata, storage-engine, storage, storage-s3, slicefs-traits (src, no test files)
+crates/slicefs/src/signals.rs:299:        unsafe { *errno_ptr() = libc::EAGAIN };
+crates/slicefs/src/signals.rs:304:        assert_eq!(after, libc::EAGAIN);
+crates/slicefs/src/filesystem.rs:360:        assert_eq!(locked_step_done(Err(libc::ENOSPC), &mut notes, "stream"), Err(libc::ENOSPC));
+(the three hits: filesystem.rs:360 is a unit test of the locked step; signals.rs:299 and :304 are the errno-save test of the signal handler. No production path returns these errnos. raw_os_error is read only in unmount.rs for ESRCH.)
+$ grep -c -- "--device-write-bps" docs/user/limits.md
+0

@@ -261,6 +261,34 @@ and `slicefs mount --help`.
 The other limits (inode numbers, metadata entries, store header, tree
 nodes) are in [docs/design/limits.md](../design/limits.md).
 
+### Waits under load
+
+A write, a `flush` (`close`), an `fsync`, a commit and the replay of the write log can wait for the store. A wait continues while the store makes progress. A pack upload that ends is progress. A pack write that returns is also progress. A wait ends with an error when the store makes no progress for `mount.stall_limit`. The range of this key is 1 to 66. The default is 60 s. See [the keys of the configuration](config.md#the-keys). SliceFS cannot put some requests aside (for example a truncate). Such a request can wait up to about 120 s. A write that meets the dirty budget (see "Memory (mount options)") waits 200 ms at most. Then it stores its own data. This is not an error.
+
+These errors can end a write, a `flush`, an `fsync`, a release or a commit:
+
+| Error | When |
+|---|---|
+| `EIO` | A wait ended at the stall limit with no progress. The store gave an error. The disk is full (SliceFS does not return `ENOSPC`). The mount is failed, for example because the lease of the branch was lost. The first stop signal ended the wait. A parked request was still busy at the unmount. `flush` and `fsync` give `EIO` for each error. |
+| `EROFS` | The mount is read-only. |
+| `EBADF` | The handle is not open for writing. |
+| `EFBIG` | The offset plus the length is more than 1 TiB. |
+| `ENOTCONN`, `ECONNABORTED` | The kernel gives these errors, not SliceFS. They occur after the daemon ended or the connection was aborted. A new request gets `ENOTCONN`. A request in flight gets `ECONNABORTED`. |
+
+A release on a busy store does not fail. No error number means only "busy". A busy store makes the caller wait. SliceFS never returns `EAGAIN`, `EBUSY` or `ETIMEDOUT` for a busy store. To see how many times each wait gave up, read the live counters of [`slicefs stats`](README.md#look-at-a-store-slicefs-stats).
+
+A slow link has a floor (issue [#734](https://github.com/o2alexanderfedin/slicefs/issues/734)). One whole pack upload must end within `mount.stall_limit`. With the default chunk profile, a pack of many objects holds 32 MiB at most (`Tuning::pack_bytes`). With a profile of larger chunks, a pack holds 4 times the largest chunk at most, but not more than 64 MiB. A pack of one large chunk has the size of that chunk. With the default limit of 60 s, a full pack of 32 MiB needs a link of about 550 KiB/s (32 MiB / 60 s). A pack of 64 MiB needs about 1.1 MiB/s. On a slower link, no pack upload ends within the limit. Then a request of a mount fails with `EIO`, and `slicefs seed` stops with the busy error of the store. Other waits for a free upload slot also end at this limit. These waits are the waits of the flusher, a commit, the replay of the write log and the collector.
+
+If a store is stuck, use these ways, in this order:
+
+1. Wait. Each wait ends at most `mount.stall_limit` after the last progress.
+2. Send the first stop signal (`SIGTERM`, `SIGINT` or `SIGHUP`). Most waits end at once. Then the unmount tries for `mount.unmount_limit` (default 5 s). The wait for a free upload slot does not end at the signal. There is one exception: the locked step of a write (see `write.step_fallback` in [config.md](config.md#the-keys)).
+3. Send a second signal. The process ends at once, and it makes no final commit. The next mount replays the write log.
+4. Run `slicefs unmount <mountpoint>` (see [Unmount](README.md#unmount-slicefs-unmount)).
+5. On Linux, run `umount -f <mountpoint>`. This works only while the mount is still attached (not after a lazy unmount).
+6. On Linux, abort the FUSE connection as root. The folder `/sys/fs/fuse/connections/<n>` has a file `abort`. The number `<n>` is the device number of the mount point (`stat -c %d <mountpoint>`). If the folder is empty, first mount `fusectl` (`mount -t fusectl none /sys/fs/fuse/connections`). Write `1` to the file `abort`. Then all waiting requests and all new requests fail with an error.
+7. Wait for the pool watchdog. It acts by itself. When the request queue stays full with no progress for 200 s, the daemon ends itself. Then the mount gives `ENOTCONN` until you unmount it (`umount -l` on Linux). The write log replays at the next mount.
+
 ## Platforms
 
 | Platform | Status |
