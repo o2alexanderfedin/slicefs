@@ -1,0 +1,8 @@
+H=02543a3bb278da39a2dbb8805be90eaee2e76dba
+# notes (plan 73-05, checked from the code of H before any run)
+# (a) HandBack::enter in production code: release_attempt (fuse_callbacks.rs), the park and its first attempt (retry.rs), and the commit cut of commit_timer.rs with a hand-back from its caller. timed_commit (the S7 commit) calls commit(.., None, ..), so it sets no hand-back. The other hits are in test modules (patient_wait_tests.rs, mount.rs tests). S7 has no FUSE callback and no park.
+# (b) s7_budget_baseline sets no stall_limit, no slot_stall and no step_fallback; run.sh passes no STRESS_STEP_FALLBACK, so stall_limit and slot_stall are the 60 s default and write.step_fallback is the default (on).
+# (c) Error::Busy( in crates/storage-engine/src has three producers: writer.rs slot_turn stall exit, slot_turn hand-back exit, flush_turn stall exit. The hand-back exit needs a HandBack scope, which S7 never sets. So in S7 each busy_slot_wait / busy_step_wait / ... / flusher_busy count above 0 is a wait that saw stall_limit with no store progress.
+# (d) step_fallback stays at its default (on), so busy_step_tries stays 0 unless something is wrong.
+# Rule of the verdict: STOP is a stricter reading than the parenthetical of D-06: it adds the stall counters to D-01's flusher_busy=0 for both runs.
+FAST=PASS exit 0 (test 289.68 s, 2027-01-01T14:09:23Z to 14:14:18Z, host load about 340); no MISMATCH, EIO, give-up, content store error or FLUSH failure line; flusher_errors=0 flusher_busy=0; the seven busy_* keys, write_busy_retries, busy_steps_dropped and busy_step_fallbacks are all 0

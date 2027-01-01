@@ -1,0 +1,6 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:04:58Z (hold A)
+# lock taken 2027-01-01T14:04:58Z after 0 s; host load averages: 158.53 219.89 302.89
+# HEAD 8a3d7a878e4d159a542d6ec04ff413bc3885e822
+# touched 437 files under crates/; git status --short: []
+# warm-up check ok
+# driver A done rc=0
