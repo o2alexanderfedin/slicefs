@@ -1014,9 +1014,19 @@ mod tests {
         }
     }
 
+    /// The builder of the services of these tests, on `clock`. The stores
+    /// are in temporary folders, so they make no disk sync
+    /// (`FileSync::Skip`): with full syncs, the real-time bound of a wait
+    /// for a pass of the commit timer also bounds the disk syncs of its
+    /// pre-gate sync, and a slow disk of the host fails the test (#909; the
+    /// rule of #463, #728 and #907).
+    fn services(clock: Arc<storage_engine::ManualClock>) -> crate::AppBuilder {
+        crate::App::builder(crate::Config::default()).clock(clock).file_sync(crate::FileSync::Skip)
+    }
+
     /// The services on a manual clock that nobody moves.
     fn app() -> crate::App {
-        crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).build().unwrap()
+        services(storage_engine::ManualClock::new()).build().unwrap()
     }
 
     /// A seeded store (tag `base`, branch of the host, branches `a` and `b`)
@@ -1906,7 +1916,7 @@ mod tests {
 
     /// The services on the manual clock `clock`.
     fn app_on(clock: &Arc<storage_engine::ManualClock>) -> crate::App {
-        crate::App::builder(crate::Config::default()).clock(clock.clone()).build().unwrap()
+        services(clock.clone()).build().unwrap()
     }
 
     /// A root of `name` with a commit timer of 1 s, in its own host or
@@ -1969,20 +1979,25 @@ mod tests {
         let (parked_tx, parked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (parked_tx, release_rx) = (Mutex::new(parked_tx), Mutex::new(release_rx));
+        // The hook runs on the timer thread, after the cut of its commit: it
+        // sends the disk syncs of that thread so far.
         a.fs.test_set_pause_hook(Some(Arc::new(move |at| {
             if at == crate::filesystem::Pause::CommitGateReleased {
-                let _ = parked_tx.lock().unwrap().send(());
+                let _ = parked_tx.lock().unwrap().send(storage::syncs_on_this_thread());
                 release_rx.lock().unwrap().recv_timeout(Duration::from_secs(50)).expect("the test lets the commit of a go");
             }
         })));
-        std::thread::scope(|sc| {
+        let syncs = std::thread::scope(|sc| {
             let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
-            parked_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is held after its cut");
+            let syncs = parked_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is held after its cut");
             b_works(Arc::clone(&b.fs), true);
             release_tx.send(()).unwrap();
             adv.join().expect("the advance ended");
+            syncs
         });
         a.fs.test_set_pause_hook(None);
+        // #909: no disk sync in the pass that the bound of the hook spans.
+        assert_eq!(syncs, 0, "the timed commit of a made no disk sync up to its cut");
         assert!(!a.fs.meta().has_uncommitted_changes(), "the timed commit of a ended");
         assert_eq!(read_file(&a.fs, "in-a.txt").as_deref(), Some(&b"bytes of a"[..]));
         assert_eq!(read_file(&b.fs, "b-big.bin").map(|d| d.len()), Some(1 << 20));
@@ -2005,16 +2020,23 @@ mod tests {
         write_file(&a.fs, "in-a.txt", b"bytes of a");
         let (at_gate_tx, at_gate_rx) = std::sync::mpsc::channel();
         let at_gate_tx = Mutex::new(at_gate_tx);
+        // The hook runs on the timer thread, after the pre-gate sync of its
+        // commit: it sends the disk syncs of that thread so far.
         a.fs.test_set_pause_hook(Some(Arc::new(move |at| {
             if at == crate::filesystem::Pause::CommitGateWait {
-                let _ = at_gate_tx.lock().unwrap().send(());
+                let _ = at_gate_tx.lock().unwrap().send(storage::syncs_on_this_thread());
             }
         })));
         let gate = a.fs.commit_gate();
         let held = gate.read().unwrap();
         std::thread::scope(|sc| {
             let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
-            at_gate_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is at its gate");
+            let syncs = at_gate_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is at its gate");
+            // #909: the bound of this wait spans the pass of the timer up to
+            // its gate. A disk sync there makes the real time of the pass
+            // follow the disk of the host: on a loaded host, two pack uploads
+            // with full syncs can take more than 30 s.
+            assert_eq!(syncs, 0, "the timed commit of a made no disk sync before its gate");
             // The hook runs just before the gate request: wait for the queue
             // of the gate. The state of a or the end of the advance (its
             // settle cap, when a never queues) ends this loop, not a time.
@@ -2059,7 +2081,7 @@ mod tests {
     /// lookup each chunk of b is a hit on a pack of a; with it off, b stores
     /// a second copy.
     fn growth_of_b(share: bool) -> (u64, u64) {
-        let app = crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).share_dedup(share).build().unwrap();
+        let app = services(storage_engine::ManualClock::new()).share_dedup(share).build().unwrap();
         let (_dir, store) = seeded(&app);
         let a = host_with(&app, &store, "a");
         let host = a.host().cloned().unwrap();
@@ -2170,7 +2192,7 @@ mod tests {
 
     /// The services on `clock` with the collector `rounds`.
     fn gc_app(clock: &Arc<storage_engine::ManualClock>, rounds: &Arc<Rounds>) -> crate::App {
-        crate::App::builder(crate::Config::default()).clock(clock.clone()).collector(Arc::clone(rounds) as Arc<dyn crate::collector::Collector>).build().unwrap()
+        services(clock.clone()).collector(Arc::clone(rounds) as Arc<dyn crate::collector::Collector>).build().unwrap()
     }
 
     /// A sink of lines and the lines that it got.
@@ -2482,26 +2504,28 @@ mod tests {
         let (parked_tx, parked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let collector = Arc::new(Parked { parked: Mutex::new(parked_tx), release: Mutex::new(release_rx), rounds: Default::default() });
-        let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).collector(Arc::clone(&collector) as Arc<dyn crate::collector::Collector>).build().unwrap();
+        let app = services(clock.clone()).collector(Arc::clone(&collector) as Arc<dyn crate::collector::Collector>).build().unwrap();
         let (_dir, store) = seeded(&app);
         let a = gc_root(&app, &store, "a", line_sink().0, None);
         let host = a.host().cloned().unwrap();
         let b = gc_root(&app, &store, "b", line_sink().0, Some(&host));
         let (fa, fb) = (Arc::clone(&a.fs), Arc::clone(&b.fs));
-        let files = std::thread::scope(|sc| {
+        let (files, syncs) = std::thread::scope(|sc| {
             let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
             parked_rx.recv_timeout(Duration::from_secs(30)).expect("a round is parked in the collector");
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let files = two_roots_written(&fa, &fb);
-                let _ = done_tx.send(files);
+                let _ = done_tx.send((files, storage::syncs_on_this_thread()));
             });
-            let files = done_rx.recv_timeout(Duration::from_secs(30)).expect("the writes and commits of a and b ended while the round was parked");
+            let done = done_rx.recv_timeout(Duration::from_secs(30)).expect("the writes and commits of a and b ended while the round was parked");
             assert_eq!(collector.rounds.load(std::sync::atomic::Ordering::SeqCst), 1, "the round is still parked");
             release_tx.send(()).unwrap();
             adv.join().expect("the advance ended");
-            files
+            done
         });
+        // #909: no disk sync in the work that the bound spans.
+        assert_eq!(syncs, 0, "the writes and commits of a and b made no disk sync");
         let [only_a, only_b, same] = files;
         read_back(&a.fs, &[only_a, same.clone()]);
         read_back(&b.fs, &[only_b, same]);
