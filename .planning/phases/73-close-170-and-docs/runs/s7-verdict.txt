@@ -6,3 +6,5 @@ H=02543a3bb278da39a2dbb8805be90eaee2e76dba
 # (d) step_fallback stays at its default (on), so busy_step_tries stays 0 unless something is wrong.
 # Rule of the verdict: STOP is a stricter reading than the parenthetical of D-06: it adds the stall counters to D-01's flusher_busy=0 for both runs.
 FAST=PASS exit 0 (test 289.68 s, 2027-01-01T14:09:23Z to 14:14:18Z, host load about 340); no MISMATCH, EIO, give-up, content store error or FLUSH failure line; flusher_errors=0 flusher_busy=0; the seven busy_* keys, write_busy_retries, busy_steps_dropped and busy_step_fallbacks are all 0
+PROBE=fail 34.2 MB/s on /dev/vdb, control 41.1 MB/s (needs at least 68.4 MB/s; the device is right, the unthrottled disk was slow under host load 244)
+SLOW=NOT-RUN (probe fail: limited 34.2 MB/s in band 25 to 45, control 41.1 MB/s below 2 x limited; no throttled run with an unproven limit; no warm-up, no touch, no binary mtime check; volume s7-slow-vol created and removed by the driver)

@@ -4,3 +4,9 @@
 # touched 437 files under crates/; git status --short: []
 # warm-up check ok
 # driver A done rc=0
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:15:36Z (hold B)
+# lock taken 2027-01-01T14:15:36Z after 0 s; host load averages: 244.17 286.21 306.64
+# HEAD e1a07ac28dad2d54e5cf8cf0bb53bcfcb6555e73
+s7-slow-vol
+# PROBE fail limited=34.2 control=41.1 dev=/dev/vdb
+s7-slow-vol
