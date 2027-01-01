@@ -1,17 +1,16 @@
 H=02543a3bb278da39a2dbb8805be90eaee2e76dba
+FAST=PASS exit 0 (test 289.68 s, 2027-01-01T14:09:23Z to 14:14:18Z, host load about 340); no MISMATCH, EIO, give-up, content store error or FLUSH failure line; flusher_errors=0 flusher_busy=0; the seven busy_* keys, write_busy_retries, busy_steps_dropped and busy_step_fallbacks are all 0
+PROBE=ok limited 35.5 MB/s on /dev/vdb at 40mb (band 25 to 45), control 148 MB/s before and 250 MB/s after (each at least 2 x limited); probe-dd-4.log, method checked in probe-dd-3.log
+SLOW=PASS exit 0 (test 200.61 s, 2027-01-01T14:30:50Z to 14:34:16Z, 4 x 512 MiB, 40mb on /dev/vdb, store on s7-slow-vol); no MISMATCH, EIO, give-up, content store error or FLUSH failure line; flusher_errors=0 flusher_busy=0; the seven busy_* keys, write_busy_retries, busy_steps_dropped and busy_step_fallbacks are all 0; throttle valid (S7 temp dir on s7-slow-vol, blkio write limit 41943040 B/s on /dev/vdb, binary mtime equal before and after)
+COND01=not-needed (both runs within_cap=true, max_dirty_mib 66 and 66, at most 152; EVID-02 was 65)
+COMMENT=allowed (FAST=PASS and SLOW=PASS, no REPRO line)
 # notes (plan 73-05, checked from the code of H before any run)
 # (a) HandBack::enter in production code: release_attempt (fuse_callbacks.rs), the park and its first attempt (retry.rs), and the commit cut of commit_timer.rs with a hand-back from its caller. timed_commit (the S7 commit) calls commit(.., None, ..), so it sets no hand-back. The other hits are in test modules (patient_wait_tests.rs, mount.rs tests). S7 has no FUSE callback and no park.
 # (b) s7_budget_baseline sets no stall_limit, no slot_stall and no step_fallback; run.sh passes no STRESS_STEP_FALLBACK, so stall_limit and slot_stall are the 60 s default and write.step_fallback is the default (on).
 # (c) Error::Busy( in crates/storage-engine/src has three producers: writer.rs slot_turn stall exit, slot_turn hand-back exit, flush_turn stall exit. The hand-back exit needs a HandBack scope, which S7 never sets. So in S7 each busy_slot_wait / busy_step_wait / ... / flusher_busy count above 0 is a wait that saw stall_limit with no store progress.
 # (d) step_fallback stays at its default (on), so busy_step_tries stays 0 unless something is wrong.
 # Rule of the verdict: STOP is a stricter reading than the parenthetical of D-06: it adds the stall counters to D-01's flusher_busy=0 for both runs.
-FAST=PASS exit 0 (test 289.68 s, 2027-01-01T14:09:23Z to 14:14:18Z, host load about 340); no MISMATCH, EIO, give-up, content store error or FLUSH failure line; flusher_errors=0 flusher_busy=0; the seven busy_* keys, write_busy_retries, busy_steps_dropped and busy_step_fallbacks are all 0
-PROBE=fail 34.2 MB/s on /dev/vdb, control 41.1 MB/s (needs at least 68.4 MB/s; the device is right, the unthrottled disk was slow under host load 244)
-SLOW=NOT-RUN (probe fail: limited 34.2 MB/s in band 25 to 45, control 41.1 MB/s below 2 x limited; no throttled run with an unproven limit; no warm-up, no touch, no binary mtime check; volume s7-slow-vol created and removed by the driver)
-COND01=owner-decision (slow run missing; the fast run alone would give not-needed: within_cap=true, max_dirty_mib=66 of a ceiling of 152)
-COMMENT=not-allowed SLOW=NOT-RUN (the dd probe control was 41.1 MB/s, below 2 x the limited 34.2 MB/s); the comment of 73-06 needs FAST=PASS and SLOW=PASS
-# second hold B (after the ruling of the orchestrator: new hold, probe at 40mb, then at 15mb = a deviation from D-03, reason: loaded host, the 40mb limit had no 2x margin)
-PROBE-2=fail 40mb: limited 35.3 MB/s, control 39.1 MB/s (needs 70.6); 15mb: limited 15.5 MB/s, control 15.6 MB/s (needs 31.0); both on /dev/vdb; host load averages 91 154 234 at the start
-SLOW=NOT-RUN (unchanged: both probes of the second hold failed the 2 x control rule; no throttled run; s7-slow-vol removed, lock freed)
-COND01=owner-decision (unchanged)
-COMMENT=not-allowed SLOW=NOT-RUN (unchanged)
+# try 1 of the slow run (hold B, 14:15Z): probe at 40mb gave limited 34.2 MB/s, control 41.1 MB/s (needs 68.4): fail, no run. Cause: a method fault of the probe (the control wrote the same file as the limited run, right after it).
+# try 2 (second hold B, 14:22Z, by ruling of the orchestrator): probe at 40mb gave limited 35.3, control 39.1 (needs 70.6); at 15mb gave limited 15.5, control 15.6 (needs 31.0): fail, no run. Same method fault. The 15mb limit (a deviation from D-03) was not used.
+# diagnostic hold (14:26Z): control first on a new file 151 MB/s, limited 40mb 36.8 MB/s, control on a third new file 220 MB/s (probe-dd-3.log). The probe order was the fault, not the disk.
+# try 3 (hold B with the fixed probe, 14:27Z): the run that counts. The plan limit 40mb was used. No deviation from D-03 remains.
