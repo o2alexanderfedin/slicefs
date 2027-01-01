@@ -2223,8 +2223,8 @@ fn check_fsync_wave_forced_drops(seed: u64) {
     assert_eq!(o.report.ops, 1000, "seed={}: exactly the old global op budget", cfg.seed);
     assert_eq!(o.ctx.ops_done.load(Ordering::SeqCst), 1000, "seed={}: virtual admissions", cfg.seed);
     assert_eq!(o.report.virtual_time, Some(Duration::from_secs(4)), "seed={}: exact virtual deadline", cfg.seed);
-    assert!(o.report.hists.ops[Kind::Write as usize].len() > 0, "seed={}: no writes", cfg.seed);
-    assert!(o.report.hists.ops[Kind::Read as usize].len() > 0, "seed={}: no reads", cfg.seed);
+    assert!(!o.report.hists.ops[Kind::Write as usize].is_empty(), "seed={}: no writes", cfg.seed);
+    assert!(!o.report.hists.ops[Kind::Read as usize].is_empty(), "seed={}: no reads", cfg.seed);
     let mutation_overlaps = o.ctx.fsync_write_overlaps.load(Ordering::SeqCst);
     println!("STRESS fsync-write request overlaps={mutation_overlaps}");
     assert!(mutation_overlaps > 0, "seed={}: no actual fsync/write request overlap", cfg.seed);
