@@ -209,3 +209,106 @@ So 9050 ms of the 9815.8 ms of the slowest commit is in `commit_branch` (`ChunkS
 ### What this record does not show
 
 The record does not show what `commit_branch` waits for during its 9050 ms (`Writer::flush`, the lock of the writer slot, or the branch commit itself). The two new lines time `commit_branch` as one part. The slowest write of the run (`slowest_write_ms=8900.3`) is of the same size as the head time of commit n=1 (9507 ms). The run does not show whether the two are linked. It also shows no EIO, so it does not say which wait would produce an EIO on a slower disk.
+
+## DOC-01 runs after the fixes (Phase 73, 2027-01-01)
+
+This section is appended. The older evidence above is not changed. Status stays `awaiting_human_verify`. The owner closes the issue after the merge.
+
+Result in one line: the fast run (4 x 2048 MiB) passes. The slow-disk run did not run, because the dd probe did not show that the limit bites. So there is no evidence yet for a throttled disk, and the comment on #170 is not allowed.
+
+### Run facts
+
+- Tree: H = `02543a3bb278da39a2dbb8805be90eaee2e76dba` (the code tree of the branch `gsd/phase-73-close-170-docs` after plan 73-03; plans 73-04 and 73-05 add only files under `.planning/`). `git diff --quiet H HEAD -- crates scripts docs Cargo.lock` was true at the start of each lock hold.
+- Host: Docker Linux (OrbStack), through `scripts/docker-linux-test/run.sh harness`. The test mounts nothing. The host was busy: the load averages were 159 220 303 when hold A took the lock, 342 305 320 at the start of the fast run, 358 306 315 at its end, and 244 286 307 at the start of hold B.
+- Before the warm-up, all 437 files under `crates/` were touched and `git status --short` was empty. The warm-up ran without a limit (1 writer x 64 MiB). Its S7 line has `busy_steps_dropped=` and has no `store_wait_ms=` key, so the new binary ran.
+- Fast run command (the command of EVID-02, with `SLICEFS_TARGET_VOL=slicefs-target-4026934643`):
+  `STRESS_SEED=1795492903707110156 S7_THREADS=4 S7_FILE_MIB=2048 S7_FLUSHER=1 timeout 1800 scripts/docker-linux-test/run.sh harness s7_budget_baseline`
+- Fast run time: start 2027-01-01T14:09:23Z, end 2027-01-01T14:14:18Z. The test ran 289.68 s (EVID-02: 122.42 s; its host load was not recorded). Exit status 0. The 1800 s limit did not end the run.
+- Nothing was changed to force or to avoid an EIO: same seed, size, thread count and command as EVID-02, no added retry, no changed limit.
+- Logs: in the phase folder `.planning/phases/73-close-170-and-docs/runs/`: `s7-doc01.log`, `s7-doc01-warmup.log`, `probe-dd.log`, `s7-locks.log`, `s7-verdict.txt`.
+
+### The S7 line of the fast run
+
+```
+S7 threads=4 serialize=false flusher=1 cap_checked=true file_mib=2048 write_mib=128 peak_rss_mib=239 vmhwm_mib=239 cap_mib=320 within_cap=true slowest_write_ms=11182.0 rebase_steps=490 max_dirty_mib=66 rss_start_mib=61 rss_after_writes_mib=239 commit_every_s=30 commits=8 commit_hold_max_ms=629.1 commit_total_max_ms=18471.7 commit_gate_wait_max_ms=2283.8 flusher_passes=1514 flusher_steps=143 flusher_published=34 flusher_drops=34 flusher_skips=75 flusher_errors=0 flusher_busy=0 throttled=795 throttle_timeouts=715 throttle_wait_max_ms=286 write_busy_retries=0 mmap_threshold=131072 heap_live_at_peak_rss_mib=250 malloc_free_at_peak_rss_mib=42 save_steps=422 freed_bytes=536283584 busy_slot_wait=0 busy_step_wait=0 busy_step_tries=0 busy_request_deadline=0 busy_gate_deadline=0 busy_parked_queue_space=0 busy_limit=0 busy_steps_dropped=0 busy_step_fallbacks=0
+```
+
+The key `store_wait_ms=` is gone from the line (plan 73-01 removed it). The line has the two Phase 72 keys `busy_steps_dropped` and `busy_step_fallbacks`.
+
+The slow-disk line: there is none. The throttled run did not run.
+
+### The counters of the fast run
+
+- The seven busy keys are all 0: `busy_slot_wait`, `busy_step_wait`, `busy_step_tries`, `busy_request_deadline`, `busy_gate_deadline`, `busy_parked_queue_space`, `busy_limit`.
+- The Phase 72 keys are 0: `busy_steps_dropped=0`, `busy_step_fallbacks=0`.
+- `write_busy_retries=0`.
+- The flusher keys: `flusher_passes=1514`, `flusher_steps=143`, `flusher_published=34`, `flusher_drops=34`, `flusher_skips=75`, `flusher_errors=0`, `flusher_busy=0`.
+- Lines in the log that match `MISMATCH`, `fails with EIO`, `it gives up (`, `content store error:`, `[FLUSH] step of ino=<n> failed` or `errno 5`: 0.
+- The test result line: `test result: ok. 1 passed`.
+
+### The verdict
+
+The rule of plan 73-05 has three verdicts. FAIL: exit not 0, or an EIO or give-up line, or a flusher error, or a mismatch, or a missing S7 line. STOP: exit 0 but one of `busy_slot_wait`, `busy_step_wait`, `busy_step_tries`, `busy_limit`, `busy_request_deadline`, `busy_gate_deadline`, `busy_parked_queue_space`, `write_busy_retries`, `flusher_busy` is above 0. S7 enters no hand-back scope (`timed_commit` gives none, and S7 has no FUSE callback and no park), so each of these counts a wait that saw `stall_limit` (60 s) with no store progress. PASS: none of the above.
+
+- Fast run: **PASS**.
+- Slow run: **NOT-RUN** (the probe failed, below).
+
+### Slowest write
+
+`slowest_write_ms=11182.0` in the fast run (EVID-02: 8900.3). The run had the flusher on and `throttled=795`, `throttle_timeouts=715` (90 %), `throttle_wait_max_ms=286`. The host load was about 340. The run does not show whether the slower write comes from the host load or from a change of the code.
+
+### Commits of the fast run
+
+`commits=8` counts the commits of the committer thread. The `[commit-finish]` line at t=1798812568.505 is a commit from the setup, before the writers started. It has no `S7 commit` line. The line of commit n=6 is torn in the log: the text `S7 commit n=6 ...` sits inside the `[commit-finish]` line of the same stamp (two threads wrote to stderr at the same time). The values of n=6 below are read from the torn `S7 commit` text and from its `[commit-head]` line. The log was not edited.
+
+| n | t (epoch s) | gate_wait_ms | hold_ms | total_ms | finish_ms (total - gate - hold) |
+|---|-------------|--------------|---------|----------|---------------------------------|
+| 1 | 1798812617.151 | 17.9 | 5.4 | 18466.1 | 18442.8 |
+| 2 | 1798812664.842 | 9.6 | 28.1 | 17611.8 | 17574.1 |
+| 3 | 1798812703.229 | 975.2 | 303.5 | 8346.0 | 7067.3 |
+| 4 | 1798812736.486 | 1450.7 | 368.0 | 3240.7 | 1422.0 |
+| 5 | 1798812771.358 | 2282.1 | 629.0 | 4808.2 | 1897.1 |
+| 6 | 1798812804.634 | 906.5 | 103.4 | 3111.0 | 2101.1 |
+| 7 | 1798812835.234 | 7.2 | 0.3 | 493.8 | 486.3 |
+| 8 | 1798812856.962 | 0.0 | 0.0 | 27.0 | 27.0 |
+
+The slowest commit by total is n=1 (18466.1 ms). The slowest gate wait is n=5 (2282.1 ms). The largest `hold_ms` is n=5 (629.0 ms; it has a relog of 60.2 MB). The S7 line has `commit_total_max_ms=18471.7`, `commit_hold_max_ms=629.1` and `commit_gate_wait_max_ms=2283.8` (the same commits, at one more decimal of the counters).
+
+### The slowest commit (n=1) in parts
+
+- gate: `gate_wait` 17.9 ms.
+- cut: `hold` 5.4 ms. The line `[commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0` (t=1798812598.708) shows no relog.
+- finish: 18442.8 ms. The line `[commit-cut] finish_ms=18442` (t=1798812617.151) agrees.
+- Inside finish, from `[commit-finish]` (t=1798812617.151): `presync_ms=0.2`, `object_sync_ms=437`, `content_sync_ms=606`, `head_ms=17398`.
+- Inside the head, from `[commit-head]` (same stamp): `drain_ms=0`, `journal_sync_ms=5749`, `commit_branch_ms=11649`.
+- The parts add up: 0.2 + 437 + 606 + 17398 = 18441 ms (finish; 1.6 ms are not in a part), and 0 + 5749 + 11649 = 17398 ms (head).
+- The two `[pack] sync` lines between the `begin_ms` line and the `finish_ms` line are `sync of 76583237 bytes took 437 ms` (t=1798812599.146) and `sync of 56983647 bytes took 606 ms` (t=1798812599.752). They match `object_sync_ms=437` and `content_sync_ms=606`. No `[pack] sync` line covers the journal sync (5749 ms) or `commit_branch` (11649 ms).
+
+So 17398 ms of the 18466.1 ms of the slowest commit is in the head: 5749 ms of journal sync and 11649 ms of `commit_branch`. The same shape is in n=2 (`journal_sync_ms=5962`, `commit_branch_ms=11336`) and in n=3 (2122 and 4599). In commits n=1 to n=6, `commit_branch_ms` is the largest part of finish. This is the same shape as in EVID-02 (there `commit_branch_ms=9050` of 9815.8 ms), at about twice the size; the host load of EVID-02 was not recorded, so the run does not say if the load is the cause.
+
+The largest `[pack] sync` of the whole run is `sync of 56983647 bytes took 606 ms` (the one above).
+
+### The commit of the timer and the stall rule
+
+The commit of the timer (`timed_commit`) takes the commit gate exclusively and gives no hand-back, so its waits for an upload slot end by the stall rule only (`stall_limit`, 60 s, no store progress). The counters for this item (the Phase 71 hand-over item): `busy_slot_wait=0`, `commit_hold_max_ms=629.1`, `commit_gate_wait_max_ms=2283.8`. The longest wait of the commit for the gate is 2.3 s, and the longest hold is 0.6 s, both far below 60 s. No wait of a commit reached `stall_limit`.
+
+### Memory
+
+`peak_rss_mib=239` and `vmhwm_mib=239` are below `cap_mib=320`, and `within_cap=true` (`cap_checked=true`). `max_dirty_mib=66` (the dirty budget is 64 MiB; the hard cap of four files is 152 MiB, see `73-COND-01.md`).
+
+### The slow-disk run: not run
+
+- Method (D-03 to D-06): the store of S7 on the named volume `s7-slow-vol` (TMPDIR), the container writes limited with `--device-write-bps <dev>:40mb`, seed `1795492903707110156`, 4 writers x 512 MiB, flusher on. Before it, a `dd conv=fsync` probe on the same volume must show that the limit bites: a limited rate of 25 to 45 MB/s and a control at least 2 x faster.
+- The device: the mountinfo line of the volume names `/dev/vdb1` (btrfs), so the parent disk is `/dev/vdb`, the device of E2. The lookup by major:minor found nothing (btrfs gives the device number 0:36), so the driver took `/dev/vdb`, which is the same disk.
+- Probe, limited (`--device-write-bps /dev/vdb:40mb`): `209715200 bytes copied, 6.12467 s, 34.2 MB/s`. In the band.
+- Probe, control (no limit): `209715200 bytes copied, 5.10486 s, 41.1 MB/s`. The control needs at least 2 x 34.2 = 68.4 MB/s. **It is not.** The disk of the Docker VM was itself slow at that time (host load averages 244 286 307), so the limit did not make the disk slower than it already was.
+- Result: `PROBE=fail`, `SLOW=NOT-RUN`. By the rule of the plan there is no throttled run with an unproven limit. No warm-up and no touch were done in that hold, no other limit or size was tried, and the probe was not repeated. The volume was removed and the lock was freed.
+- For scale: the fast run wrote 4 x 2048 MiB = 8192 MiB of file data in 289.68 s. That is an average of about 28 MiB/s of file data (plus the journal and the packs) on an unthrottled run, which is near the 40 MiB/s limit. The disk had little room above the limit.
+
+### What S7 does not exercise
+
+S7 has no FUSE mount, no retry park, no request scope and no request deadline, and it takes the commit gate with no bound. So `busy_request_deadline`, `busy_gate_deadline` and `busy_parked_queue_space` are 0 by construction, and the waits W1, W3 and W10 to W13 of `73-WAITS.md` are not in this run. Their evidence is the virtual-time tests and the e2e tests of Phases 69 to 72.
+
+### What this run is
+
+The fast run is a regression check. The EVID-02 run saw no EIO before the fixes either, so a pass here shows that the fixes broke nothing on the fast path. It does not show that the fixes hold on a slow disk. That is what the slow run was for, and it has not run. The owner decides how to get it: a run on a quiet host, or another way to slow the disk (see `73-COND-01.md`).
