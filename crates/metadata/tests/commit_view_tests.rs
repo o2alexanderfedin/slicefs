@@ -20,7 +20,7 @@ use metadata::store_io::{StoreIo, put_object, put_value, to_id};
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
-use storage::{Listed, PackName, SharedPacks, SnapName};
+use storage::{FileSync, Listed, PackName, SharedPacks, SnapName};
 use storage_engine::snapshot::SnapshotReader;
 use storage_engine::{BranchLog, CollectOptions, Store, collect};
 use tempfile::TempDir;
@@ -28,17 +28,49 @@ use tempfile::TempDir;
 const NODE: [u8; 16] = [7; 16];
 const LIMIT: Duration = Duration::from_secs(120);
 
-/// A real-time watchdog: the process aborts when the test has not dropped the
-/// returned sender after `limit`, so a hang fails CI and does not block it.
-fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+/// The sync of every store and journal of these tests: none (see [`Guard`]).
+/// Every opener of a test folder uses it: a handle of another sync replaces
+/// the shared handle of the folder.
+const SYNC: FileSync = FileSync::Skip;
+
+/// The guard of one test: a real-time watchdog, and the check that the test
+/// made no disk sync (#907, #908).
+///
+/// The watchdog aborts the process when the guard is not dropped after
+/// `limit`, so a hang fails CI and does not block it.
+///
+/// At its drop (the end of the test, after the drop of the stores) the guard
+/// checks that the thread of the test made no disk sync. The stores are in
+/// temporary folders and no test crashes the system, so they use
+/// `FileSync::Skip` ([`SYNC`]). With full syncs the real time of a test
+/// follows the disk of the host: under disk load all tests of a file slow
+/// down at the same time (#907, as #463 and #728). The counter is per
+/// thread; these tests run the collector on the test thread.
+struct Guard {
+    _dog: mpsc::Sender<()>,
+    syncs: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let made = storage::syncs_on_this_thread() - self.syncs;
+        if !std::thread::panicking() {
+            assert_eq!(made, 0, "the test made {made} disk syncs on its thread: its real time follows the disk (#907)");
+        }
+    }
+}
+
+fn watchdog(name: &'static str, limit: Duration) -> Guard {
+    let syncs = storage::syncs_on_this_thread();
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
+        // real time: watchdog: the real-time bound of a test that hangs
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
             eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
             std::process::abort();
         }
     });
-    tx
+    Guard { _dog: tx, syncs }
 }
 
 /// `n` bytes from `seed` that do not compress and repeat no chunk.
@@ -81,6 +113,7 @@ fn hex(b: &[u8]) -> String {
 
 #[test]
 fn a_commit_with_no_view_keeps_its_v1_bytes() {
+    let _dog = watchdog("a_commit_with_no_view_keeps_its_v1_bytes", LIMIT);
     let bytes = sample(None).encode();
     assert_eq!(hex(&bytes), V1_GOLDEN);
     assert_eq!(Commit::decode(&bytes).unwrap(), sample(None));
@@ -88,6 +121,7 @@ fn a_commit_with_no_view_keeps_its_v1_bytes() {
 
 #[test]
 fn a_commit_with_a_view_round_trips() {
+    let _dog = watchdog("a_commit_with_a_view_round_trips", LIMIT);
     let view = View { kind: VIEW_TAR_V1, root: key(0x1e, 0x40) };
     let c = sample(Some(view));
     let bytes = c.encode();
@@ -180,7 +214,7 @@ impl SharedPacks for Counting {
 
 /// The engine store of the folder `dir`, with a counting pack backend.
 fn engine(dir: &Path) -> (Store, Arc<Counting>) {
-    let mut store = ChunkStore::prepare(chunk_store::engine::dir_store(dir).unwrap(), &metadata::refs::options()).unwrap();
+    let mut store = ChunkStore::prepare(chunk_store::engine::dir_store_with(dir, SYNC).unwrap(), &metadata::refs::options()).unwrap();
     let counting = Arc::new(Counting { m: Arc::clone(&store.packs), armed: AtomicBool::new(false), table_reads: AtomicUsize::new(0) });
     store.packs = counting.clone();
     (store, counting)
@@ -211,7 +245,7 @@ fn reader(dir: &Path) -> ChunkStore {
 /// (loaded from the head, with the refs and a write log attached) and the
 /// front. Then a commit if `commit`, and a close.
 fn session<T>(dir: &Path, name: &str, commit: bool, f: impl FnOnce(&DictMetadataStore, &ChunkStore) -> T) -> T {
-    let (io, log) = StoreIo::open_on(dir, name).unwrap();
+    let (io, log) = StoreIo::open_on_with(dir, name, SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let io = Arc::new(Mutex::new(io));
     let mut meta = match cs.branch_head() {
@@ -316,7 +350,7 @@ fn read_all(cs: &ChunkStore, root: ObjectId) -> Vec<u8> {
 fn branch_with_view(dir: &Path) -> (Vec<u8>, ObjectKey, Made, ObjectKey) {
     let bytes = noise(1, 200 << 10);
     let file = session(dir, "src", true, |meta, cs| add_file(meta, cs, "f", &bytes));
-    let (io, log) = StoreIo::open_on(dir, "src").unwrap();
+    let (io, log) = StoreIo::open_on_with(dir, "src", SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let engine_head = cs.branch_head().unwrap();
     let head = read_head(&cs, &engine_head).unwrap();
@@ -434,7 +468,7 @@ fn a_tag_of_an_older_commit_pins_its_view() {
     let file = session(dir.path(), "src", true, |meta, cs| add_file(meta, cs, "f", &bytes));
     // The view alone in one session, the commit that links it in the next.
     let made = session(dir.path(), "src", false, |_, cs| make_view(cs, &file, &bytes, 200));
-    let (io, log) = StoreIo::open_on(dir.path(), "src").unwrap();
+    let (io, log) = StoreIo::open_on_with(dir.path(), "src", SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let engine_head = cs.branch_head().unwrap();
     let head = read_head(&cs, &engine_head).unwrap();
