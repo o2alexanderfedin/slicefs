@@ -80,4 +80,25 @@ two tokens -e, S7_STORE_WAIT_MS.
 
 BASE-ARGV ok
 
-<!-- gsd:write-continue -->
+## M70: the regex check of HARNESS_WRITE_BPS removed -> harness-knobs-selftest.sh
+
+Edit: delete the line `[[ "$HARNESS_WRITE_BPS" =~ ^[0-9]+[kKmMgG]?[bB]?$ ]] || { ... exit 2; }` of run.sh.
+Command: bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs FAIL: D/bps-shell-char: run.sh exit 0, want 2
+rc=1
+RESULT M70: red
+
+Restored with git checkout -- scripts/docker-linux-test/run.sh; git status --short -- crates scripts is empty.
+
+## M71: the throttle array is filled also when HARNESS_WRITE_BPS is unset -> harness-knobs-selftest.sh
+
+Edit: add `[ ${#THROTTLE[@]} -gt 0 ] || THROTTLE=(--device-write-bps /dev/vda:1mb)` before the volume block of run.sh.
+(A first try, the test of the variable inverted with `-z`, gave `SELFTEST harness-knobs FAIL: A: run.sh exit 1, want 0`
+because of `set -u`; it is red too, but the edit above is the one that matches the intent.)
+Command: bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs FAIL: A: --device-write-bps is present
+rc=1
+RESULT M71: red
+
+Restored with git checkout -- scripts/docker-linux-test/run.sh; git status --short -- crates scripts is empty.
+After both restores: SELFTEST harness-knobs ok cases=7
