@@ -10,3 +10,10 @@
 s7-slow-vol
 # PROBE fail limited=34.2 control=41.1 dev=/dev/vdb
 s7-slow-vol
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:22:15Z (hold B)
+# lock taken 2027-01-01T14:22:15Z after 0 s; host load averages: 91.18 153.62 234.26
+# HEAD 2b1e4e9c5ecb3ba67dec7d4273b28a53a10eb4bc
+s7-slow-vol
+# PROBE fail limit=40mb limited=35.3 control=39.1 dev=/dev/vdb band=25-45
+# PROBE fail limit=15mb limited=15.5 control=15.6 dev=/dev/vdb band=10-17
+s7-slow-vol

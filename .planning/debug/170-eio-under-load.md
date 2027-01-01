@@ -312,3 +312,13 @@ S7 has no FUSE mount, no retry park, no request scope and no request deadline, a
 ### What this run is
 
 The fast run is a regression check. The EVID-02 run saw no EIO before the fixes either, so a pass here shows that the fixes broke nothing on the fast path. It does not show that the fixes hold on a slow disk. That is what the slow run was for, and it has not run. The owner decides how to get it: a run on a quiet host, or another way to slow the disk (see `73-COND-01.md`).
+
+### Second try of the slow-disk run (same day, by ruling of the orchestrator)
+
+This sub-part is appended. The lines above are not changed.
+
+- A new lock hold probed the limit again, on the same volume and on `/dev/vdb`. After it, a lower limit of 15 MiB/s was allowed, as a deviation from D-03 (reason: the host was loaded and the 40 MiB/s limit had no 2 x margin). A slower disk is a stricter test.
+- 40mb: limited 35.3 MB/s, control (no limit) 39.1 MB/s. The control needs 70.6 MB/s. Fail.
+- 15mb: limited 15.5 MB/s, control 15.6 MB/s. The control needs 31.0 MB/s. Fail.
+- The unthrottled control was as slow as the limited run. In the first hold the control was 41.1 MB/s. The disk gave about 39 MB/s and then about 15.6 MB/s with no limit, within one minute. So the disk speed changed by itself, or another writer shares the disk. The cause is not known. The host load averages were 91 154 234 at the start of the hold.
+- Result: `SLOW=NOT-RUN` stays. No throttled S7 run was made, no warm-up and no touch in that hold. The volume `s7-slow-vol` was removed and the lock was freed. Files: `runs/probe-dd-2.log`, `runs/s7-verdict.txt`.

@@ -72,6 +72,15 @@ The driver (hold B) created the volume `s7-slow-vol`, found the device, and ran 
 - Control (no limit): 41.1 MB/s. Needed: at least 68.4 MB/s (2 x 34.2). **Fails.** The unthrottled disk was itself slow (host load averages 244 286 307 at the start of the hold), so the limit did not bite more than the disk already did.
 - By the plan: `PROBE=fail`, `SLOW=NOT-RUN`. No warm-up, no touch, no throttled run, no second probe, no other limit or size. The device was already `/dev/vdb`, so the "one more driver B" clause does not apply. The volume is removed, the lock folder is gone, no container is left.
 
+### Second try (after the orchestrator ruling)
+
+The orchestrator asked for a new lock hold B: probe at 40mb, and if the 2 x control rule fails, probe at 15mb (a deviation from D-03, reason: loaded host) and run S7 at the limit that passes. Result, on `/dev/vdb` (host load averages 91 154 234 at the start):
+
+- 40mb: limited 35.3 MB/s, control 39.1 MB/s (needs 70.6). Fail.
+- 15mb: limited 15.5 MB/s, control 15.6 MB/s (needs 31.0). Fail.
+
+The unthrottled control was as slow as the limited run at 15mb, and the disk gave about 39 and then about 15.6 MB/s with no limit within one minute. The cause is not known (the disk speed changes by itself, or another writer shares it). `SLOW=NOT-RUN` stays; no throttled run, no warm-up, no touch in that hold; volume removed, lock freed. The ruling covers only these two limits, so I did not try another. Files: `runs/probe-dd-2.log`, notes in `runs/s7-verdict.txt`, a sub-part in the debug record, a note in `73-COND-01.md`.
+
 ## COND-01 (Task 3, D-09): owner decision
 
 `73-COND-01.md`: EVID-02 (RSS 247, dirty 65, timeouts 455 of 535), fast run (RSS 239, dirty 66, timeouts 715 of 795), slow run (no data). The ceiling is 4 x `hard_cap_of` = 4 x (32 + 4 + 2) = 152 MiB (read from `filesystem.rs` and `overlay.rs`). The fast run is within the cap and 86 MiB under the ceiling, and would give "not needed". The rule needs both runs, so the decision is "owner decision". No code is built.
@@ -90,11 +99,11 @@ The section `## DOC-01 runs after the fixes (Phase 73, 2027-01-01)` is appended 
 
 - **Missing evidence (not a rule deviation):** `runs/s7-doc01-slow-warmup.log` and `runs/s7-doc01-slow.log` do not exist, because the probe failed and the plan forbids a throttled run with an unproven limit. The plan's own branch for this is `SLOW=NOT-RUN`. DOC-01 is therefore not marked complete (`requirements-completed` is empty).
 - The drivers wrote their logs to the scratch folder and the logs were copied into `runs/` after the hold, so that `git status --short` stayed empty after the touch, as the plan requires.
-- Otherwise none.
+- The second hold B (ruling of the orchestrator) used a 15mb probe as a deviation from D-03; it also failed, so no run used it.
 
 ## Blocker for the owner
 
-The Docker VM disk under the present host load (load averages 150 to 350) has no 2 x margin at a 40 MiB/s limit: the unthrottled control gave 41.1 MB/s. The owner decides between a rerun of the slow check on a quiet host, another way to slow the disk, or accepting the fast run for COND-01. Until then DOC-01's slow-disk check and the #170 comment stay open.
+The Docker VM disk under the present host load (load averages 150 to 350) has no 2 x margin at a 40 MiB/s limit: the unthrottled control gave 41.1 MB/s. The owner decides between a rerun of the slow check on a quiet host (the second try at 40mb and 15mb failed the same way), another way to slow the disk, or accepting the fast run for COND-01. Until then DOC-01's slow-disk check and the #170 comment stay open.
 
 ## Flakes, bugs, new names
 

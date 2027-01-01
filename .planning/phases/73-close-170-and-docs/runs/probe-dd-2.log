@@ -1,0 +1,26 @@
+# ===== device discovery 2027-01-01T14:22:15Z
+mountinfo: 1116 1091 0:36 /docker/volumes/s7-slow-vol/_data /v rw,noatime master:330 - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+major:minor=0:36
+cat: '/sys/dev/block/0:36/uevent': No such file or directory
+# no device name found; using /dev/vdb (the #170 record, E2)
+DEV=/dev/vdb
+# ===== probe limited (/dev/vdb, 40mb) 2027-01-01T14:22:16Z; host load averages: 91.18 153.62 234.26
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 5.94229 s, 35.3 MB/s
+# ===== probe control (no limit) 2027-01-01T14:22:23Z
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 5.358 s, 39.1 MB/s
+# PROBE fail limit=40mb limited=35.3 control=39.1 dev=/dev/vdb band=25-45
+# ===== probe limited (/dev/vdb, 15mb) 2027-01-01T14:22:30Z; host load averages: 97.63 152.15 232.34
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 13.4946 s, 15.5 MB/s
+# ===== probe control (no limit) 2027-01-01T14:22:44Z
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 13.4381 s, 15.6 MB/s
+# PROBE fail limit=15mb limited=15.5 control=15.6 dev=/dev/vdb band=10-17
+PROBE FAIL (both limits)
+# notes (73-05, second hold B, by ruling of the orchestrator): probe at 40mb, then at 15mb with the control of the same hold. 40mb: limited 35.3, control 39.1 (needs 70.6). 15mb: limited 15.5, control 15.6 (needs 31.0). The unthrottled control ran as slow as the limited run. The disk gave about 39 MB/s and then about 15.6 MB/s without a limit within one minute, so the disk speed changed by itself or another writer shares it; the cause is not known. By the ruling there is no throttled run when both probes fail. No warm-up, no touch, no S7 run in this hold.

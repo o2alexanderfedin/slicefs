@@ -10,3 +10,8 @@ PROBE=fail 34.2 MB/s on /dev/vdb, control 41.1 MB/s (needs at least 68.4 MB/s; t
 SLOW=NOT-RUN (probe fail: limited 34.2 MB/s in band 25 to 45, control 41.1 MB/s below 2 x limited; no throttled run with an unproven limit; no warm-up, no touch, no binary mtime check; volume s7-slow-vol created and removed by the driver)
 COND01=owner-decision (slow run missing; the fast run alone would give not-needed: within_cap=true, max_dirty_mib=66 of a ceiling of 152)
 COMMENT=not-allowed SLOW=NOT-RUN (the dd probe control was 41.1 MB/s, below 2 x the limited 34.2 MB/s); the comment of 73-06 needs FAST=PASS and SLOW=PASS
+# second hold B (after the ruling of the orchestrator: new hold, probe at 40mb, then at 15mb = a deviation from D-03, reason: loaded host, the 40mb limit had no 2x margin)
+PROBE-2=fail 40mb: limited 35.3 MB/s, control 39.1 MB/s (needs 70.6); 15mb: limited 15.5 MB/s, control 15.6 MB/s (needs 31.0); both on /dev/vdb; host load averages 91 154 234 at the start
+SLOW=NOT-RUN (unchanged: both probes of the second hold failed the 2 x control rule; no throttled run; s7-slow-vol removed, lock freed)
+COND01=owner-decision (unchanged)
+COMMENT=not-allowed SLOW=NOT-RUN (unchanged)
