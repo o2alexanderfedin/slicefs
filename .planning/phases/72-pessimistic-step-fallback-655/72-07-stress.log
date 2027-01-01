@@ -1,0 +1,96 @@
+# 72-07 long stress runs by hand (release build). HEAD 9adac25b44f6245f52aae0f7dc8c37a828994bc5
+
+## STRESS_DROP_EVERY=1 STRESS_MODE=one-file STRESS_THREADS=8 STRESS_SECS=20
+STRESS seed=1798599960100716000 mode=one-file threads=8 serialize=true ops_per_thread=timed secs=20
+max_inflight=1
+ops=262 dirty_total=0
+STRESS steps policy=default drop_every=1 steps_dropped=3 step_fallbacks=2 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 50.65s
+exit 0
+
+## STRESS_DROP_EVERY=3 STRESS_STEP_FALLBACK=1 STRESS_MODE=one-file STRESS_THREADS=8 STRESS_SECS=20
+STRESS seed=1798600014688018000 mode=one-file threads=8 serialize=true ops_per_thread=timed secs=20
+max_inflight=1
+ops=302 dirty_total=0
+STRESS steps policy=1 drop_every=3 steps_dropped=0 step_fallbacks=0 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 41.99s
+exit 0
+
+## STRESS_DROP_EVERY=1 STRESS_STEP_FALLBACK=1 STRESS_DIRTY_LIMIT_KIB=64 STRESS_SERIALIZE=0 STRESS_MODE=one-file STRESS_THREADS=8 STRESS_SECS=20
+STRESS seed=1798600059192825000 mode=one-file threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+ops=1083 dirty_total=0
+STRESS steps policy=1 drop_every=1 steps_dropped=19 step_fallbacks=20 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 28.97s
+exit 0
+
+## STRESS_DROP_EVERY=3 STRESS_STEP_FALLBACK=1 STRESS_DIRTY_LIMIT_KIB=64 STRESS_SERIALIZE=0 STRESS_MODE=one-file STRESS_THREADS=8 STRESS_SECS=20
+STRESS seed=1798600089021384000 mode=one-file threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+ops=4247 dirty_total=0
+STRESS steps policy=1 drop_every=3 steps_dropped=1 step_fallbacks=1 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 24.68s
+exit 0
+
+## STRESS_DROP_EVERY=3 STRESS_STEP_FALLBACK=1 STRESS_SERIALIZE=0 STRESS_MODE=many-files STRESS_THREADS=8 STRESS_SECS=20
+STRESS seed=1798600114266328000 mode=many-files threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+ops=3536 dirty_total=0
+STRESS steps policy=1 drop_every=3 steps_dropped=188 step_fallbacks=348 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 24.62s
+exit 0
+
+## STRESS_DROP_EVERY=3 STRESS_STEP_FALLBACK=1 STRESS_SERIALIZE=0 STRESS_MODE=multi-handle STRESS_THREADS=8 STRESS_SECS=20
+STRESS seed=1798600139528164000 mode=multi-handle threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+ops=4954 dirty_total=0
+STRESS steps policy=1 drop_every=3 steps_dropped=0 step_fallbacks=0 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 22.32s
+exit 0
+ALL_DONE
+
+# Notes on the runs above:
+# - Run 2 (the plan's drop_every 3 with After(1), one file, serialized, default dirty limit) makes no counted step: it is the empty shape of WINDOWS entry 9 (one in three steps gets through; there is no step with the default limit). It is a no-EIO / no-mismatch run only. The runs that drive steps on one file are 3 (drop_every 1) and 4 (drop_every 3) with a 64 KiB dirty limit and serialize off, and, for the mix, the many-files run (188 dropped, 348 locked).
+# - Multi-handle with drop_every 3 made no counted step either (appends and writes of single blocks stay in the overlay).
+# - Every run ended `test result: ok` (no mismatch: assert_clean), step_tries 0 (no call gave up), and the exit code 0.
+
+## scripts/safety/deadlock.sh with STRESS_DROP_EVERY=3 STRESS_STEP_FALLBACK=1 (mode both: one-file and many-files, 8 threads, serialize off, 20 s)
+DEADLOCK STRESS_SECS=20 STRESS_THREADS=8 STRESS_SERIALIZE=0 STRESS_MODE=both STRESS_FILE_MIB=16 STRESS_SEED=2102
+DEADLOCK build secs=121 exit=0
+STRESS seed=2102 mode=one-file threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+STRESS steps policy=1 drop_every=3 steps_dropped=0 step_fallbacks=0 step_tries=0
+STRESS seed=2102 mode=many-files threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+STRESS steps policy=1 drop_every=3 steps_dropped=302 step_fallbacks=555 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 44.50s
+DEADLOCK long_run=ok max_inflight=8 secs=45
+STRESS seed=2102 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+max_inflight=4
+STRESS seed=2102 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=1
+max_inflight=4
+STRESS seed=2102 mode=multi-handle threads=4 serialize=false ops_per_thread=timed secs=2
+max_inflight=4
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.20s
+DEADLOCK serialize_off_target=ok secs=2
+DEADLOCK ok
+DEADLOCK_EXIT 0
+# (A3: the script passes STRESS_DROP_EVERY and STRESS_STEP_FALLBACK through: the steps line shows drop_every=3 policy=1. One-file made no counted step here; many-files 302 dropped, 555 locked.)
+
+## scripts/safety/deadlock.sh with STRESS_DROP_EVERY=1 STRESS_STEP_FALLBACK=1 STRESS_DIRTY_LIMIT_KIB=64 STRESS_MODE=one-file (one file, 8 threads, serialize off, 20 s; the parking_lot cycle detector on)
+DEADLOCK STRESS_SECS=20 STRESS_THREADS=8 STRESS_SERIALIZE=0 STRESS_MODE=one-file STRESS_FILE_MIB=16 STRESS_SEED=2102
+DEADLOCK build secs=1 exit=0
+STRESS seed=2102 mode=one-file threads=8 serialize=false ops_per_thread=timed secs=20
+max_inflight=8
+STRESS steps policy=1 drop_every=1 steps_dropped=144 step_fallbacks=145 step_tries=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 21.71s
+DEADLOCK long_run=ok max_inflight=8 secs=22
+STRESS seed=2102 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+max_inflight=4
+STRESS seed=2102 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=1
+max_inflight=4
+STRESS seed=2102 mode=multi-handle threads=4 serialize=false ops_per_thread=timed secs=2
+max_inflight=4
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.49s
+DEADLOCK serialize_off_target=ok secs=1
+DEADLOCK ok

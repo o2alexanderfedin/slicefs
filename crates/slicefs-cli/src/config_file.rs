@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use slicefs::{Config, ConfigBuilder};
-use crate::cli::{Cli, parse_pools, parse_secs, parse_secs_nonzero, parse_stall_limit, parse_wal_strategy, parse_workers};
+use crate::cli::{Cli, parse_pools, parse_secs, parse_secs_nonzero, parse_stall_limit, parse_step_fallback, parse_wal_strategy, parse_workers};
 use crate::content::{parse_compression, parse_dirty_bytes, parse_meta_cache_bytes};
 
 /// One configuration key.
@@ -94,6 +94,7 @@ pub static KEYS: &[Key] = &[
     Key { name: "mount.follow_interval", env: "SLICEFS_MOUNT_FOLLOW_INTERVAL", sub: Some("mount"), arg: "follow_interval", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::mount_follow_interval) },
     Key { name: "mount.unmount_limit", env: "SLICEFS_MOUNT_UNMOUNT_LIMIT", sub: Some("mount"), arg: NO_FLAG, set: |b, v| put(b, text(v).and_then(parse_secs_nonzero), ConfigBuilder::mount_unmount_limit) },
     Key { name: "mount.stall_limit", env: "SLICEFS_MOUNT_STALL_LIMIT", sub: Some("mount"), arg: "stall_limit", set: |b, v| put(b, text(v).and_then(parse_stall_limit), ConfigBuilder::mount_stall_limit) },
+    Key { name: "write.step_fallback", env: "SLICEFS_WRITE_STEP_FALLBACK", sub: Some("mount"), arg: "step_fallback", set: |b, v| put(b, text(v).and_then(parse_step_fallback), ConfigBuilder::write_step_fallback) },
     Key { name: "gc.grace", env: "SLICEFS_GC_GRACE", sub: Some("gc"), arg: "grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_grace) },
     Key { name: "gc.name_grace", env: "SLICEFS_GC_NAME_GRACE", sub: Some("gc"), arg: "name_grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_name_grace) },
 ];
@@ -520,11 +521,11 @@ mod tests {
 
     /// The key table: each variable name follows from the key name, each flag
     /// is an argument of clap at its level (or the key has no flag), and
-    /// there are 28 keys.
+    /// there are 29 keys.
     #[test]
     fn the_key_table_matches_the_names_and_the_flags() {
         let cmd = Cli::command();
-        assert_eq!(KEYS.len(), 28);
+        assert_eq!(KEYS.len(), 29);
         for (i, key) in KEYS.iter().enumerate() {
             assert_eq!(key.env, format!("SLICEFS_{}", key.name.to_uppercase().replace('.', "_")));
             assert!(KEYS[..i].iter().all(|k| k.name != key.name), "{} twice", key.name);
@@ -581,6 +582,7 @@ mod tests {
             ("mount.meta_cache_size", "--meta-cache-size", "0"),
             ("mount.commit_interval", "--commit-interval", "x"),
             ("mount.stall_limit", "--stall-limit", "67"),
+            ("write.step_fallback", "--step-fallback", "0"),
         ];
         for (name, flag, bad) in cases {
             let why = (find(name).unwrap().set)(&mut Config::builder(), OsStr::new(bad)).unwrap_err();
@@ -634,6 +636,37 @@ mod tests {
             assert!(e.contains(bound), "{bad}: {e}");
         }
         assert!(env_names().contains(&"SLICEFS_MOUNT_STALL_LIMIT"));
+    }
+
+    /// D-05: `write.step_fallback` comes from the flag, the variable or the
+    /// file (flag, then variable, then file): `off` or a whole number of 1 or
+    /// more; each bad value names its source and the rule.
+    #[test]
+    fn the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file() {
+        use slicefs::StepFallback::{After, Off};
+        let value = |c: Result<Config, String>| c.unwrap().write.step_fallback;
+        let (_d, f) = file("[write]\nstep_fallback = 5\n");
+        assert_eq!(value(run(&mount(&f, &[]), &[])), Some(After(5)), "the file, a number");
+        let (_d, off) = file("[write]\nstep_fallback = \"off\"\n");
+        assert_eq!(value(run(&mount(&off, &[]), &[])), Some(Off), "the file, off");
+        assert_eq!(value(run(&mount(&f, &[]), &[("SLICEFS_WRITE_STEP_FALLBACK", "4")])), Some(After(4)), "the variable wins over the file");
+        assert_eq!(value(run(&mount(&f, &["--step-fallback", "6"]), &[("SLICEFS_WRITE_STEP_FALLBACK", "4")])), Some(After(6)), "the flag wins over the variable");
+        assert_eq!(value(run(&mount(&f, &["--step-fallback", "off"]), &[])), Some(Off), "the flag, off");
+        assert_eq!(value(run(&mount("/dev/null", &[]), &[("SLICEFS_WRITE_STEP_FALLBACK", "off")])), Some(Off), "the variable alone");
+        assert_eq!(value(run(&mount("/dev/null", &[]), &[("SLICEFS_WRITE_STEP_FALLBACK", "")])), None, "an empty variable is no value");
+        assert_eq!(value(run(&mount("/dev/null", &[]), &[])), None, "no source gives None");
+        assert_eq!(value(run(&["stats", "/s"], &[("SLICEFS_WRITE_STEP_FALLBACK", "2")])), Some(After(2)), "the key is read for any command");
+        let rule = "use off or a whole number of 1 or more";
+        let (_d, zero) = file("[write]\nstep_fallback = 0\n");
+        let e = run(&mount(&zero, &[]), &[]).unwrap_err();
+        assert!(e.contains("write.step_fallback") && e.contains(rule), "{e}");
+        let e = run(&mount("/dev/null", &[]), &[("SLICEFS_WRITE_STEP_FALLBACK", "0")]).unwrap_err();
+        assert!(e.contains("SLICEFS_WRITE_STEP_FALLBACK") && e.contains(rule), "{e}");
+        let e = run(&mount("/dev/null", &[]), &[("SLICEFS_WRITE_STEP_FALLBACK", "nope")]).unwrap_err();
+        assert!(e.contains("SLICEFS_WRITE_STEP_FALLBACK") && e.contains(rule), "{e}");
+        let e = run(&mount("/dev/null", &["--step-fallback", "0"]), &[]).unwrap_err();
+        assert!(e.contains("--step-fallback") && e.contains(rule), "{e}");
+        assert!(env_names().contains(&"SLICEFS_WRITE_STEP_FALLBACK"));
     }
 
     /// `mount.follow_interval` needs `--read-only` as a flag; from the file

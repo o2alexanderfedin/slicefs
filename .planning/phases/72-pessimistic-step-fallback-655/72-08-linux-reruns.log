@@ -1,0 +1,40 @@
+# Orchestrator reruns of run.sh all under /tmp/slicefs-linux-run.lock, after the 72-08 gate.
+# Both on HEAD 84c4bc27 (same crates as the gate head 80c9ab9a). Other fusetest containers (not this tree, other volumes, no lock) ran at the same time; host load ~39.
+
+########## RUN 3
+# RUN 3: run.sh all under /tmp/slicefs-linux-run.lock (orchestrator rerun)
+# HEAD 84c4bc27a4efefc43c943346c0f8cfec13fe9086
+# TREE <worktree>
+# START 2026-12-30T07:52:37Z lock waited 1 s
+...08:08:38Z MON adoring_chatterjee slicefs-fusetest
+.07:58:37Z MON vigorous_dubinsky slicefs-fusetest
+.08:06:38Z MON vigorous_dubinsky slicefs-fusetest
+.08:14:46Z MON adoring_chatterjee slicefs-fusetest
+07:54:37Z MON vigorous_dubinsky slicefs-fusetest
+07:56:37Z MON vigorous_dubinsky slicefs-fusetest
+08:02:38Z MON vigorous_dubinsky slicefs-fusetest
+08:04:38Z MON vigorous_dubinsky slicefs-fusetest
+store_host::tests::commit_of_a_does_not_stop_b --- FAILED
+thread 'store_host::tests::commit_of_a_does_not_stop_b' (19900) panicked at crates/slicefs/src/store_host.rs:1988:50:
+thread 'slicefs-commit' (20296) panicked at crates/slicefs/src/store_host.rs:2012:82:
+test result: FAILED. 862 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 448.16s
+# END 2026-12-30T08:14:57Z exit=101
+
+########## RUN 4
+# RUN 4: run.sh all under /tmp/slicefs-linux-run.lock (orchestrator rerun)
+# HEAD 84c4bc27a4efefc43c943346c0f8cfec13fe9086
+# TREE <worktree>
+# START 2026-12-30T08:16:30Z lock waited 1 s
+.................................09:05:01Z MON charming_booth slicefs-fusetest
+...............08:44:57Z MON charming_booth slicefs-fusetest
+.....08:36:56Z MON charming_booth slicefs-fusetest
+.....08:53:00Z MON charming_booth slicefs-fusetest
+..08:46:57Z MON charming_booth slicefs-fusetest
+..09:07:02Z MON charming_booth slicefs-fusetest
+.08:38:56Z MON charming_booth slicefs-fusetest
+.08:42:57Z MON charming_booth slicefs-fusetest
+  unmount: FAIL
+  daemon-exit: FAIL (still running 10s after unmount)
+# END 2026-12-30T09:14:08Z exit=1
+
+# Run 3: store_host::tests::commit_of_a_does_not_stop_b timed out (issue #897). Run 4: all cargo targets ok; mt-linux.sh unmount over 15 s (issue #899).

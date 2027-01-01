@@ -243,6 +243,50 @@ thread_local! {
     static HAND_BACK: Cell<Option<Duration>> = const { Cell::new(None) };
     /// The own stall of the calling thread (see [`OwnStall`]).
     static OWN_STALL: Cell<bool> = const { Cell::new(false) };
+    /// The stop rule of the calling thread (see [`StopEnds`]).
+    static STOP_ENDS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A thread scope in which the wait of a put for a free upload slot ends at
+/// its next turn when the stop flag of the store is set: the put gives
+/// [`crate::Error::Stopped`]. Outside such a scope the slot wait does not
+/// read the stop flag (D-04 of Phase 70): it waits for uploads that end by
+/// themselves.
+///
+/// For a step that holds a lock that other requests wait for: the locked
+/// fallback step of a write in `slicefs` (#655) holds the lock of its file
+/// across its store I/O. After a stop, the step ends at once and gives its
+/// lock back, so the other requests of the file do not wait for the whole
+/// stall limit. The stop exit counts no `slot_wait` and marks no give-up, so
+/// the later waits of the unmount keep their whole stall limit.
+///
+/// The scope is RAII: its drop gives back the value before it, also at a
+/// panic. Scopes nest. A scope stays on its thread.
+#[doc(hidden)]
+#[must_use = "the drop of the scope ends the stop rule"]
+pub struct StopEnds {
+    /// The value of the thread before this scope.
+    before: bool,
+    /// The value is a value of the thread: the scope stays on its thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl StopEnds {
+    /// Start a scope of the stop rule on the calling thread.
+    pub fn enter() -> StopEnds {
+        StopEnds { before: STOP_ENDS.with(|c| c.replace(true)), _thread: PhantomData }
+    }
+
+    /// True when the calling thread is in a scope of the stop rule.
+    pub fn current() -> bool {
+        STOP_ENDS.with(Cell::get)
+    }
+}
+
+impl Drop for StopEnds {
+    fn drop(&mut self) {
+        STOP_ENDS.with(|c| c.set(self.before));
+    }
 }
 
 /// A thread scope in which each wait for an upload has its own stall limit,
@@ -503,5 +547,30 @@ mod tests {
         let other = std::thread::spawn(HandBack::current).join().unwrap();
         assert_eq!(other, None, "a scope of one thread is seen on another");
         assert_eq!(HandBack::current(), Some(FIVE));
+    }
+
+    /// The scope of the stop rule (plan 72-10): off with no scope and on
+    /// another thread; nested scopes give back the value before them, also
+    /// at a panic.
+    #[test]
+    fn stop_ends_scopes_nest_are_per_thread_and_restore_at_a_panic() {
+        assert!(!std::thread::spawn(StopEnds::current).join().unwrap(), "a new thread has no scope");
+        {
+            let _outer = StopEnds::enter();
+            assert!(StopEnds::current());
+            assert!(!std::thread::spawn(StopEnds::current).join().unwrap(), "a scope of one thread is seen on another");
+            {
+                let _inner = StopEnds::enter();
+                assert!(StopEnds::current());
+            }
+            assert!(StopEnds::current(), "the drop of the inner scope ended the outer one");
+            let r = std::panic::catch_unwind(|| {
+                let _inner = StopEnds::enter();
+                panic!("a panic inside the scope");
+            });
+            assert!(r.is_err());
+            assert!(StopEnds::current(), "a panic ended the outer scope");
+        }
+        assert!(!StopEnds::current(), "the scope stays after its drop");
     }
 }

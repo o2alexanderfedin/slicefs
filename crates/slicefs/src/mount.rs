@@ -287,10 +287,12 @@ pub(crate) fn open_meta(
 }
 
 /// The file system of a write-log recovery: the compression level, the
-/// dirty limits and the stall limit of `opts` (review WR-05: a test holds
-/// that the stall limit reaches it).
+/// dirty limits, the stall limit and the step policy of `opts` (review WR-05:
+/// a test holds that the stall limit reaches it; Phase 72: the same for the
+/// step policy).
 fn recovery_fs(meta: DictMetadataStore, io: &Arc<Mutex<StoreIo>>, store_path: &Path, opts: &crate::mount_target::RecoverOpts) -> SliceFsFilesystem {
-    let fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
+    let mut fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
+    fs.set_step_policy(Arc::clone(&opts.step_policy));
     fs.content().set_zstd_level(opts.zstd_level);
     fs.set_dirty_config(opts.dirty);
     fs
@@ -958,12 +960,44 @@ pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
         v("--workers", opts.workers.unwrap_or_else(crate::pool::default_workers).to_string(), c.mount.workers.is_some()),
         // Phase 68: a value of the whole store; named by its flag.
         v("--stall-limit", stall_limit(c).as_secs().to_string(), c.mount.stall_limit.is_some()),
+        // Phase 72: a value of the whole store (the policy of the first
+        // mount's `App` serves every root of the store process); named by its
+        // flag.
+        v("--step-fallback", step_fallback(c).to_string(), c.write.step_fallback.is_some()),
         // Phase 64: the store process stops every mount of the store with its
         // own limit, so a later mount that gives another one is refused (it
         // has no flag: the name is the key).
         v("mount.unmount_limit", unmount_limit(c).as_secs().to_string(), c.mount.unmount_limit.is_some()),
     ]
 }
+
+/// `store_options` with the step policy that the `App` really runs (WR-02 of
+/// the Phase 72 review): a store process whose policy was injected
+/// (`AppBuilder::step_policy`) runs that policy, not the key, so a join that
+/// gives `--step-fallback` cannot get the value it gives; a joining `App`
+/// with an injected policy cannot get it from the store process either.
+/// Both use this list.
+///
+/// The policy that runs is compared with the policy of the key by its debug
+/// text (`StepPolicy` requires `Debug`; `Off` and `After(k)` derive it): an
+/// injected policy that is the same rule as the key (for example `After(3)`
+/// with the default key) keeps the value of the key.
+pub(crate) fn store_values<A: crate::app::HostPlaces>(app: &A, opts: &MountOptions) -> Vec<StoreValue> {
+    let mut values = store_options(opts);
+    let runs = app.step_policy();
+    let key = crate::step_policy::policy_of(step_fallback(&opts.config));
+    if format!("{runs:?}") != format!("{key:?}")
+        && let Some(v) = values.iter_mut().find(|v| v.name == "--step-fallback")
+    {
+        v.value = format!("{INJECTED_STEP_POLICY} ({runs:?})");
+        v.given = true;
+    }
+    values
+}
+
+/// The value of `--step-fallback` in [`store_values`] when the `App` runs an
+/// injected step policy. No value of the flag can be this text.
+pub(crate) const INJECTED_STEP_POLICY: &str = "an injected policy";
 
 /// The wire form of `values` (each value, or only the given ones).
 fn wire(values: Vec<StoreValue>, given_only: bool) -> Vec<crate::ctl::StoreOption> {
@@ -1501,6 +1535,7 @@ pub(crate) fn start_in<A: MountServices>(
     let mut record_guard = RecordGuard(record.as_ref().map(|(p, _)| p.clone()));
 
     let mut fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store_path.to_path_buf()), app.stall_limit());
+    fs.set_step_policy(app.step_policy());
     fs.set_read_only(!mount_writable);
     if mount_writable && matches!(location(store_path), Ok(crate::Location::Dir(_)))
         && matches!(parse_wal_config(args.wal_strategy.as_deref()), WalConfig::PerOp)
@@ -1969,7 +2004,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         #[cfg(target_os = "macos")]
         appear_within: Some(APPEAR_WITHIN),
         serve: serve_step,
-        own: wire(store_options(opts), false),
+        own: wire(store_values(app, opts), false),
     });
     #[cfg(target_os = "macos")]
     let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink())?;
@@ -2196,6 +2231,13 @@ pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
 /// `HostPlaces::stall_limit` and `SliceFsFilesystem::stall_limit`.
 pub(crate) fn stall_limit(config: &crate::Config) -> Duration {
     config.mount.stall_limit.map_or(crate::config::STALL_LIMIT_DEFAULT, Duration::from_secs)
+}
+
+/// The step fallback of the store process (Phase 72, #655): `write.step_fallback`
+/// of `config`, else [`crate::config::STEP_FALLBACK_DEFAULT`]. `store_options`
+/// reads it, and the `App` builds the policy of every mount from the same key.
+pub(crate) fn step_fallback(config: &crate::Config) -> crate::StepFallback {
+    config.write.step_fallback.unwrap_or(crate::config::STEP_FALLBACK_DEFAULT)
 }
 
 /// What a signal stop knows of one mount point (CR-01 and WR-01 of the
@@ -2600,7 +2642,7 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     // path has no App clock: the clock of the process, from the signal on;
     // the same `time_left` as the stop of the store process.
     let limit = unmount_limit(&opts.config);
-    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
+    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_values(app, opts), true), move |_, lines| {
         print_lines(lines);
         let on_stop = move |sig| {
             let clock = storage_engine::SystemClock::default();
@@ -3250,6 +3292,197 @@ mod tests {
         let opts = crate::mount_target::RecoverOpts { stall_limit: Duration::from_secs(7), ..crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None) };
         let fs = recovery_fs(DictMetadataStore::new(io.clone()), &io, dir.path(), &opts);
         assert_eq!(fs.stall_limit(), Duration::from_secs(7), "the limit of the settings reaches the recovery file system");
+    }
+
+    /// A step policy that counts its calls and decides as `After(k)` does.
+    #[derive(Debug)]
+    struct CountingPolicy {
+        calls: std::sync::atomic::AtomicUsize,
+        inner: crate::step_policy::After,
+    }
+
+    impl crate::step_policy::StepPolicy for CountingPolicy {
+        fn decide(&self, dropped: usize) -> crate::step_policy::StepDecision {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.decide(dropped)
+        }
+    }
+
+    /// Phase 72 (#655), the composition root: `write.step_fallback` of the
+    /// config reaches the file system of a mount through the `App`, and an
+    /// injected policy wins over the key. A second in-order write of a file,
+    /// with `drops` dropped steps armed, shows the policy end to end:
+    /// `off` gives EIO at 16 drops; with no key the write falls back after 3
+    /// drops; `After(1)` falls back after 1 drop; an injected policy wins.
+    #[test]
+    fn the_step_fallback_of_the_config_reaches_the_file_system() {
+        use crate::config::StepFallback;
+        use crate::step_policy::{After, StepPolicy};
+        use std::sync::atomic::Ordering;
+        const KIB: usize = 1 << 10;
+        // What one write did: its result and the counters it moved
+        // (`steps_dropped`, `step_fallbacks`, `step_tries`).
+        let run = |config: crate::Config, injected: Option<Arc<dyn StepPolicy>>, drops: usize| {
+            let manual = storage_engine::ManualClock::new();
+            let mut builder = crate::App::builder(config).clock(manual.clone());
+            if let Some(p) = injected {
+                builder = builder.step_policy(p);
+            }
+            let app = builder.build().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+            crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+            let started = start(&app, &store, &StartArgs::default(), None).expect("start");
+            let fs = Arc::clone(&started.fs);
+            let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
+            let first = vec![7u8; 16 * KIB];
+            fs.test_write(fh, 0, &first).unwrap();
+            let before = fs.busy_counters().snapshot();
+            fs.test_drop_steps(drops);
+            let result = fs.test_write(fh, 16 * KIB as u64, &vec![9u8; 16 * KIB]);
+            fs.test_drop_steps(0);
+            let after = fs.busy_counters().snapshot();
+            fs.test_release(ino, fh).unwrap();
+            drop(fs);
+            end_mount(&manual, started);
+            (result, after.steps_dropped - before.steps_dropped, after.step_fallbacks - before.step_fallbacks, after.step_tries - before.step_tries)
+        };
+        let key = |f: StepFallback| crate::Config::builder().write_step_fallback(f).build().unwrap();
+
+        // `off`: the old rule, EIO at 16 dropped steps in a row.
+        assert_eq!(run(key(StepFallback::Off), None, 16), (Err(5), 16, 0, 1), "off: EIO at 16 drops");
+        // No key: the default, a fallback after 3 drops.
+        assert_eq!(run(crate::Config::default(), None, 16), (Ok(16 * KIB as u32), 3, 1, 0), "no key: the fallback at 3 drops");
+        // One drop is not enough for the default: the retry publishes.
+        assert_eq!(run(crate::Config::default(), None, 1), (Ok(16 * KIB as u32), 1, 0, 0), "no key: 1 drop, no fallback");
+        // After(1): a fallback after the first drop.
+        assert_eq!(run(key(StepFallback::After(1)), None, 1), (Ok(16 * KIB as u32), 1, 1, 0), "After(1): the fallback at 1 drop");
+        // An injected policy wins over the key (`off`).
+        let fake = Arc::new(CountingPolicy { calls: std::sync::atomic::AtomicUsize::new(0), inner: After(1) });
+        let injected: Arc<dyn StepPolicy> = fake.clone();
+        assert_eq!(run(key(StepFallback::Off), Some(injected), 1), (Ok(16 * KIB as u32), 1, 1, 0), "the injected policy wins over the key");
+        assert!(fake.calls.load(Ordering::SeqCst) >= 1, "the injected policy was asked");
+    }
+
+    /// The end of a mount of a test: `destroy`, then the stop while the clock
+    /// moves until no thread of the mount waits on it.
+    fn end_mount(manual: &Arc<storage_engine::ManualClock>, s: Started) {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            s.stop();
+            let _ = done_tx.send(());
+        });
+        manual.advance_until(Duration::from_secs(1), Duration::from_secs(60), || manual.next_deadline().is_none());
+        // real time: watchdog: the real-time bound of a stop that hangs
+        done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
+    }
+
+    /// Phase 72 (#655): the settings of a recovery take the step policy of
+    /// the app: the one policy object of the `App` (an injected one, or the
+    /// policy of `write.step_fallback`).
+    #[test]
+    fn recovery_settings_take_the_step_policy_of_the_app() {
+        use crate::config::StepFallback;
+        use crate::step_policy::{After, StepDecision, StepPolicy};
+        let dirty = crate::filesystem::DirtyConfig::default();
+        // From the key: After(7) locks at 7 drops, not at 3.
+        let config = crate::Config::builder().write_step_fallback(StepFallback::After(7)).build().unwrap();
+        let app = crate::App::builder(config).build().unwrap();
+        let opts = crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None);
+        assert_eq!(opts.step_policy.decide(6), StepDecision::Unlocked);
+        assert_eq!(opts.step_policy.decide(7), StepDecision::Locked);
+        assert!(Arc::ptr_eq(&opts.step_policy, &HostPlaces::step_policy(&app)), "one policy object for the whole App");
+        // Injected: the same object.
+        let injected: Arc<dyn StepPolicy> = Arc::new(After(2));
+        let app = crate::App::builder(crate::Config::default()).step_policy(Arc::clone(&injected)).build().unwrap();
+        let opts = crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None);
+        assert!(Arc::ptr_eq(&opts.step_policy, &injected), "the injected policy reaches the recovery settings");
+    }
+
+    /// Phase 72 (#655): the file system of a write-log recovery gets the step
+    /// policy of its settings, not the default of `SliceFsFilesystem::new`.
+    /// A write with 16 drops armed gives EIO under `Off`; with `After(1)` one
+    /// drop makes a fallback.
+    #[test]
+    fn the_recovery_file_system_gets_the_step_policy_of_its_settings() {
+        use crate::step_policy::{After, Off, StepPolicy};
+        const KIB: usize = 1 << 10;
+        let run = |policy: Arc<dyn StepPolicy>, drops: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+            let dirty = crate::filesystem::DirtyConfig::default();
+            let app = crate::App::builder(crate::Config::default()).build().unwrap();
+            let opts = crate::mount_target::RecoverOpts { step_policy: policy, ..crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None) };
+            let fs = recovery_fs(DictMetadataStore::new(io.clone()), &io, dir.path(), &opts);
+            let (_ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
+            fs.test_write(fh, 0, &vec![7u8; 16 * KIB]).unwrap();
+            let before = fs.busy_counters().snapshot();
+            fs.test_drop_steps(drops);
+            let result = fs.test_write(fh, 16 * KIB as u64, &vec![9u8; 16 * KIB]);
+            fs.test_drop_steps(0);
+            let after = fs.busy_counters().snapshot();
+            (result, after.step_fallbacks - before.step_fallbacks, after.step_tries - before.step_tries)
+        };
+        assert_eq!(run(Arc::new(Off), 16), (Err(5), 0, 1), "Off: EIO at 16 drops");
+        assert_eq!(run(Arc::new(After(1)), 1), (Ok(16 * KIB as u32), 1, 0), "After(1): the fallback at 1 drop");
+    }
+
+    /// Phase 72: the step fallback of the store process is 3 by default, else
+    /// `write.step_fallback`; `store_options` lists it as `--step-fallback`
+    /// (given only when the key is set), in the text form of the flag.
+    #[test]
+    fn the_step_fallback_comes_from_the_config_and_is_a_whole_store_option() {
+        use crate::StepFallback::{After, Off};
+        assert_eq!(step_fallback(&crate::Config::default()), After(3));
+        let option = |config: crate::Config| {
+            let opts = MountOptions { config, ..MountOptions::default() };
+            store_options(&opts).into_iter().find(|v| v.name == "--step-fallback").map(|v| (v.value, v.given))
+        };
+        assert_eq!(option(crate::Config::default()), Some(("3".to_owned(), false)));
+        let off = crate::Config::builder().write_step_fallback(Off).build().unwrap();
+        assert_eq!(step_fallback(&off), Off);
+        assert_eq!(option(off), Some(("off".to_owned(), true)));
+        let five = crate::Config::builder().write_step_fallback(After(5)).build().unwrap();
+        assert_eq!(option(five), Some(("5".to_owned(), true)));
+    }
+
+    /// WR-02 of the Phase 72 review: the store-wide `--step-fallback` is the
+    /// policy that the `App` runs. A store process with an injected policy
+    /// shows it as such, so a join that gives any value is refused (it would
+    /// get the injected policy, not its value), and a join that gives none
+    /// is let in. A joining `App` with an injected policy gives that, so a
+    /// store process that runs the key refuses it. With no injected policy
+    /// the value is the key, as before.
+    #[test]
+    fn wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs() {
+        use crate::step_policy::Off;
+        let store = Path::new("/the/store");
+        let opts = MountOptions::default();
+        let plain = crate::App::builder(crate::Config::default()).build().unwrap();
+        let injected = crate::App::builder(crate::Config::default()).step_policy(Arc::new(Off)).build().unwrap();
+        let value = |app: &crate::App| store_values(app, &opts).into_iter().find(|v| v.name == "--step-fallback").map(|v| (v.value, v.given));
+        let opt = |v: &str| crate::ctl::StoreOption { name: "--step-fallback".to_owned(), value: v.to_owned() };
+        let (own_plain, own_injected) = (wire(store_values(&plain, &opts), false), wire(store_values(&injected, &opts), false));
+        let given_injected = wire(store_values(&injected, &opts), true);
+        let seen = (
+            value(&plain),
+            value(&injected),
+            crate::store_host::check_store_options(store, &own_injected, &[opt("off")]).is_err(),
+            crate::store_host::check_store_options(store, &own_injected, &[opt("3")]).is_err(),
+            crate::store_host::check_store_options(store, &own_injected, &[]).is_ok(),
+            crate::store_host::check_store_options(store, &own_plain, &given_injected).is_err(),
+        );
+        eprintln!("wr02: {seen:?}");
+        assert_eq!(seen.0, Some(("3".to_owned(), false)), "no injected policy: the key (default 3)");
+        assert_eq!(seen.1, Some((format!("{INJECTED_STEP_POLICY} (Off)"), true)), "an injected policy shows as such, and counts as given");
+        let same = crate::App::builder(crate::Config::default()).step_policy(Arc::new(crate::step_policy::After(3))).build().unwrap();
+        assert_eq!(value(&same), Some(("3".to_owned(), false)), "an injected policy that is the rule of the key keeps the key");
+        assert!(seen.2 && seen.3, "a join that gives a value is refused by a store process with an injected policy");
+        assert!(seen.4, "a join that gives no value is let in");
+        assert!(seen.5, "a joining App with an injected policy is refused by a store process that runs the key");
     }
 
     /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
@@ -4930,6 +5163,7 @@ mod tests {
                 message: None,
                 stall_limit: crate::config::STALL_LIMIT_DEFAULT,
                 hook: None,
+                step_policy: crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT),
             };
             let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string()));
             drop(cs);
@@ -4996,6 +5230,7 @@ mod tests {
             message: None,
             stall_limit: crate::config::STALL_LIMIT_DEFAULT,
             hook: None,
+            step_policy: crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT),
         };
         let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
             hook.arm();
@@ -5349,6 +5584,7 @@ mod tests {
             message: None,
             stall_limit: STALL_LIMIT,
             hook: None,
+            step_policy: crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT),
         };
 
         // Ends the hold and stops the helpers, also on a panic.
@@ -5658,6 +5894,7 @@ mod tests {
             message: None,
             stall_limit,
             hook: None,
+            step_policy: crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT),
         };
 
         // Ends the hold and stops the helpers, also on a panic.
@@ -6193,6 +6430,7 @@ mod tests {
             message: None,
             stall_limit: STALL_LIMIT,
             hook: None,
+            step_policy: crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT),
         };
         let meta = open_meta(&store, &io, &log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None).unwrap();
         let fs = recovery_fs(meta, &io, &store, &opts);
@@ -7580,6 +7818,20 @@ mod join_tests {
             end.unwrap_err(),
             format!(
                 "this mount gives other values for options of the whole store than the store process of {} runs with:\n--stall-limit: the store process has 60, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
+                store.display()
+            )
+        );
+        assert_eq!(host.roots(), 1, "the refused join added no root");
+        // Phase 72: `--step-fallback` is a value of the whole store too (the
+        // policy of the first mount serves every root).
+        let (_, end) = join_with(&app, &store, &dir.path().join("m6"), root(), vec![given("--step-fallback", "3")]);
+        assert_eq!(end.map(|e| e.error), Ok(None), "the host default: the join runs");
+        let (start, end) = join_with(&app, &store, &dir.path().join("m7"), root(), vec![given("--step-fallback", "off")]);
+        assert_eq!(start, Vec::new());
+        assert_eq!(
+            end.unwrap_err(),
+            format!(
+                "this mount gives other values for options of the whole store than the store process of {} runs with:\n--step-fallback: the store process has 3, this mount has off\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
                 store.display()
             )
         );

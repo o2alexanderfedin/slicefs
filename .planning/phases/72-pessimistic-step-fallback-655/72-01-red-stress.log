@@ -1,0 +1,451 @@
+# HEAD 38ec22e66d97ee6c65c000efeace31b1e1ec9fba
+# changed vs 6bec6f9e:
+crates/slicefs-cli/tests/step_fallback.rs
+crates/slicefs-cli/tests/stress_harness.rs
+# kind: base-red
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running tests/stress_harness.rs (target/debug/deps/stress_harness-cf6050ca6f57f5bc)
+
+running 1 test
+test short_one_file_drop_every_1 ... FAILED
+
+failures:
+
+---- short_one_file_drop_every_1 stdout ----
+STRESS seed=1798585985352604000 mode=one-file threads=4 serialize=true ops_per_thread=150 secs=-
+[23:13:05.416][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.416][FUSE] write: fh=2 ino=2 switches to overlay (offset=3231744 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.417][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.417][FUSE] write: fh=4 ino=2 switches to overlay (offset=2572288 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.418][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.418][FUSE] write: fh=5 ino=2 switches to overlay (offset=3932160 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.419][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.419][FUSE] write: fh=2 ino=2 switches to overlay (offset=4018176 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.420][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.420][FUSE] write: fh=3 ino=2 switches to overlay (offset=1966080 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.421][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.421][FUSE] write: fh=4 ino=2 switches to overlay (offset=3870720 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.423][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.423][FUSE] write: fh=4 ino=2 switches to overlay (offset=495616 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.424][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.424][FUSE] write: fh=3 ino=2 switches to overlay (offset=3313664 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.425][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.425][FUSE] write: fh=2 ino=2 switches to overlay (offset=868352 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.426][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.426][FUSE] write: fh=3 ino=2 switches to overlay (offset=409600 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.427][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.427][FUSE] write: fh=2 ino=2 switches to overlay (offset=3219456 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.429][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.429][FUSE] write: fh=5 ino=2 switches to overlay (offset=806912 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.430][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.430][FUSE] write: fh=4 ino=2 switches to overlay (offset=3088384 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.431][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.431][FUSE] write: fh=3 ino=2 switches to overlay (offset=2232320 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.432][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.432][FUSE] write: fh=2 ino=2 switches to overlay (offset=593920 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.433][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.433][FUSE] write: fh=4 ino=2 switches to overlay (offset=1769472 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.435][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.435][FUSE] write: fh=3 ino=2 switches to overlay (offset=688128 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.436][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.436][FUSE] write: fh=5 ino=2 switches to overlay (offset=524288 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.438][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.438][FUSE] write: fh=4 ino=2 switches to overlay (offset=4132864 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.439][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.439][FUSE] write: fh=2 ino=2 switches to overlay (offset=3502080 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.440][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.440][FUSE] write: fh=5 ino=2 switches to overlay (offset=552960 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.441][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.441][FUSE] write: fh=3 ino=2 switches to overlay (offset=4063232 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.442][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.442][FUSE] write: fh=4 ino=2 switches to overlay (offset=1527808 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.443][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.443][FUSE] write: fh=3 ino=2 switches to overlay (offset=1204224 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.444][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.444][FUSE] write: fh=4 ino=2 switches to overlay (offset=2822144 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.445][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.445][FUSE] write: fh=3 ino=2 switches to overlay (offset=2494464 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.447][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.447][FUSE] write: fh=4 ino=2 switches to overlay (offset=1781760 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.448][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.448][FUSE] write: fh=3 ino=2 switches to overlay (offset=3280896 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.449][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.449][FUSE] write: fh=2 ino=2 switches to overlay (offset=4005888 len=53248 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.450][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.450][FUSE] write: fh=5 ino=2 switches to overlay (offset=3407872 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.451][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.451][FUSE] write: fh=4 ino=2 switches to overlay (offset=3887104 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.452][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.452][FUSE] write: fh=3 ino=2 switches to overlay (offset=1486848 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.453][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.453][FUSE] write: fh=4 ino=2 switches to overlay (offset=3354624 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.455][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.455][FUSE] write: fh=5 ino=2 switches to overlay (offset=2883584 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[t=1798585985.457][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798585985.471][commit-cut] finish_ms=0 commit=1e43cfe05616a908f01654f0cab960ced829e12a07c2c004418ea620eddf765f4d parent=1eec7f30662e8531315efa76530fb581b6c9c5fba9cd8580380e29508796b04ea0
+[23:13:05.473][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.473][FUSE] write: fh=4 ino=2 switches to overlay (offset=1007616 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.475][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.475][FUSE] write: fh=5 ino=2 switches to overlay (offset=524288 len=53248 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.477][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.477][FUSE] write: fh=3 ino=2 switches to overlay (offset=401408 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.479][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.479][FUSE] write: fh=4 ino=2 switches to overlay (offset=458752 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.481][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.481][FUSE] write: fh=2 ino=2 switches to overlay (offset=1912832 len=53248 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.483][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.483][FUSE] write: fh=5 ino=2 switches to overlay (offset=786432 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.485][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.485][FUSE] write: fh=4 ino=2 switches to overlay (offset=4136960 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.487][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.487][FUSE] write: fh=3 ino=2 switches to overlay (offset=2768896 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.488][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.488][FUSE] write: fh=4 ino=2 switches to overlay (offset=2826240 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.490][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.490][FUSE] write: fh=2 ino=2 switches to overlay (offset=360448 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.491][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.491][FUSE] write: fh=3 ino=2 switches to overlay (offset=2756608 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.492][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.492][FUSE] write: fh=4 ino=2 switches to overlay (offset=483328 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.494][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.494][FUSE] write: fh=5 ino=2 switches to overlay (offset=2105344 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.496][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.496][FUSE] write: fh=4 ino=2 switches to overlay (offset=4141056 len=53248 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.497][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.497][FUSE] write: fh=5 ino=2 switches to overlay (offset=3956736 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.498][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.498][FUSE] write: fh=2 ino=2 switches to overlay (offset=3756032 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.501][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.501][FUSE] write: fh=3 ino=2 switches to overlay (offset=3538944 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.504][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.504][FUSE] write: fh=5 ino=2 switches to overlay (offset=1339392 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.505][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.505][FUSE] write: fh=4 ino=2 switches to overlay (offset=1798144 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.506][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.506][FUSE] write: fh=5 ino=2 switches to overlay (offset=3162112 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.508][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.508][FUSE] write: fh=2 ino=2 switches to overlay (offset=3227648 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.510][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.510][FUSE] write: fh=3 ino=2 switches to overlay (offset=3805184 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.512][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.512][FUSE] write: fh=4 ino=2 switches to overlay (offset=1781760 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.513][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.513][FUSE] write: fh=3 ino=2 switches to overlay (offset=1208320 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.515][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.515][FUSE] write: fh=4 ino=2 switches to overlay (offset=4136960 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.516][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.516][FUSE] write: fh=2 ino=2 switches to overlay (offset=3747840 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.518][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.518][FUSE] write: fh=3 ino=2 switches to overlay (offset=3321856 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.519][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.519][FUSE] write: fh=5 ino=2 switches to overlay (offset=1077248 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.520][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.520][FUSE] write: fh=2 ino=2 switches to overlay (offset=1933312 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.522][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.522][FUSE] write: fh=4 ino=2 switches to overlay (offset=3096576 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.524][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.524][FUSE] write: fh=2 ino=2 switches to overlay (offset=3252224 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.526][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.526][FUSE] write: fh=4 ino=2 switches to overlay (offset=745472 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.527][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.527][FUSE] write: fh=3 ino=2 switches to overlay (offset=655360 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.529][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.529][FUSE] write: fh=2 ino=2 switches to overlay (offset=3473408 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.532][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.532][FUSE] write: fh=2 ino=2 switches to overlay (offset=2179072 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.534][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.534][FUSE] write: fh=4 ino=2 switches to overlay (offset=3346432 len=53248 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.536][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.536][FUSE] write: fh=3 ino=2 switches to overlay (offset=4067328 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.537][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.537][FUSE] write: fh=5 ino=2 switches to overlay (offset=2887680 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.539][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.539][FUSE] write: fh=2 ino=2 switches to overlay (offset=2715648 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.541][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.541][FUSE] write: fh=4 ino=2 switches to overlay (offset=2297856 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.543][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.543][FUSE] write: fh=5 ino=2 switches to overlay (offset=2646016 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.546][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.546][FUSE] write: fh=3 ino=2 switches to overlay (offset=4087808 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[t=1798585985.546][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798585985.549][commit-cut] finish_ms=0 commit=1e43cfe05616a908f01654f0cab960ced829e12a07c2c004418ea620eddf765f4d parent=-
+[23:13:05.552][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.552][FUSE] write: fh=4 ino=2 switches to overlay (offset=3928064 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.554][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.554][FUSE] write: fh=2 ino=2 switches to overlay (offset=1900544 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.555][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.555][FUSE] write: fh=5 ino=2 switches to overlay (offset=262144 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.557][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.557][FUSE] write: fh=3 ino=2 switches to overlay (offset=3805184 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.560][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.560][FUSE] write: fh=4 ino=2 switches to overlay (offset=1531904 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.562][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.562][FUSE] write: fh=2 ino=2 switches to overlay (offset=339968 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.565][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.565][FUSE] write: fh=5 ino=2 switches to overlay (offset=806912 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.567][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.567][FUSE] write: fh=3 ino=2 switches to overlay (offset=2768896 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.569][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.569][FUSE] write: fh=4 ino=2 switches to overlay (offset=1507328 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.571][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.571][FUSE] write: fh=2 ino=2 switches to overlay (offset=2990080 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.573][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.573][FUSE] write: fh=4 ino=2 switches to overlay (offset=1515520 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.575][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.575][FUSE] write: fh=3 ino=2 switches to overlay (offset=434176 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.577][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.577][FUSE] write: fh=5 ino=2 switches to overlay (offset=278528 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.580][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.580][FUSE] write: fh=4 ino=2 switches to overlay (offset=2826240 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.582][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.582][FUSE] write: fh=5 ino=2 switches to overlay (offset=2105344 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.584][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.584][FUSE] write: fh=4 ino=2 switches to overlay (offset=1249280 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.586][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.586][FUSE] write: fh=3 ino=2 switches to overlay (offset=143360 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.588][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.588][FUSE] write: fh=2 ino=2 switches to overlay (offset=1912832 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.590][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.590][FUSE] write: fh=5 ino=2 switches to overlay (offset=532480 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.593][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.593][FUSE] write: fh=4 ino=2 switches to overlay (offset=204800 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.595][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.595][FUSE] write: fh=2 ino=2 switches to overlay (offset=2170880 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.597][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.597][FUSE] write: fh=3 ino=2 switches to overlay (offset=974848 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.599][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.599][FUSE] write: fh=5 ino=2 switches to overlay (offset=2097152 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.601][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.601][FUSE] write: fh=4 ino=2 switches to overlay (offset=3870720 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.603][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.603][FUSE] write: fh=2 ino=2 switches to overlay (offset=589824 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.604][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.604][FUSE] write: fh=5 ino=2 switches to overlay (offset=4096 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.606][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.606][FUSE] write: fh=4 ino=2 switches to overlay (offset=2564096 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.608][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.608][FUSE] write: fh=3 ino=2 switches to overlay (offset=2760704 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.610][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.610][FUSE] write: fh=5 ino=2 switches to overlay (offset=1339392 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.613][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.613][FUSE] write: fh=2 ino=2 switches to overlay (offset=1695744 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.615][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.615][FUSE] write: fh=5 ino=2 switches to overlay (offset=1048576 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.617][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.617][FUSE] write: fh=4 ino=2 switches to overlay (offset=983040 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.619][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.619][FUSE] write: fh=3 ino=2 switches to overlay (offset=700416 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.621][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.621][FUSE] write: fh=4 ino=2 switches to overlay (offset=3641344 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.624][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.624][FUSE] write: fh=5 ino=2 switches to overlay (offset=3198976 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.626][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.626][FUSE] write: fh=2 ino=2 switches to overlay (offset=868352 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1798585985.627][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798585985.628][commit-cut] finish_ms=0 commit=1e43cfe05616a908f01654f0cab960ced829e12a07c2c004418ea620eddf765f4d parent=-
+[23:13:05.629][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.629][FUSE] write: fh=3 ino=2 switches to overlay (offset=4067328 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.631][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.631][FUSE] write: fh=3 ino=2 switches to overlay (offset=2232320 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.633][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.633][FUSE] write: fh=4 ino=2 switches to overlay (offset=3608576 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.635][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.635][FUSE] write: fh=2 ino=2 switches to overlay (offset=1376256 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.637][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.637][FUSE] write: fh=5 ino=2 switches to overlay (offset=1572864 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.640][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.640][FUSE] write: fh=3 ino=2 switches to overlay (offset=2777088 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.642][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.642][FUSE] write: fh=4 ino=2 switches to overlay (offset=1290240 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.644][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.644][FUSE] write: fh=5 ino=2 switches to overlay (offset=798720 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.647][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.647][FUSE] write: fh=3 ino=2 switches to overlay (offset=3055616 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.649][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.649][FUSE] write: fh=2 ino=2 switches to overlay (offset=348160 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.651][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.651][FUSE] write: fh=4 ino=2 switches to overlay (offset=212992 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.653][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.653][FUSE] write: fh=5 ino=2 switches to overlay (offset=1048576 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.655][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.655][FUSE] write: fh=3 ino=2 switches to overlay (offset=1736704 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.657][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.657][FUSE] write: fh=5 ino=2 switches to overlay (offset=1314816 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.658][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.658][FUSE] write: fh=2 ino=2 switches to overlay (offset=901120 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.660][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.660][FUSE] write: fh=4 ino=2 switches to overlay (offset=475136 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.662][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.662][FUSE] write: fh=5 ino=2 switches to overlay (offset=532480 len=53248 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.664][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.664][FUSE] write: fh=3 ino=2 switches to overlay (offset=1179648 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.666][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.666][FUSE] write: fh=2 ino=2 switches to overlay (offset=2191360 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.668][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.668][FUSE] write: fh=3 ino=2 switches to overlay (offset=3538944 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.670][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.670][FUSE] write: fh=4 ino=2 switches to overlay (offset=1269760 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.672][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.672][FUSE] write: fh=5 ino=2 switches to overlay (offset=270336 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.674][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.674][FUSE] write: fh=3 ino=2 switches to overlay (offset=2752512 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.676][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.676][FUSE] write: fh=2 ino=2 switches to overlay (offset=4018176 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.678][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.678][FUSE] write: fh=4 ino=2 switches to overlay (offset=745472 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.680][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.680][FUSE] write: fh=3 ino=2 switches to overlay (offset=2494464 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.682][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.682][FUSE] write: fh=4 ino=2 switches to overlay (offset=2842624 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.684][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.684][FUSE] write: fh=2 ino=2 switches to overlay (offset=3502080 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.686][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.686][FUSE] write: fh=3 ino=2 switches to overlay (offset=3280896 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.689][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.689][FUSE] write: fh=5 ino=2 switches to overlay (offset=3670016 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[t=1798585985.689][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798585985.692][commit-cut] finish_ms=0 commit=1e43cfe05616a908f01654f0cab960ced829e12a07c2c004418ea620eddf765f4d parent=-
+[23:13:05.694][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.694][FUSE] write: fh=3 ino=2 switches to overlay (offset=3563520 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.696][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.696][FUSE] write: fh=2 ino=2 switches to overlay (offset=3735552 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.697][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.697][FUSE] write: fh=5 ino=2 switches to overlay (offset=3166208 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.699][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.699][FUSE] write: fh=4 ino=2 switches to overlay (offset=3080192 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.701][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.701][FUSE] write: fh=3 ino=2 switches to overlay (offset=3801088 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.703][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.703][FUSE] write: fh=4 ino=2 switches to overlay (offset=1011712 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.704][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.704][FUSE] write: fh=5 ino=2 switches to overlay (offset=1343488 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.707][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.707][FUSE] write: fh=2 ino=2 switches to overlay (offset=4026368 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.709][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.709][FUSE] write: fh=5 ino=2 switches to overlay (offset=802816 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.711][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.711][FUSE] write: fh=3 ino=2 switches to overlay (offset=3817472 len=28672 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.713][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.713][FUSE] write: fh=4 ino=2 switches to overlay (offset=3604480 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.715][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.715][FUSE] write: fh=2 ino=2 switches to overlay (offset=3493888 len=40960 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.717][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.717][FUSE] write: fh=4 ino=2 switches to overlay (offset=458752 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.720][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.720][FUSE] write: fh=2 ino=2 switches to overlay (offset=860160 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.722][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.722][FUSE] write: fh=3 ino=2 switches to overlay (offset=655360 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.724][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.724][FUSE] write: fh=5 ino=2 switches to overlay (offset=532480 len=36864 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.726][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.726][FUSE] write: fh=4 ino=2 switches to overlay (offset=3080192 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.728][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.728][FUSE] write: fh=5 ino=2 switches to overlay (offset=786432 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.730][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.730][FUSE] write: fh=4 ino=2 switches to overlay (offset=3371008 len=32768 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.731][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.731][FUSE] write: fh=5 ino=2 switches to overlay (offset=1843200 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.733][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.733][FUSE] write: fh=3 ino=2 switches to overlay (offset=2248704 len=20480 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.735][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.735][FUSE] write: fh=2 ino=2 switches to overlay (offset=1417216 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.737][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.737][FUSE] write: fh=5 ino=2 switches to overlay (offset=540672 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.739][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.739][FUSE] write: fh=3 ino=2 switches to overlay (offset=2228224 len=65536 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.741][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.741][FUSE] write: fh=4 ino=2 switches to overlay (offset=2564096 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.743][FUSE] write: fh=2 ino=2: 16 steps in a row were dropped
+[23:13:05.743][FUSE] write: fh=2 ino=2 switches to overlay (offset=1904640 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.745][FUSE] write: fh=4 ino=2: 16 steps in a row were dropped
+[23:13:05.745][FUSE] write: fh=4 ino=2 switches to overlay (offset=3629056 len=24576 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.747][FUSE] write: fh=5 ino=2: 16 steps in a row were dropped
+[23:13:05.747][FUSE] write: fh=5 ino=2 switches to overlay (offset=3149824 len=61440 expected=0 pending=0 fresh=false overlap=false)
+[23:13:05.749][FUSE] write: fh=3 ino=2: 16 steps in a row were dropped
+[23:13:05.749][FUSE] write: fh=3 ino=2 switches to overlay (offset=3276800 len=57344 expected=0 pending=0 fresh=false overlap=false)
+[t=1798585985.749][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798585985.752][commit-cut] finish_ms=0 commit=1e43cfe05616a908f01654f0cab960ced829e12a07c2c004418ea620eddf765f4d parent=-
+report mode=one-file (closed loop: no coordinated-omission correction)
+op=read n=294 p50_us=65.8 p99_us=234.1 p999_us=442.6 max_us=442.6
+op=write n=171 p50_us=1729.5 p99_us=2388.0 p999_us=2592.8 max_us=2592.8
+op=fsync n=6 p50_us=44.0 p99_us=72.7 p999_us=72.7 max_us=72.7
+op=create n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=rename n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=unlink n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=open n=4 p50_us=53.7 p99_us=100.2 p999_us=100.2 max_us=100.2
+op=release n=4 p50_us=20.4 p99_us=123.4 p999_us=123.4 max_us=123.4
+op=lookup n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=append n=0 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=gate_wait n=479 p50_us=2.1 p99_us=17.1 p999_us=306.9 max_us=306.9
+op=gate_hold n=479 p50_us=94.0 p99_us=2355.2 p999_us=2594.8 max_us=2594.8
+op=commit_gate_wait n=5 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_hold n=5 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+op=commit_total n=5 p50_us=0.0 p99_us=0.0 p999_us=0.0 max_us=0.0
+STRESS run mode=one-file ops=300 commits=5 virtual_ms=1200
+max_inflight=1
+lock-stats off (build with --features lock-stats)
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+MISMATCH seed=1798585985352604000 op=write block=None errno 5
+
+thread 'short_one_file_drop_every_1' (140439766) panicked at crates/slicefs-cli/tests/stress_harness.rs:1535:5:
+seed=1798585985352604000: 873 mismatches
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    short_one_file_drop_every_1
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.49s
+
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`

@@ -1,0 +1,112 @@
+# 72-09 mutations: the tree under crates/ is clean; one break is applied; one test runs with --exact under timeout 590; the file is restored with git checkout --. RESULT red only when one test ran, it FAILED and the exit is not 0.
+# HEAD 1eece56b3ce2f65316db4cb5f07300e4d3f6b9bc
+
+## M43: CR-01: committed_size takes a read error as size 0 (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact patient_wait_tests::cr01_a_read_error_at_the_size_read_of_an_append_gives_eio_and_keeps_the_file
+# exit 101
+test patient_wait_tests::cr01_a_read_error_at_the_size_read_of_an_append_gives_eio_and_keeps_the_file ... FAILED
+thread 'patient_wait_tests::cr01_a_read_error_at_the_size_read_of_an_append_gives_eio_and_keeps_the_file' (146328464) panicked at crates/slicefs/src/patient_wait_tests.rs:3978:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.74s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M43: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M44: CR-01: has_manifest takes a read error as no manifest (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact patient_wait_tests::cr01_a_read_error_at_the_content_check_of_a_write_gives_eio_and_keeps_the_file
+# exit 101
+test patient_wait_tests::cr01_a_read_error_at_the_content_check_of_a_write_gives_eio_and_keeps_the_file ... FAILED
+thread 'patient_wait_tests::cr01_a_read_error_at_the_content_check_of_a_write_gives_eio_and_keeps_the_file' (146342637) panicked at crates/slicefs/src/patient_wait_tests.rs:3978:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 1.92s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M44: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M45: CR-01: the empty-file rule of the release takes a read error as no manifest (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact patient_wait_tests::cr01_a_read_error_in_the_empty_file_rule_of_a_release_keeps_the_file
+# exit 101
+test patient_wait_tests::cr01_a_read_error_in_the_empty_file_rule_of_a_release_keeps_the_file ... FAILED
+thread 'patient_wait_tests::cr01_a_read_error_in_the_empty_file_rule_of_a_release_keeps_the_file' (146360338) panicked at crates/slicefs/src/patient_wait_tests.rs:4038:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M45: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M46: CR-01: the content check of the integration test path ignores a read error (has_content error -> false) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact a_read_error_of_the_committed_state_gives_eio_and_keeps_the_file
+# exit 101
+test a_read_error_of_the_committed_state_gives_eio_and_keeps_the_file ... FAILED
+thread 'a_read_error_of_the_committed_state_gives_eio_and_keeps_the_file' (146367636) panicked at crates/slicefs-cli/tests/step_fallback.rs:1662:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 57 filtered out; finished in 2.61s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M46: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M47: WR-01: with_inode_locked waits for the cell with the stripe held (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact patient_wait_tests::review72_wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits
+# exit 101
+test patient_wait_tests::review72_wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits ... FAILED
+thread 'patient_wait_tests::review72_wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits' (146389390) panicked at crates/slicefs/src/patient_wait_tests.rs:4171:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 30.17s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M47: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M48: WR-02: store_values shows the key, not the injected policy (crates/slicefs/src/mount.rs)
+# run: cargo test -p slicefs --lib -- --exact mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs
+# exit 101
+test mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs ... FAILED
+thread 'mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs' (146396572) panicked at crates/slicefs/src/mount.rs:3362:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M48: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M49: IN-03: AppBuilder::build does not check the field (crates/slicefs/src/app.rs)
+# run: cargo test -p slicefs --lib -- --exact app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy
+# exit 101
+test app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy ... FAILED
+thread 'app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy' (146403461) panicked at crates/slicefs/src/app.rs:612:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M49: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M50: IN-03: AppBuilder::build does not check an injected policy (crates/slicefs/src/app.rs)
+# run: cargo test -p slicefs --lib -- --exact app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy
+# exit 101
+test app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy ... FAILED
+thread 'app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy' (146407879) panicked at crates/slicefs/src/app.rs:613:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M50: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M51: WR-04: the debug assert of the locked in-order step is inverted (shows that the assert runs) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_16
+# exit 101
+test sites_a_in_order_drop_16 ... FAILED
+thread 'sites_a_in_order_drop_16' (146411844) panicked at crates/slicefs/src/filesystem.rs:4569:21:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 57 filtered out; finished in 0.38s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M51: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M52: IN-06: the locked step tries its put again after a busy error (as M25), so it never gives the cell back (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs --lib -- --exact patient_wait_tests::in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit
+# exit 101
+test patient_wait_tests::in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit ... FAILED
+thread 'patient_wait_tests::in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit' (146425904) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M52: red
+tree under crates/ clean before the break: True; after the restore: True
+
+## M53: SC4: After(k) gives up at 16 drops like Off (no locked fallback) (crates/slicefs/src/step_policy.rs)
+# run: cargo test -p slicefs-cli --test stress_harness -- --exact serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops
+# exit 101
+test serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops ... FAILED
+thread 'serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops' (146468580) panicked at crates/slicefs-cli/tests/stress_harness.rs:1581:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 1.67s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+RESULT M53: red
+tree under crates/ clean before the break: True; after the restore: True

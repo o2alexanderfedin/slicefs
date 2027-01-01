@@ -173,6 +173,8 @@ crates/slicefs/src/filesystem[.]rs@test_readers_unlocked@readers[.]try_lock@not-
 crates/slicefs/src/filesystem[.]rs@setattr_size_logged@ns[.]try_lock@not-storage@a namespace stripe lock (std::sync mutex)
 crates/slicefs/src/filesystem[.]rs@new_entry@ns[.]try_lock@not-storage@a namespace stripe lock (std::sync mutex)
 crates/slicefs/src/filesystem[.]rs@lock_cell@state[.]try_lock@not-storage@the lock of a file cell (a shim mutex)
+crates/slicefs/src/filesystem[.]rs@try_lock_cell@try_lock@not-storage@the lock of a file cell (a shim mutex), tried with no wait
+crates/slicefs/src/filesystem[.]rs@with_inode_locked@try_lock_cell@not-storage@the lock of a file cell (a shim mutex), only tried under a stripe (WR-01 of Phase 72)
 crates/slicefs/src/locks[.]rs@try_lock@try_lock@not-storage@a namespace stripe lock (std::sync mutex)
 crates/slicefs/src/filesystem[.]rs@hold_shared_until@TryLockError@not-storage@a std::sync lock of the commit gate (a bounded wait)
 crates/slicefs/src/filesystem[.]rs@try_shared@TryLockError@not-storage@a std::sync lock of the commit gate (one ask of the gate wait, #839)

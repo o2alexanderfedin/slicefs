@@ -142,6 +142,23 @@ pub fn parse_stall_limit(s: &str) -> Result<u64, String> {
     slicefs::config::check_stall_limit(parse_secs(s)?)
 }
 
+/// Parse `--step-fallback` and its key `write.step_fallback`: exactly `off`,
+/// or a whole number of 1 or more (digits only, at most `u32::MAX`). One
+/// check for the flag, the variable and the key of the file; the number goes
+/// through `slicefs::config::check_step_fallback`, as `Config::build` does.
+pub fn parse_step_fallback(s: &str) -> Result<slicefs::StepFallback, String> {
+    use slicefs::StepFallback;
+    const RULE: &str = "use off or a whole number of 1 or more";
+    if s == "off" {
+        return Ok(StepFallback::Off);
+    }
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid value {s:?}; {RULE}"));
+    }
+    let n = s.parse::<u32>().map_err(|_| format!("{s} is too large. The largest value is {}.", u32::MAX))?;
+    slicefs::config::check_step_fallback(StepFallback::After(n))
+}
+
 /// SliceFS deduplicating filesystem
 #[derive(Parser, Debug)]
 #[command(name = "slicefs", version, about = "SliceFS deduplicating filesystem")]
@@ -401,6 +418,31 @@ pub enum Cmd {
         /// also sets it.
         #[arg(long, value_name = "SECONDS", value_parser = parse_stall_limit)]
         stall_limit: Option<u64>,
+        /// Step fallback of the store process. The value is `off` or a whole
+        /// number N of 1 or more. There is no upper limit. The default is 3.
+        ///
+        /// A write runs in steps. Sometimes another request changes the same
+        /// file during a step. Then the step is dropped, and the write tries
+        /// it again. After N dropped steps in a row, the write runs its next
+        /// step with the file locked. In that step, no other request can
+        /// change the file. So contention on one file does not make the write
+        /// fail. While that one step runs, other requests for the same file
+        /// wait for it. Requests for other files do not wait for this step.
+        /// Only the background flusher can wait for it. While the flusher
+        /// waits, a write of another file can be above the dirty budget (the
+        /// maximum of data in RAM that is not stored yet, for all open
+        /// files). Such a write waits for a maximum of 200 ms. Then that
+        /// write stores its own data.
+        ///
+        /// `off` keeps the old rule. A write ends with an input/output (I/O)
+        /// error (`EIO`) after 16 dropped steps in a row.
+        ///
+        /// 0 is refused. This option is for the whole store. A later mount
+        /// with a different value is refused. The key `write.step_fallback`
+        /// or the variable `SLICEFS_WRITE_STEP_FALLBACK` also sets this
+        /// option.
+        #[arg(long, value_name = "off|N", value_parser = parse_step_fallback)]
+        step_fallback: Option<slicefs::StepFallback>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
         /// read-only (a write gives "Read-only file system"). A tag mount
         /// holds its commit, so the collector keeps it while the mount runs,
@@ -1131,6 +1173,43 @@ impl Cmd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-05: `off` or a whole number of 1 or more; one check for the flag, the
+    /// variable and the key of the file. Anything else is refused with the
+    /// rule in the text.
+    #[test]
+    fn the_step_fallback_text_is_off_or_a_whole_number_of_1_or_more() {
+        use slicefs::StepFallback::{After, Off};
+        assert_eq!(parse_step_fallback("off"), Ok(Off));
+        assert_eq!(parse_step_fallback("3"), Ok(After(3)));
+        assert_eq!(parse_step_fallback("1"), Ok(After(1)));
+        assert_eq!(parse_step_fallback("4294967295"), Ok(After(u32::MAX)));
+        let rule = "use off or a whole number of 1 or more";
+        for bad in ["0", "", "x", "-1", "+3", "3.5", "OFF ", "OFF", "Off", " off", "off "] {
+            let why = parse_step_fallback(bad).expect_err(bad);
+            assert!(why.contains(rule), "{bad:?}: {why}");
+        }
+        let why = parse_step_fallback("4294967296").unwrap_err();
+        assert!(why.contains("4294967295"), "a number above u32 names the largest: {why}");
+    }
+
+    /// The flag goes into the field of `slicefs mount`; a bad value is a usage
+    /// error that names the flag; no flag gives `None` (the default is the
+    /// business of the `Config`, not of clap).
+    #[test]
+    fn the_step_fallback_flag_goes_into_the_mount_command() {
+        use slicefs::StepFallback::{After, Off};
+        let field = |extra: &[&str]| {
+            let args: Vec<&str> = ["slicefs", "mount", "/mnt", "--store", "/s"].into_iter().chain(extra.iter().copied()).collect();
+            let Cmd::Mount { step_fallback, .. } = Cli::try_parse_from(args).unwrap().command else { panic!("expected Mount") };
+            step_fallback
+        };
+        assert_eq!(field(&[]), None);
+        assert_eq!(field(&["--step-fallback", "off"]), Some(Off));
+        assert_eq!(field(&["--step-fallback", "5"]), Some(After(5)));
+        let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/s", "--step-fallback", "0"]).map(|_| ()).unwrap_err().to_string();
+        assert!(err.contains("--step-fallback") && err.contains("use off or a whole number of 1 or more"), "{err}");
+    }
 
     #[test]
     fn test_mount_refuses_an_unknown_wal_strategy() {

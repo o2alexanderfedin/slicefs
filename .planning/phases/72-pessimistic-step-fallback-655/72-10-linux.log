@@ -1,0 +1,61 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2026-12-31T04:45:21Z
+# lock taken 2026-12-31T04:45:21Z after 0 s; host load averages:  103.91 81.35 67.14 
+# HEAD 32352ffe6683c75f2c3295ca240159b520784403
+# touched 436 files under crates/; git status --short: []
+# ===== run.sh all =====
+RESULT multi-mount: PASS
+RESULT gc-cut: PASS
+# test result lines ok: 224
+# END run.sh all 2026-12-31T05:19:43Z exit=0; host load averages:  64.59 82.84 92.59 
+# ===== coverage: scripts/safety/coverage.sh =====
+        FAIL [  92.489s] (1825/3854) slicefs store_host::tests::the_gate_of_a_is_not_the_gate_of_b
+    test store_host::tests::the_gate_of_a_is_not_the_gate_of_b ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 978 filtered out; finished in 92.48s
+    thread 'store_host::tests::the_gate_of_a_is_not_the_gate_of_b' (62359) panicked at crates/slicefs/src/store_host.rs:2054:62:
+     Summary [ 453.601s] 1856/3854 tests run: 1855 passed (76 slow), 1 failed, 33 skipped
+        FAIL [  92.489s] (1825/3854) slicefs store_host::tests::the_gate_of_a_is_not_the_gate_of_b
+# END coverage 2026-12-31T05:32:48Z exit=100; host load averages:  45.11 47.65 67.49 
+# ===== wait for /tmp/slicefs-linux-run.lock from 2026-12-31T05:36:46Z
+# lock taken 2026-12-31T05:36:46Z after 0 s; host load averages:  58.12 51.36 64.25 
+# HEAD 6fc838917364862b43d19337451a5081e16425aa
+# touched 436 files under crates/; git status --short: []
+# ===== coverage turn 2 (turn 1 failed: store_host::tests::the_gate_of_a_is_not_the_gate_of_b) =====
+     Summary [ 297.433s] 3854 tests run: 3854 passed (11 slow), 33 skipped
+COVERAGE tests workspace=95.71 chunk-store=95.28 metadata=96.38 object-core=95.77 pools=99.21 prolly=97.69 slicefs=95.02 slicefs-cli=94.89 slicefs-traits=100.00 storage=97.88 storage-cli=90.27 storage-engine=96.57 storage-s3=91.77 fuse_callbacks=84.73
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.72 fuse_callbacks=84.81
+# END coverage 2026-12-31T05:50:09Z exit=0; host load averages:  71.06 96.79 88.12 
+
+# ===== coverage turn 1: the failed test (excerpt of the raw coverage output) =====
+336:        FAIL [  92.489s] (1825/3854) slicefs store_host::tests::the_gate_of_a_is_not_the_gate_of_b
+337-  stdout ───
+338-
+339-    running 1 test
+340-    01a2ca94-eeb0-771f-91b3-d0ed33af1c1c base
+341-    01a2ca94-efc2-75fe-82f8-e00c25c1c7fe
+342-    01a2ca94-f230-71a6-99ff-46dc6f244d7e
+343-    01a2ca94-f342-7d4d-b26b-a21b485c0e91
+344-    Compression of new data: zstd default level (the engine has no setting for none).
+345-    Compression of new data: zstd default level (the engine has no setting for none).
+346:    test store_host::tests::the_gate_of_a_is_not_the_gate_of_b has been running for over 60 seconds
+347:    test store_host::tests::the_gate_of_a_is_not_the_gate_of_b ... FAILED
+348-
+349-    failures:
+350-
+351-    failures:
+352:        store_host::tests::the_gate_of_a_is_not_the_gate_of_b
+353-
+354-    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 978 filtered out; finished in 92.48s
+355-
+356-  stderr ───
+357-
+358:    thread 'store_host::tests::the_gate_of_a_is_not_the_gate_of_b' (62359) panicked at crates/slicefs/src/store_host.rs:2054:62:
+359-    the timed commit of a is at its gate: Timeout
+360-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+361-    [t=1798695153.229][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+362-    [t=1798695154.490][commit-cut] finish_ms=0 commit=1e96dcffef7afc14265a47253b404b2085f3551156f9e10736fe1481e4fa2bbfcd parent=1e72bdc9960eba99e10efa47afe4b594eb549882037394f45a54eb62bfce198877
+363-    [05:32:34.491][t=1798695154.491][commit-timer] committed: gate_wait_ms=0 hold_ms=0 total_ms=0 relog_bytes=0
+364-
+365-  Cancelling due to test failure: 31 tests still running
+     Summary [ 453.601s] 1856/3854 tests run: 1855 passed (76 slow), 1 failed, 33 skipped
+# macOS reruns of the same test on head 6fc83891 code: 14 of 14 passed (2.9 to 25.0 s each, host load 50 to 110), then 3 of 3 passed with --nocapture (4.4 to 10.8 s)
