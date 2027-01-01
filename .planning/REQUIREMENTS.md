@@ -49,14 +49,14 @@
 
 ### Close and docs (DOC)
 
-- [ ] **DOC-01**: An S7 run after the fixes and a by-hand check on a slow disk (throttled device, Docker volume) give no EIO. The results are recorded in #170.
-- [ ] **DOC-02**: `docs/user/limits.md` (through af:plain) says:
+- [x] **DOC-01**: An S7 run after the fixes and a by-hand check on a slow disk (throttled device, Docker volume) give no EIO. The results are recorded in #170.
+- [x] **DOC-02**: `docs/user/limits.md` (through af:plain) says:
   - A wait lasts while the store makes progress.
   - What can still fail, and with which errno.
   - No errno means "busy".
   - The floor for a slow link: one whole pack within the stall limit.
   - The ways out of a stuck store: the stop signal, `umount -f`, the FUSE connection abort, and the pool watchdog, which ends the daemon with `ENOTCONN`.
-- [ ] **DOC-03**: Comments that cite the removed `STORE_WAIT` are fixed. A test checks that the write path never maps the busy mark to EIO.
+- [x] **DOC-03**: Comments that cite the removed `STORE_WAIT` are fixed. A test checks that the write path never maps the busy mark to EIO.
 
 ## Future Requirements
 
@@ -111,10 +111,10 @@
 | STEP-01 | Phase 72 | Complete |
 | STEP-02 | Phase 72 | Complete |
 | STEP-03 | Phase 72 | Complete |
-| DOC-01 | Phase 73 | Pending |
-| DOC-02 | Phase 73 | Pending |
-| DOC-03 | Phase 73 | Pending |
-| COND-01 (conditional) | Phase 73 | Conditional, not counted |
+| DOC-01 | Phase 73 | Complete |
+| DOC-02 | Phase 73 | Complete |
+| DOC-03 | Phase 73 | Complete |
+| COND-01 (conditional) | Phase 73 | Not needed (73-COND-01.md) |
 
 **Coverage:**
 - v2.10 requirements: 23 total

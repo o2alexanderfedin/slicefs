@@ -1,0 +1,19 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T13:02:49Z
+# lock taken 2027-01-01T13:02:49Z after 0 s; host load averages: 79.87 114.68 120.87
+# HEAD b1965c2230fd199460b51e16baa3c885121a51ae
+# touched 437 files under crates/; git status --short: []
+# ===== run.sh all =====
+RESULT multi-mount: PASS
+RESULT gc-cut: PASS
+# test result lines ok: 217
+# END run.sh all 2027-01-01T13:35:43Z exit=0; host load averages: 147.78 217.79 186.28
+# touched 437 files under crates/ before coverage; git status --short: []
+# ===== coverage: scripts/safety/coverage.sh =====
+COVERAGE tests workspace=95.61 chunk-store=95.13 metadata=96.38 object-core=97.84 pools=99.21 prolly=97.69 slicefs=95.00 slicefs-cli=94.55 slicefs-traits=100.00 storage=97.88 storage-cli=90.27 storage-engine=96.13 storage-s3=91.77 fuse_callbacks=84.89
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.62 fuse_callbacks=84.96
+     Summary [ 466.828s] 3871 tests run: 3871 passed (26 slow), 0 skipped
+# END coverage 2027-01-01T14:00:07Z exit=0; host load averages: 345.20 356.53 372.37
+# driver done rc_all=0 rc_cov=0
+# H 02543a3bb278da39a2dbb8805be90eaee2e76dba (the code tree of the HEAD line above is the same: git diff --quiet H HEAD -- crates scripts docs Cargo.lock exits 0; the HEAD commit adds only the gates log)
+# VERDICT H=02543a3bb278da39a2dbb8805be90eaee2e76dba local=ok linux=ok coverage=ok

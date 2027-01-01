@@ -1,0 +1,15 @@
+# ===== control 1, no limit, first (p1) 2027-01-01T14:26:25Z; host load averages: 94.22 122.30 199.88
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 1.39068 s, 151 MB/s
+# sync 14:26:27
+# ===== limited 40mb (p2) 2027-01-01T14:26:29Z; host load averages: 92.60 121.50 199.14
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 5.7028 s, 36.8 MB/s
+# sync 14:26:36
+# ===== control 2, no limit, third file (p3) 2027-01-01T14:26:39Z; host load averages: 92.55 120.53 197.89
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 0.952714 s, 220 MB/s
+# RATES control1 limited control2 = 151 36.8 220 

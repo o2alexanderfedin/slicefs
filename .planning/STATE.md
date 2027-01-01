@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 72
-current_phase_name: "Pessimistic step fallback (#655)"
-status: executing
-stopped_at: "Completed 72-10-PLAN.md (rebased onto develop c4c6b90c; pushed, no PR)"
-last_updated: "2026-12-30T20:30:00.000Z"
-last_activity: 2026-12-30
-last_activity_desc: Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)
-state_head: c4c6b90c
+current_phase: 73
+current_phase_name: "Close #170 and docs"
+status: executed, awaiting verify and ship
+stopped_at: Completed 73-06-PLAN.md
+last_updated: "2027-01-01T14:21:04.248Z"
+last_activity: 2027-01-01
+last_activity_desc: "73-06 complete: one comment on #170 (issue stays open), phase 73 executed, branch pushed, no PR"
+state_head: 6277085ecb2949e6b5b0498daac175801e8b2d16
 progress:
   total_phases: 7
-  completed_phases: 5
-  total_plans: 49
-  completed_plans: 49
-  percent: 71
+  completed_phases: 7
+  total_plans: 55
+  completed_plans: 55
+  percent: 100
 ---
 
 # Project State
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 72 (Pessimistic step fallback (#655)) — EXECUTING
-Plan: 10 (72-10: `#[non_exhaustive]` on the public step enums, a stop ends the slot wait of a locked step, the unmount note)
-Status: Plans 72-01 to 72-10 complete; branch gsd/phase-72-step-fallback on develop c4c6b90c (Phase 71 #893 and #908 merged); pushed, no PR (public names wait for the owner)
-Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaError::Busy, slot_stall, the give-up state, OwnStall) and the step fallback kept
+Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
+Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
+Status: branch gsd/phase-73-close-170-docs; 73-01 done (68223e95, d8c0065d, 599a4db5, de40ca34); 73-02 done (3f8b128d, d4e172b7, cc833723, 64a7d4e9); 73-03 done (4bad2970, 11b3838c); 73-04 done (b1965c22, a6793fc5), H = 02543a3b; 73-05 done (e1a07ac2, d7f2da8f, 6277085e, 2b1e4e9c, 0ce3e9ed, and the final commit): FAST=PASS, SLOW=PASS, COND-01 not needed, COMMENT=allowed; no PR, #170 stays open
+Last activity: 2027-01-01 — 73-06 complete (one af:plain comment on #170; records updated; branch pushed, no PR); 73-05 complete (fast and 40 MiB/s S7 runs both PASS after the probe method was fixed; COND-01 not needed; #170 comment allowed); 73-04 complete (28 local gates pass, run.sh all exit 0, coverage 95.61 floor ok on H, no flake); 73-03: 8 mutants red, M69 equivalent, M66 has no unit test; 73-02: no finding in the waits list; open owner questions: the by-hand names HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL, and the SC4 wording for W12 SLOT_YIELD
 
 
 ## Performance Metrics
@@ -167,6 +167,11 @@ Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaErr
 | Phase 72 P07 | 4h | 3 tasks | 5 files |
 | Phase 72 P09 | about 9 h | 10 tasks | 13 files |
 | Phase 72 P10 | about 6 h | 6 tasks | 10 files |
+| Phase 73 P02 | 90min | 3 tasks | 4 files |
+| Phase 73 P03 | 75min | 3 tasks | 1 files |
+| Phase 73 P04 | 75min | 2 tasks | 2 files |
+| Phase 73 P05 | 20min | 3 tasks | 7 files |
+| Phase 73 P06 | 20min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -377,6 +382,12 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 72]: 72-09: a read error of the committed state is an errno at every write-path reader; only NotFound is no content (CR-01)
 - [Phase 72]: 72-09: with_inode_locked waits for a cell with no stripe held (try under the stripe, wait, retake); reclaim_inode left for #900
 - [Phase 72]: 72-10: a stop ends the slot wait of a locked fallback step (storage_engine::StopEnds scope, entered only by Tries::fell_back; no slot_wait, no give-up mark); StepFallback and StepDecision are #[non_exhaustive]; meta_read_err marks MetaError::Busy
+- [Phase 73]: 73-01: run.sh harness knobs HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL (by hand, reversible; owner OK wanted); argv self-check harness-knobs-selftest.sh
+- [Phase 73]: 73-02: the page says a full disk gives EIO (no ENOSPC); busy rows link to README stats; SLOT_YIELD and THROTTLE_WAIT are named exceptions in 73-WAITS.md, open owner question on SC4 wording
+- [Phase 73]: 73-03: no new test; every busy-mark consumer has an existing test red under its mutant; M67 named tests survived but wider tests are red; M69 equivalent; M66 has no unit test (level gap)
+- [Phase 73]: 73-04: H = 02543a3b (head of 73-03); 28 local gates, run.sh all exit 0, coverage floor 95.00 ok (workspace 95.61); no flake, no fix commit
+- [Phase 73]: 73-06: one comment on #170 after COMMENT=allowed, #170 left open for the owner; REQUIREMENTS DOC-01..03 complete, COND-01 not needed; owner options slot_yields stats key and WINDOW process global not done
+- [Phase 73]: 73-05: FAST=PASS and SLOW=PASS on H (no EIO, flusher_errors=0, every busy counter 0); the first two probes failed by a method fault (control on the same file), fixed; COND-01 not needed (max_dirty 66 of ceiling 152); COMMENT=allowed for 73-06
 
 ### Pending Todos
 
@@ -471,8 +482,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-30T14:21:34.963Z
-Stopped at: Completed 72-10-PLAN.md
+Last session: 2027-01-01T14:21:02.465Z
+Stopped at: Completed 73-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
