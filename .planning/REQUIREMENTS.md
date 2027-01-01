@@ -49,7 +49,7 @@
 
 ### Close and docs (DOC)
 
-- [ ] **DOC-01**: An S7 run after the fixes and a by-hand check on a slow disk (throttled device, Docker volume) give no EIO. The results are recorded in #170.
+- [x] **DOC-01**: An S7 run after the fixes and a by-hand check on a slow disk (throttled device, Docker volume) give no EIO. The results are recorded in #170.
 - [x] **DOC-02**: `docs/user/limits.md` (through af:plain) says:
   - A wait lasts while the store makes progress.
   - What can still fail, and with which errno.
@@ -111,10 +111,10 @@
 | STEP-01 | Phase 72 | Complete |
 | STEP-02 | Phase 72 | Complete |
 | STEP-03 | Phase 72 | Complete |
-| DOC-01 | Phase 73 | Pending |
+| DOC-01 | Phase 73 | Complete |
 | DOC-02 | Phase 73 | Complete |
 | DOC-03 | Phase 73 | Complete |
-| COND-01 (conditional) | Phase 73 | Conditional, not counted |
+| COND-01 (conditional) | Phase 73 | Not needed (73-COND-01.md) |
 
 **Coverage:**
 - v2.10 requirements: 23 total
