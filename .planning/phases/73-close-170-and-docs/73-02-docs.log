@@ -18,19 +18,21 @@ rows=23 bad=0
 (a first run found F19 with 0 hits: the quote was split over two lines in write-log.md; the token was shortened to the words of one line, then the run above gave bad=0)
 
 ## Errnos that the page says SliceFS never returns
-$ grep -rnE "libc::(EAGAIN|EBUSY|EWOULDBLOCK|ETIMEDOUT|ENOSPC)" over slicefs, slicefs-cli, chunk-store, metadata, storage-engine, storage, storage-s3, slicefs-traits (src, no test files)
+$ grep -rnE '\bE(AGAIN|BUSY|WOULDBLOCK|TIMEDOUT|NOSPC)\b' --include='*.rs' crates/*/src
+crates/metadata/src/rehash/mod.rs:1256:    /// A full new store (ENOSPC) stops the copy with a write error; after the
 crates/slicefs/src/signals.rs:299:        unsafe { *errno_ptr() = libc::EAGAIN };
 crates/slicefs/src/signals.rs:304:        assert_eq!(after, libc::EAGAIN);
 crates/slicefs/src/filesystem.rs:360:        assert_eq!(locked_step_done(Err(libc::ENOSPC), &mut notes, "stream"), Err(libc::ENOSPC));
-(the three hits: filesystem.rs:360 is a unit test of the locked step; signals.rs:299 and :304 are the errno-save test of the signal handler. No production path returns these errnos. raw_os_error is read only in unmount.rs for ESRCH.)
+crates/slicefs/src/filesystem.rs:3177:        // A1 of Phase 71: no errno means "busy"; EAGAIN is wrong for a
+(all crates of the repo, prefix-free. Two comments, one unit test of the locked step, and the errno-save test of the signal handler. No production path returns these errnos. raw_os_error is read only in unmount.rs for ESRCH. The hit of rehash is a comment about a full store in the rehash tool, not a reply to a write.)
 $ grep -c -- "--device-write-bps" docs/user/limits.md
 0
 
 ## Task 3: Known issues bullets #170 and #734
 
-af:plain step: the two bullets use the words of the old text, with two new sentences in the same style (the link sentence of #170 and the short text of #734). The new sentences followed the same writing-plainly rules as the section.
+af:plain step: the new bullets (with the link sentence of #170 and the short text of #734) were saved as the draft. The af:plain skill was invoked on the draft, and its final text is in docs/user/limits.md (a follow-up commit; the first Task 3 commit held the draft text). `same-facts <draft> <final>` gave `same-facts: ok`. The final changed two phrases only ("tells" for "says", "cause the request to fail", "each parked request").
 
-same-facts of the old bullets against the new bullets fails on purpose (exit 1, 9 lines). Each line is a fact that moved to the section "Waits under load". Nothing was lost:
+A second run, `same-facts` of the OLD bullets (before this plan) against the new final bullets, fails on purpose (exit 1, 9 lines). Each line is a fact that moved to the section "Waits under load". Nothing was lost:
 
 | same-facts line | where the fact is now |
 |---|---|

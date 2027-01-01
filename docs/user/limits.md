@@ -307,17 +307,17 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170): a store
   is busy when its upload slots stay full and no pack upload ends for
   `mount.stall_limit` (default 60 s). For example, a pack upload does not end
-  on a disk that stops. [Waits under load](#waits-under-load) says what a
+  on a disk that stops. [Waits under load](#waits-under-load) tells what a
   wait is, which errors can end it, and how to leave a stuck store. The first
   try of a write, a `flush` (`close`), an `fsync` or a release can wait up to
-  10 s for a free upload slot on its own thread. This wait does not make the
-  request fail.
+  10 s for a free upload slot on its own thread. This wait does not cause the
+  request to fail.
   After that, the request is parked (put aside; this came with
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174), which is closed). Its thread continues with
   other requests. This is also true with 1 worker. One
   retry thread tries the parked request again. Writes to one file keep their
   order. The parked data is limited to 8 MiB. At unmount, the daemon gives
-  every parked request one last try. If the store is still busy, that request
+  each parked request one last try. If the store is still busy, that request
   fails with `EIO`. The first stop signal (`SIGTERM`, `SIGINT` or `SIGHUP`)
   does the same before the unmount. From that signal on, a write, a `flush`
   or an `fsync` that meets a busy store fails with `EIO`, and SliceFS does
