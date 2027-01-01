@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 72
 current_phase_name: "Pessimistic step fallback (#655)"
 status: executing
-stopped_at: Phase 73 context gathered
-last_updated: "2027-01-01T10:25:58.236Z"
-last_activity: 2026-12-30
+stopped_at: Completed 73-01-PLAN.md
+last_updated: "2027-01-01T11:51:57.336Z"
+last_activity: 2027-01-01
 last_activity_desc: "Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)"
-state_head: 96318a2a7b6ef2ac475285bc291b4081bfc3d645
+state_head: de40ca34eb1e0fbbb88d304202af6aae04f365b9
 progress:
   total_phases: 7
   completed_phases: 5
-  total_plans: 49
-  completed_plans: 49
+  total_plans: 55
+  completed_plans: 50
   percent: 71
 ---
 
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 72 (Pessimistic step fallback (#655)) — EXECUTING
-Plan: 10 (72-10: `#[non_exhaustive]` on the public step enums, a stop ends the slot wait of a locked step, the unmount note)
-Status: Plans 72-01 to 72-10 complete; branch gsd/phase-72-step-fallback on develop c4c6b90c (Phase 71 #893 and #908 merged); pushed, no PR (public names wait for the owner)
-Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaError::Busy, slot_stall, the give-up state, OwnStall) and the step fallback kept
+Phase: 73 (Close #170 and docs) — EXECUTING (Phase 72 done, merged as #911)
+Plan: 1 of 6 complete (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs and their argv self-check)
+Status: branch gsd/phase-73-close-170-docs; 73-01 done (commits 68223e95, d8c0065d, 599a4db5, de40ca34); 73-02 runs in the same tree; no PR, #170 stays open
+Last activity: 2027-01-01 — 73-01 complete; new by-hand names HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL wait for the owner OK
 
 
 ## Performance Metrics
@@ -377,6 +377,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 72]: 72-09: a read error of the committed state is an errno at every write-path reader; only NotFound is no content (CR-01)
 - [Phase 72]: 72-09: with_inode_locked waits for a cell with no stripe held (try under the stripe, wait, retake); reclaim_inode left for #900
 - [Phase 72]: 72-10: a stop ends the slot wait of a locked fallback step (storage_engine::StopEnds scope, entered only by Tries::fell_back; no slot_wait, no give-up mark); StepFallback and StepDecision are #[non_exhaustive]; meta_read_err marks MetaError::Busy
+- [Phase 73]: 73-01: run.sh harness knobs HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL (by hand, reversible; owner OK wanted); argv self-check harness-knobs-selftest.sh
 
 ### Pending Todos
 
@@ -471,9 +472,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-01T10:25:56.853Z
-Stopped at: Phase 73 context gathered
-Resume file: .planning/phases/73-close-170-and-docs/73-CONTEXT.md
+Last session: 2027-01-01T11:51:54.312Z
+Stopped at: Completed 73-01-PLAN.md
+Resume file: None
 
 ## Operator Next Steps
 
