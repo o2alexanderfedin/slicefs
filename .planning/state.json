@@ -26,12 +26,12 @@
     {
       "number": "71",
       "name": "Release, replay and commit on a busy store (#422)",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "72",
       "name": "Pessimistic step fallback (#655)",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "73",
@@ -42,7 +42,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 5 of 7 · 14% · executing"
+    "reason": "Phase 6 of 7 · 71% · executing"
   },
-  "updated_at": "2026-12-27T03:24:34.622Z"
+  "updated_at": "2027-01-01T12:04:49.371Z"
 }
