@@ -21,4 +21,27 @@ cargo +1.101.0 test -p slicefs-cli --features extended-tests --test stress_harne
 cargo +1.101.0 test -p slicefs-cli --test stress_harness: exit 0, "test result: ok. 15 passed; 0 failed; 0 ignored"
 (the plan expected 14 passed, 6 ignored from the 72-10 record; the count differs, no test was removed by this plan)
 
+## Task 2: comment sweep
+
+grep -rnE 'fixed 10 s|10 s store wait|store wait of 10|waited 10 s' crates --include='*.rs'
+
+| hit | class | note |
+|-----|-------|------|
+| crates/slicefs-cli/tests/upload_slot_waits.rs:5 | history | says what the phase base (030a3894) did |
+| crates/metadata/src/store.rs:2494 | history | the #170 bug as it was, the test comment explains the fix |
+| crates/chunk-store/src/lib.rs:62 | message | doc of the live hand-back exit text |
+| crates/chunk-store/src/lib.rs:345 | message | asserts the live text of a hand-back exit |
+| crates/chunk-store/src/engine.rs:1206 | message | asserts the live text of a hand-back exit |
+
+Counts: history 2, message 3, current-claim 0.
+The two stale comments of the research were fixed in this task (tests/common/mod.rs option example; metadata wal/mod.rs is_write_wait doc).
+Docs hits of a 10 s hand-back (docs/design/request-handling.md:326, docs/user/limits.md:285, docs/research/multithreaded-request-handling.md:380) are outside this sweep; the hand-back of 10 s is live product behavior (SLOT_YIELD), left to 73-04.
+
+## Task 2: test runs
+
+cargo +1.101.0 test -p slicefs-cli --test store_busy_tests: exit 0, "test result: ok. 27 passed; 0 failed; 0 ignored"
+cargo +1.101.0 test -p slicefs-cli --test patient_waits: exit 0, "test result: ok. 3 passed; 0 failed; 0 ignored"
+cargo +1.101.0 check -p metadata --all-targets: exit 0
+grep -rn STORE_WAIT crates docs scripts: 0 hits; grep -rn WRITE_WAIT crates docs scripts: 0 hits; grep -c store_wait tests/common/mod.rs: 0
+
 <!-- gsd:write-continue -->
