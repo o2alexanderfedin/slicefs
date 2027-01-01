@@ -1,0 +1,24 @@
+# 73-01 checks
+
+HEAD before the plan: ad37b2535d6116469f0cd1687343c298b4fb094a
+
+## Task 1: base argv of `run.sh harness s7_budget_baseline`, knobs unset
+
+The base argv was taken with a PATH-stubbed docker before any edit (63 tokens).
+The argv of the edited run.sh (61 tokens) equals the base argv minus the two adjacent
+tokens `-e`, `S7_STORE_WAIT_MS` (compared token by token).
+
+BASE-ARGV ok
+
+## Task 1: self-check case A
+
+bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs ok cases=1
+
+## Task 1: test runs
+
+cargo +1.101.0 test -p slicefs-cli --features extended-tests --test stress_harness --no-run: exit 0 (S7 code compiles)
+cargo +1.101.0 test -p slicefs-cli --test stress_harness: exit 0, "test result: ok. 15 passed; 0 failed; 0 ignored"
+(the plan expected 14 passed, 6 ignored from the 72-10 record; the count differs, no test was removed by this plan)
+
+<!-- gsd:write-continue -->
