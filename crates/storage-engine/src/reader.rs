@@ -1000,7 +1000,10 @@ pub fn walk(r: &Reader, refs: &dyn crate::Refs, f: &mut OnObject<'_>) -> Result<
         }
         let data = r.get(&id)?;
         f(&id, kind, &data)?;
-        todo.extend(refs.refs(kind, &data)?);
+        refs.visit_refs(kind, &data, &mut |to, kind| {
+            todo.push((to, kind));
+            Ok(())
+        })?;
     }
     Ok(())
 }

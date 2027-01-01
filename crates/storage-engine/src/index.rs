@@ -210,7 +210,7 @@ struct Slot {
     page: Option<Arc<[u8]>>,
     /// The slot used before this one.
     prev: usize,
-    /// The slot used after this one.
+    /// The next slot in use order, or in the free list when vacant.
     next: usize,
 }
 
@@ -219,8 +219,8 @@ struct Slot {
 struct Pages {
     map: HashMap<Key, usize, BuildHasherDefault<KeyHasher>>,
     slots: Vec<Slot>,
-    /// The free slots.
-    free: Vec<usize>,
+    /// Head of the free list, threaded through vacant slots.
+    free: usize,
     /// The slot used least recently.
     head: usize,
     /// The slot used last.
@@ -233,7 +233,7 @@ impl Default for Pages {
         Pages {
             map: HashMap::default(),
             slots: Vec::new(),
-            free: Vec::new(),
+            free: NIL,
             head: NIL,
             tail: NIL,
             bytes: 0,
@@ -279,15 +279,14 @@ impl Pages {
     fn insert(&mut self, key: Key, page: Arc<[u8]>) {
         self.bytes += page.len();
         let slot = Slot { key, page: Some(page), prev: NIL, next: NIL };
-        let i = match self.free.pop() {
-            Some(i) => {
-                self.slots[i] = slot;
-                i
-            }
-            None => {
-                self.slots.push(slot);
-                self.slots.len() - 1
-            }
+        let i = if self.free == NIL {
+            self.slots.push(slot);
+            self.slots.len() - 1
+        } else {
+            let i = self.free;
+            self.free = self.slots[i].next;
+            self.slots[i] = slot;
+            i
         };
         self.push_back(i);
         self.map.insert(key, i);
@@ -298,7 +297,9 @@ impl Pages {
             self.unlink(i);
             let page = self.slots[i].page.take().expect("a used slot has a page");
             self.bytes -= page.len();
-            self.free.push(i);
+            self.slots[i].prev = NIL;
+            self.slots[i].next = self.free;
+            self.free = i;
         }
     }
 }
@@ -343,9 +344,16 @@ impl PageCache {
     /// Removes the pages of a run.
     fn remove_run(&self, run: u64) {
         let mut p = self.pages.lock().unwrap();
-        let keys: Vec<_> = p.map.keys().filter(|k| k.0 == run).copied().collect();
-        for k in keys {
-            p.remove(k);
+        let mut i = p.head;
+        while i != NIL {
+            let key = p.slots[i].key;
+            // Save the successor before remove threads the slot into the
+            // free list. Surviving pages keep their LRU order.
+            let next = p.slots[i].next;
+            if key.0 == run {
+                p.remove(key);
+            }
+            i = next;
         }
     }
 
@@ -1283,6 +1291,75 @@ mod tests {
         assert_eq!(cache.bytes(), 0, "page 3 of run 2 was dropped for page 1");
         let p = cache.pages.lock().unwrap();
         assert!(p.map.is_empty() && p.head == NIL && p.tail == NIL);
-        assert_eq!((p.slots.len(), p.free.len()), (3, 3), "the slots stay at the budget");
+        assert_eq!(p.slots.len(), 3, "the slots stay at the budget");
+        check_page_slots(&p);
     }
+
+    /// Each slot belongs to exactly one list, with the map and byte total
+    /// agreeing with the active list.
+    fn check_page_slots(p: &Pages) {
+        let mut seen = vec![false; p.slots.len()];
+        let (mut i, mut prev, mut count, mut bytes) = (p.head, NIL, 0, 0);
+        while i != NIL {
+            assert!(!seen[i], "duplicate or cyclic active slot");
+            seen[i] = true;
+            let slot = &p.slots[i];
+            assert_eq!(slot.prev, prev);
+            assert_eq!(p.map.get(&slot.key), Some(&i));
+            bytes += slot.page.as_ref().unwrap().len();
+            count += 1;
+            prev = i;
+            i = slot.next;
+        }
+        assert_eq!((prev, count, bytes), (p.tail, p.map.len(), p.bytes));
+        i = p.free;
+        while i != NIL {
+            assert!(!seen[i], "free list overlaps or cycles");
+            seen[i] = true;
+            assert!(p.slots[i].page.is_none());
+            assert_eq!(p.slots[i].prev, NIL);
+            i = p.slots[i].next;
+        }
+        assert!(seen.into_iter().all(|s| s));
+    }
+
+    #[test]
+    fn run_reclamation_reuses_slots_and_keeps_other_runs_in_order() {
+        let cache = PageCache::new(6 * PAGE);
+        let retained: Arc<[u8]> = Arc::from(vec![1; PAGE]);
+        for offset in 0..6 {
+            let key = (offset % 2, offset);
+            cache.with(key, || Ok(retained.clone()), |_| ()).unwrap();
+        }
+        cache.remove_run(7); // no matching entries
+        cache.remove_run(0);
+        {
+            let p = cache.pages.lock().unwrap();
+            check_page_slots(&p);
+            assert_eq!(p.bytes, 3 * PAGE);
+            let mut i = p.head;
+            for offset in [1, 3, 5] {
+                assert_eq!(p.slots[i].key, (1, offset));
+                i = p.slots[i].next;
+            }
+            assert_eq!(i, NIL);
+        }
+        assert_eq!(Arc::strong_count(&retained), 4);
+        for offset in 6..9 {
+            cache.with((2, offset), || Ok(retained.clone()), |_| ()).unwrap();
+        }
+        {
+            let p = cache.pages.lock().unwrap();
+            check_page_slots(&p);
+            assert_eq!(p.slots.len(), 6);
+            assert_eq!(p.free, NIL);
+        }
+        cache.remove_run(1);
+        cache.remove_run(2);
+        assert_eq!(Arc::strong_count(&retained), 1);
+        check_page_slots(&cache.pages.lock().unwrap());
+        cache.clear();
+        check_page_slots(&cache.pages.lock().unwrap());
+    }
+
 }

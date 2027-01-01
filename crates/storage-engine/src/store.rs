@@ -526,6 +526,21 @@ impl Tuning {
 /// How to find the references of an object. Kind 0 has none.
 pub trait Refs: Send + Sync {
     fn refs(&self, kind: u8, data: &[u8]) -> Result<Vec<(ObjectId, u8)>>;
+
+    /// Visits the links in the same order as `refs`. The default keeps
+    /// existing implementations compatible. Overrides must fully validate
+    /// the object before invoking the visitor, and propagate visitor errors.
+    fn visit_refs(
+        &self,
+        kind: u8,
+        data: &[u8],
+        visit: &mut dyn FnMut(ObjectId, u8) -> Result<()>,
+    ) -> Result<()> {
+        for (id, kind) in self.refs(kind, data)? {
+            visit(id, kind)?;
+        }
+        Ok(())
+    }
 }
 
 /// A store.

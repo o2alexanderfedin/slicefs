@@ -110,6 +110,7 @@ fn corrupt(what: &str) -> Error {
 }
 
 /// A bounds-checked reader over node bytes.
+#[derive(Clone, Copy)]
 struct Input<'a> {
     b: &'a [u8],
     at: usize,
@@ -128,7 +129,7 @@ impl<'a> Input<'a> {
         Ok(u16::from_le_bytes([s[0], s[1]]) as usize)
     }
 
-    fn key(&mut self, cfg: &Config) -> Result<Vec<u8>> {
+    fn key(&mut self, cfg: &Config) -> Result<&'a [u8]> {
         let klen = self.u16()?;
         if klen > cfg.max_key() {
             return Err(corrupt("key above the config's max_key"));
@@ -136,42 +137,71 @@ impl<'a> Input<'a> {
         if internal_entry_len(klen) > cfg.max_entry() {
             return Err(corrupt("entry above the config's max_entry"));
         }
-        Ok(self.take(klen)?.to_vec())
+        self.take(klen)
     }
 }
 
-/// Decodes node bytes. Never panics: every length is checked against the
-/// buffer before use, and the count before any allocation. The sizes are
-/// checked against `cfg`: the node is at most `node_max` bytes, each key
-/// at most `max_key` and each entry at most `max_entry`, so a node that a
-/// writer pushes again cannot break the size bound.
-pub(crate) fn decode(bytes: &[u8], cfg: &Config) -> Result<Node> {
-    if bytes.len() < NODE_HEADER {
-        return Err(corrupt("shorter than the header"));
+/// An entry borrowed from a serialized node. No key or value is copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryRef<'a> {
+    Leaf { key: &'a [u8], value: &'a [u8] },
+    Internal { last_key: &'a [u8], id: ObjectId, count: u64 },
+}
+
+/// One bounds-checked entry parser shared by the owning decoder and the
+/// borrowed reference reader. A count is validated before allocation.
+#[derive(Clone, Copy)]
+struct NodeInput<'a> {
+    input: Input<'a>,
+    cfg: Config,
+    level: u8,
+    remaining: usize,
+    previous: Option<&'a [u8]>,
+}
+
+impl<'a> NodeInput<'a> {
+    fn new(bytes: &'a [u8], cfg: &Config) -> Result<Self> {
+        if bytes.len() < NODE_HEADER {
+            return Err(corrupt("shorter than the header"));
+        }
+        if bytes.len() > cfg.node_max() {
+            return Err(corrupt("node above the config's node_max"));
+        }
+        if bytes[..4] != NODE_MAGIC {
+            return Err(corrupt("wrong magic"));
+        }
+        if bytes[4] != RULE_VERSION {
+            return Err(Error::RuleVersion { found: bytes[4] });
+        }
+        let level = bytes[5];
+        let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
+        let remaining = bytes.len() - NODE_HEADER;
+        let smallest = if level == 0 { leaf_entry_len(0, 0) } else { internal_entry_len(0) };
+        if count > remaining / smallest {
+            return Err(corrupt("count does not fit in the bytes"));
+        }
+        if level > 0 && count == 0 {
+            return Err(corrupt("internal node with no entries"));
+        }
+        Ok(Self {
+            input: Input { b: bytes, at: NODE_HEADER },
+            cfg: *cfg,
+            level,
+            remaining: count,
+            previous: None,
+        })
     }
-    if bytes.len() > cfg.node_max() {
-        return Err(corrupt("node above the config's node_max"));
-    }
-    if bytes[..4] != NODE_MAGIC {
-        return Err(corrupt("wrong magic"));
-    }
-    if bytes[4] != RULE_VERSION {
-        return Err(Error::RuleVersion { found: bytes[4] });
-    }
-    let level = bytes[5];
-    let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-    let remaining = bytes.len() - NODE_HEADER;
-    let smallest = if level == 0 { leaf_entry_len(0, 0) } else { internal_entry_len(0) };
-    if count > remaining / smallest {
-        return Err(corrupt("count does not fit in the bytes"));
-    }
-    if level > 0 && count == 0 {
-        return Err(corrupt("internal node with no entries"));
-    }
-    let mut r = Input { b: bytes, at: NODE_HEADER };
-    let node = if level == 0 {
-        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(count);
-        for _ in 0..count {
+
+    fn next_entry(&mut self) -> Result<Option<EntryRef<'a>>> {
+        if self.remaining == 0 {
+            if self.input.at != self.input.b.len() {
+                return Err(corrupt("bytes after the last entry"));
+            }
+            return Ok(None);
+        }
+        let r = &mut self.input;
+        let cfg = &self.cfg;
+        let (key, entry) = if self.level == 0 {
             let klen = r.u16()?;
             let vlen = r.u16()?;
             if klen > cfg.max_key() {
@@ -180,32 +210,80 @@ pub(crate) fn decode(bytes: &[u8], cfg: &Config) -> Result<Node> {
             if leaf_entry_len(klen, vlen) > cfg.max_entry() {
                 return Err(corrupt("entry above the config's max_entry"));
             }
-            let k = r.take(klen)?.to_vec();
-            let v = r.take(vlen)?.to_vec();
-            if entries.last().is_some_and(|(p, _)| *p >= k) {
-                return Err(corrupt("keys not strictly ascending"));
-            }
-            entries.push((k, v));
-        }
-        Node::Leaf(entries)
-    } else {
-        let mut children: Vec<Child> = Vec::with_capacity(count);
-        for _ in 0..count {
+            let key = r.take(klen)?;
+            let value = r.take(vlen)?;
+            (key, EntryRef::Leaf { key, value })
+        } else {
             let last_key = r.key(cfg)?;
             let id = <[u8; ID_LEN]>::try_from(r.take(ID_LEN)?).map_err(|_| corrupt("bad child id"))?;
             let c = r.take(8)?;
-            let n = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            if children.last().is_some_and(|p| p.last_key >= last_key) {
-                return Err(corrupt("keys not strictly ascending"));
-            }
-            children.push(Child { last_key, id: ObjectId(id), count: n });
+            let count = u64::from_le_bytes(c.try_into().expect("eight bytes"));
+            (last_key, EntryRef::Internal { last_key, id: ObjectId(id), count })
+        };
+        if self.previous.is_some_and(|p| p >= key) {
+            return Err(corrupt("keys not strictly ascending"));
         }
-        Node::Internal { level, children }
-    };
-    if r.at != bytes.len() {
-        return Err(corrupt("bytes after the last entry"));
+        self.previous = Some(key);
+        self.remaining -= 1;
+        Ok(Some(entry))
     }
-    Ok(node)
+}
+
+/// Decodes node bytes using the same parser as a borrowed node view. The
+/// allocation sizes are bounded by the checked header and the input length.
+pub(crate) fn decode(bytes: &[u8], cfg: &Config) -> Result<Node> {
+    let mut r = NodeInput::new(bytes, cfg)?;
+    if r.level == 0 {
+        let mut entries = Vec::with_capacity(r.remaining);
+        while let Some(entry) = r.next_entry()? {
+            let EntryRef::Leaf { key, value } = entry else { unreachable!("leaf node") };
+            entries.push((key.to_vec(), value.to_vec()));
+        }
+        Ok(Node::Leaf(entries))
+    } else {
+        let mut children = Vec::with_capacity(r.remaining);
+        while let Some(entry) = r.next_entry()? {
+            let EntryRef::Internal { last_key, id, count } = entry else { unreachable!("internal node") };
+            children.push(Child { last_key: last_key.to_vec(), id, count });
+        }
+        Ok(Node::Internal { level: r.level, children })
+    }
+}
+
+/// A fully validated, borrowed node under the largest reader limits.
+/// Replaying its entries does not copy keys/values or allocate a node.
+pub struct NodeView<'a> {
+    input: NodeInput<'a>,
+}
+
+impl<'a> NodeView<'a> {
+    pub fn level(&self) -> u8 {
+        self.input.level
+    }
+
+    pub fn len(&self) -> usize {
+        self.input.remaining
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Entries in key order. The same parser is used for validation and
+    /// replay; the buffer is immutable and has already passed validation.
+    pub fn entries(&self) -> impl Iterator<Item = EntryRef<'a>> {
+        let mut r = self.input;
+        std::iter::from_fn(move || r.next_entry().expect("validated node"))
+    }
+}
+
+/// Validates the entire node before exposing borrowed entries, including
+/// key order and trailing bytes. Unknown format/rule versions are errors.
+pub fn parse_view(bytes: &[u8]) -> Result<NodeView<'_>> {
+    let input = NodeInput::new(bytes, &Config::READ)?;
+    let mut validate = input;
+    while validate.next_entry()?.is_some() {}
+    Ok(NodeView { input })
 }
 
 /// A node loaded through a `Ctx`: the decoded node, its encoded length, and
@@ -349,5 +427,60 @@ pub(crate) fn node_count(node: &Node) -> Result<u64> {
             .iter()
             .try_fold(0u64, |n, c| n.checked_add(c.count))
             .ok_or_else(|| corrupt("subtree count above u64")),
+    }
+}
+
+
+#[cfg(test)]
+mod borrowed_tests {
+    use super::*;
+
+    #[test]
+    fn view_agrees_with_owning_decoder_for_valid_and_malformed_nodes() {
+        let nodes = [
+            encode_leaf(&[(b"a".to_vec(), b"1".to_vec()), (b"bc".to_vec(), b"23".to_vec())]),
+            encode_internal(1, &[
+                Child { last_key: b"a".to_vec(), id: ObjectId([1; ID_LEN]), count: 1 },
+                Child { last_key: b"bc".to_vec(), id: ObjectId([2; ID_LEN]), count: 2 },
+            ]),
+            encode_leaf(&[]),
+            encode_leaf(&[(b"b".to_vec(), vec![]), (b"a".to_vec(), vec![])]),
+        ];
+        let check = |data: &[u8]| {
+            let owned = decode(data, &Config::READ);
+            let borrowed = parse_view(data);
+            match (owned, borrowed) {
+                (Ok(Node::Leaf(entries)), Ok(view)) => {
+                    assert_eq!(view.level(), 0);
+                    assert_eq!(view.len(), entries.len());
+                    for (entry, (key, value)) in view.entries().zip(&entries) {
+                        assert_eq!(entry, EntryRef::Leaf { key, value });
+                    }
+                }
+                (Ok(Node::Internal { level, children }), Ok(view)) => {
+                    assert_eq!(view.level(), level);
+                    assert_eq!(view.len(), children.len());
+                    for (entry, child) in view.entries().zip(&children) {
+                        assert_eq!(entry, EntryRef::Internal { last_key: &child.last_key, id: child.id, count: child.count });
+                    }
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                _ => panic!("view disagrees with decode"),
+            }
+        };
+        for node in nodes {
+            check(&node);
+            for n in 0..node.len() {
+                check(&node[..n]);
+            }
+            for at in 0..node.len() {
+                let mut changed = node.clone();
+                changed[at] ^= 0xff;
+                check(&changed);
+            }
+            let mut extended = node;
+            extended.push(0);
+            check(&extended);
+        }
     }
 }
