@@ -83,4 +83,49 @@ grep -q '^TMPDIR=' "$A" && fail A "a TMPDIR= token is present"
 grep -q '/s7tmp' "$A" && fail A "a /s7tmp token is present"
 CASES=$((CASES + 1))
 
+# before_image <file> <token>: the token sits before the image name.
+before_image() {
+  local i m; i=$(index_of "$1" "$2"); m=$(index_of "$1" slicefs-fusetest)
+  [ "$i" -gt 0 ] && [ "$i" -lt "$m" ]
+}
+
+# ---- case B: all three knobs set
+B=$T/argv-b
+rc=$(run_case "$B" HARNESS_WRITE_BPS=40mb HARNESS_THROTTLE_DEV=/dev/vdb HARNESS_TMPDIR_VOL=s7-selftest-vol)
+[ "$rc" = 0 ] || fail B "run.sh exit $rc, want 0"
+has_pair "$B" --device-write-bps /dev/vdb:40mb || fail B "the pair --device-write-bps /dev/vdb:40mb is missing"
+has_pair "$B" -v s7-selftest-vol:/s7tmp || fail B "the pair -v s7-selftest-vol:/s7tmp is missing"
+has_pair "$B" -e TMPDIR=/s7tmp || fail B "the pair -e TMPDIR=/s7tmp is missing"
+for tok in --device-write-bps /dev/vdb:40mb s7-selftest-vol:/s7tmp TMPDIR=/s7tmp; do
+  before_image "$B" "$tok" || fail B "$tok is not before the image name"
+done
+strip_pairs "$B" --device-write-bps /dev/vdb:40mb -v s7-selftest-vol:/s7tmp -e TMPDIR=/s7tmp > "$T/b-stripped"
+cmp -s "$T/b-stripped" "$A" || fail B "the argv minus the six knob tokens differs from case A"
+CASES=$((CASES + 1))
+
+# ---- case C: only the volume
+C=$T/argv-c
+rc=$(run_case "$C" HARNESS_TMPDIR_VOL=s7-selftest-vol)
+[ "$rc" = 0 ] || fail C "run.sh exit $rc, want 0"
+has_pair "$C" -v s7-selftest-vol:/s7tmp || fail C "the pair -v s7-selftest-vol:/s7tmp is missing"
+has_pair "$C" -e TMPDIR=/s7tmp || fail C "the pair -e TMPDIR=/s7tmp is missing"
+grep -qx -- '--device-write-bps' "$C" && fail C "--device-write-bps is present"
+strip_pairs "$C" -v s7-selftest-vol:/s7tmp -e TMPDIR=/s7tmp > "$T/c-stripped"
+cmp -s "$T/c-stripped" "$A" || fail C "the argv minus the volume tokens differs from case A"
+CASES=$((CASES + 1))
+
+# ---- case D: bad input exits 2 and never calls docker run
+bad() { # <name> <VAR=value ...>
+  local name=$1; shift
+  local out=$T/argv-d
+  local rc; rc=$(run_case "$out" "$@")
+  [ "$rc" = 2 ] || fail "D/$name" "run.sh exit $rc, want 2"
+  [ ! -s "$out" ] || fail "D/$name" "docker run was called"
+  CASES=$((CASES + 1))
+}
+bad bps-shell-char HARNESS_WRITE_BPS='40mb;x' HARNESS_THROTTLE_DEV=/dev/vdb
+bad bps-without-dev HARNESS_WRITE_BPS=40mb
+bad dev-not-dev-name HARNESS_WRITE_BPS=40mb HARNESS_THROTTLE_DEV=/dev/../x
+bad vol-is-a-path HARNESS_TMPDIR_VOL=/tmp/host/dir
+
 echo "SELFTEST harness-knobs ok cases=$CASES"
