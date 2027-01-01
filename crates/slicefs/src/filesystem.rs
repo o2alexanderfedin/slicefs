@@ -21,6 +21,7 @@ use crate::util::ts;
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
 use crate::request::{Patience, Verdict, NO_PART};
+use crate::step_policy::{After, StepDecision, StepPolicy, STEP_FALLBACK_AFTER_DEFAULT, STEP_TRIES};
 use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
@@ -272,9 +273,129 @@ impl DirtyConfig {
     }
 }
 
-/// Most dropped steps in a row one write tries again (with the I/O
-/// unlocked), then EIO.
-const STEP_TRIES: usize = 16;
+/// The dropped steps in a row of one call, and what the policy of the file
+/// system says about them (#655). One `Tries` lives for one call, so the
+/// fallback is per call and the next call starts optimistic (D-07). It
+/// counts `steps_dropped` and `step_fallbacks`, and `step_tries` when the
+/// call gives up with EIO.
+struct Tries<'a> {
+    policy: &'a dyn StepPolicy,
+    counters: &'a storage_engine::BusyCounters,
+    in_a_row: usize,
+}
+
+impl<'a> Tries<'a> {
+    fn new(policy: &'a dyn StepPolicy, counters: &'a storage_engine::BusyCounters) -> Self {
+        Tries { policy, counters, in_a_row: 0 }
+    }
+
+    /// What the policy says about the next step, for the drops in a row now.
+    fn decide(&self) -> StepDecision {
+        self.policy.decide(self.in_a_row)
+    }
+
+    /// An unlocked step was dropped.
+    fn dropped(&mut self) {
+        self.counters.steps_dropped.fetch_add(1, Ordering::Relaxed);
+        self.in_a_row += 1;
+    }
+
+    /// A step published: the count of drops in a row starts again.
+    fn published(&mut self) {
+        self.in_a_row = 0;
+    }
+
+    /// A locked fallback step is about to run. Keep the scope for the I/O of
+    /// the step: a stop of the store ends its wait for a free upload slot at
+    /// the next turn (`storage_engine::StopEnds`, plan 72-10), so the other
+    /// requests of the file do not wait for the whole stall limit.
+    fn fell_back(&self) -> storage_engine::StopEnds {
+        self.counters.step_fallbacks.fetch_add(1, Ordering::Relaxed);
+        storage_engine::StopEnds::enter()
+    }
+
+    /// The call ends with EIO because of its dropped steps.
+    fn gave_up(&self) {
+        self.counters.step_tries.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How a stream step runs (`stream_step_in`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepMode {
+    /// With the cell unlocked, as the one step in flight: it can be dropped.
+    Unlocked,
+    /// With the cell locked, for the settle of `test_destroy`: no hook.
+    Settle,
+    /// With the cell locked, as the fallback of a write (#655): the push hook
+    /// runs after the I/O, the drop hook does not.
+    Fallback,
+}
+
+/// The result of a locked fallback step. Nothing can drop such a step: it
+/// holds the cell lock across its I/O, and every mover of the state it
+/// checks needs that lock. So `Ok(false)` is a bug: it gives EIO with a note
+/// (a debug build panics), and never makes the caller try again in a loop.
+fn locked_step_done(r: Result<bool, i32>, notes: &mut Vec<String>, what: &str) -> Result<(), i32> {
+    match r {
+        Ok(true) => Ok(()),
+        Err(e) => Err(e),
+        Ok(false) => {
+            notes.push(format!("[{}][FUSE] a locked {what} step was dropped, which must not happen", ts()));
+            debug_assert!(false, "a locked {what} step was dropped");
+            Err(libc::EIO)
+        }
+    }
+}
+
+#[cfg(test)]
+mod locked_step_tests {
+    use super::locked_step_done;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn a_published_locked_step_is_ok_and_a_store_error_is_passed_on() {
+        let mut notes = Vec::new();
+        assert_eq!(locked_step_done(Ok(true), &mut notes, "stream"), Ok(()));
+        assert_eq!(locked_step_done(Err(libc::ENOSPC), &mut notes, "stream"), Err(libc::ENOSPC));
+        assert!(notes.is_empty(), "no note for a normal result");
+    }
+
+    /// A locked step that returns `Ok(false)` is a bug. It gives EIO with a
+    /// note (a debug build panics at its `debug_assert!` first), and the
+    /// caller never goes on with its loop.
+    #[test]
+    fn a_dropped_locked_step_is_an_error_never_a_retry() {
+        let mut notes = Vec::new();
+        let r = catch_unwind(AssertUnwindSafe(|| locked_step_done(Ok(false), &mut notes, "stream")));
+        if cfg!(debug_assertions) {
+            assert!(r.is_err(), "a debug build panics at the bug");
+        } else {
+            assert_eq!(r.unwrap(), Err(libc::EIO), "a release build gives EIO");
+        }
+        assert_eq!(notes.len(), 1, "one note names the bug");
+        assert!(notes[0].contains("a locked stream step was dropped"), "{notes:?}");
+    }
+}
+
+#[cfg(test)]
+mod meta_read_err_tests {
+    use super::{clear_store_busy, meta_read_err, take_store_busy, MetaError};
+
+    /// A read error of the committed state that is `MetaError::Busy` (Phase
+    /// 71) is EIO and sets the busy mark of the thread, as `manifest_err`
+    /// does. So a caller that can wait tries again and does not take the
+    /// busy store for a real failure. Another error sets no mark.
+    #[test]
+    fn a_busy_read_error_is_eio_and_sets_the_busy_mark() {
+        clear_store_busy();
+        assert_eq!(meta_read_err(MetaError::busy_unknown()), libc::EIO);
+        assert!(take_store_busy(), "a busy read error must set the busy mark of the thread");
+        clear_store_busy();
+        assert_eq!(meta_read_err(MetaError::Io(std::io::Error::other("a disk error"))), libc::EIO);
+        assert!(!take_store_busy(), "a disk error is not a busy store");
+    }
+}
 
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
 /// all are dropped the write returns (its bytes are in the overlay, under
@@ -342,6 +463,22 @@ fn manifest_err(e: MetaError) -> i32 {
         _ => {}
     }
     libc::EIO
+}
+
+/// The errno of a failed read of the committed state of a file (its inode or
+/// its manifest) in a write step (CR-01 of the Phase 72 review): a read error
+/// is an errno, never "size 0" or "no content", which would make the write
+/// overwrite or lose the committed bytes. A busy store sets the busy mark of
+/// this thread, as `manifest_err` does. The caller maps `NotFound` first.
+fn meta_read_err(e: MetaError) -> i32 {
+    eprintln!("[{}][FUSE] metadata read error: {e}", ts());
+    match &e {
+        // The typed busy error of Phase 71 (`store_io::busy_or`).
+        MetaError::Busy { .. } => chunk_store::mark_store_busy(),
+        MetaError::Io(io) => note_store_busy(io),
+        _ => {}
+    }
+    meta_error_to_errno(&e)
 }
 
 /// Set the busy mark of this thread, as a busy store call does (tests of
@@ -601,7 +738,16 @@ struct CellState {
     /// a rebase step) runs with the cell unlocked (D-02); at most one at a
     /// time. Stream writers wait for it with the cell unlocked
     /// (`CellGuard::wait_step`); a writer over the limit skips its rebase
-    /// step. Readers and flushes never take it or wait for it.
+    /// step. Readers and flushes never take it or wait for it. A fallback
+    /// step (`stream_step_fallback`, #655) takes no token: it holds the cell
+    /// lock across its I/O, so readers, fsync, the flusher step and the
+    /// release of the same file wait on the cell lock for that step. The
+    /// read-only locked twins (the append size read, the content check) do
+    /// not publish, so one locked turn of a write can hold the cell across
+    /// two metadata reads and one step (IN-04 of the Phase 72 review). A
+    /// setattr or xattr change of the file waits for the cell with no stripe
+    /// held (`with_inode_locked`, WR-01). This is the accepted cost of the
+    /// fallback (D-01), and it comes only after K dropped steps in a row.
     stepping: Option<StepToken>,
     /// Writers of the cell at the hard cap (`CellGuard::enter_cap`). While
     /// it is not 0, no ordinary rebase step starts (`rebase_cell`), and an
@@ -1563,6 +1709,9 @@ pub struct SliceFsFilesystem {
     /// pages and directory listings ([`FIXED_TTL`], `FOPEN_KEEP_CACHE`,
     /// `FOPEN_CACHE_DIR`).
     fixed: bool,
+    /// What a write does after dropped steps in a row (#655). Set once, before
+    /// the mount (`set_step_policy`); the hot path reads it with no lock.
+    step_policy: Arc<dyn StepPolicy>,
 }
 
 /// Where the bytes of a store are, for `statfs`: the one place that knows how
@@ -1697,6 +1846,7 @@ impl SliceFsFilesystem {
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
             fixed: false,
+            step_policy: Arc::new(After(STEP_FALLBACK_AFTER_DEFAULT)),
         }
     }
 
@@ -1846,7 +1996,8 @@ impl SliceFsFilesystem {
 
     /// Test hook: run `hook` in the I/O phase of each stream step (a push,
     /// a settle of pending writes, the end of a flush snapshot), with the
-    /// cell unlocked (`None`: no hook).
+    /// cell unlocked (`None`: no hook). In a locked fallback step of a write
+    /// (`stream_step_fallback`, #655) the hook runs with the cell locked.
     pub fn test_set_push_hook(&self, hook: Option<RebaseHook>) {
         *self.push_hook.lock() = hook;
     }
@@ -2016,14 +2167,18 @@ impl SliceFsFilesystem {
     }
 
     /// The `steps:` line of the unmount ([Stats]): save steps, steps per
-    /// second since the flusher started, and freed bytes per step.
+    /// second since the flusher started, freed bytes per step, and at the end
+    /// the dropped steps and the fallback steps of the write path
+    /// (`steps_dropped`, `step_fallbacks`). Readers copy the rest of the line
+    /// after `steps: save_steps=`, so new fields go at the end.
     pub fn steps_line(&self) -> String {
         let c = &*self.flush_ctl;
+        let busy = c.busy_sources.snapshot();
         let (n, freed) = (c.save_steps.load(Ordering::Relaxed), c.freed_bytes.load(Ordering::Relaxed));
         let start = c.started_ms.load(Ordering::Relaxed);
         let secs = if start == 0 { 0.0 } else { c.now_ms().saturating_sub(start) as f64 / 1000.0 };
         let per_s = if secs > 0.0 { n as f64 / secs } else { 0.0 };
-        format!("steps: save_steps={n} steps_per_s={per_s:.2} freed_per_step={} freed_bytes={freed}", freed.checked_div(n).unwrap_or(0))
+        format!("steps: save_steps={n} steps_per_s={per_s:.2} freed_per_step={} freed_bytes={freed} steps_dropped={} step_fallbacks={}", freed.checked_div(n).unwrap_or(0), busy.steps_dropped, busy.step_fallbacks)
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context
@@ -2069,6 +2224,11 @@ impl SliceFsFilesystem {
         self.drop_steps.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)).is_ok()
     }
 
+    /// The count of dropped steps in a row of one call (see `Tries`).
+    fn tries(&self) -> Tries<'_> {
+        Tries::new(&*self.step_policy, &self.flush_ctl.busy_sources)
+    }
+
     /// Run the push hook, if one is set.
     fn run_push_hook(&self) {
         let hook = self.push_hook.lock().clone();
@@ -2081,6 +2241,14 @@ impl SliceFsFilesystem {
     /// ro_compat flag): `destroy` commits nothing. Set once, before the mount.
     pub fn set_read_only(&mut self, on: bool) {
         self.read_only = on;
+    }
+
+    /// Set the rule for dropped steps (#655): the mount gives it from the
+    /// `App` (`write.step_fallback`), and a test gives a fake. Set once,
+    /// before the mount. A file system that has no call to this keeps the
+    /// default: `After(STEP_FALLBACK_AFTER_DEFAULT)`.
+    pub fn set_step_policy(&mut self, policy: Arc<dyn StepPolicy>) {
+        self.step_policy = policy;
     }
 
     /// True in the read-only daemon mode (see `set_read_only`).
@@ -2242,6 +2410,16 @@ impl SliceFsFilesystem {
             let _waiting = Waiting::enter(&self.flush_ctl.cell_waiters);
             cell.state.lock()
         });
+        self.cell_guard(cell, state)
+    }
+
+    /// `lock_cell` with no wait: `None` if another thread holds the cell.
+    fn try_lock_cell<'a>(&'a self, cell: &'a FileCell) -> Option<CellGuard<'a>> {
+        cell.state.try_lock().map(|state| self.cell_guard(cell, state))
+    }
+
+    /// The guard of the held cell lock `state` of `cell`.
+    fn cell_guard<'a>(&'a self, cell: &'a FileCell, state: sync::MutexGuard<'a, CellState>) -> CellGuard<'a> {
         CellGuard {
             total: &self.dirty_total,
             ctl: &self.flush_ctl,
@@ -2453,7 +2631,9 @@ impl SliceFsFilesystem {
         }
         let (ino, generation, committed) = (g.file.ino, g.file.generation, g.file.last_committed_root);
         let digest = g.run_step(|| -> Result<Option<ObjectKey>, i32> {
-            if self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty()) {
+            // A read error is its errno, never "no manifest" (CR-01 of the
+            // Phase 72 review): an empty manifest would replace the content.
+            if self.has_manifest(ino)? {
                 return Ok(None);
             }
             self.meta.prepare_manifest(&[]).map(Some).map_err(manifest_err)
@@ -2494,7 +2674,7 @@ impl SliceFsFilesystem {
         }
         if matches!(g.file.write_mode, WriteMode::Streaming { .. }) && g.file.byte_count == 0 {
             // The empty-file rule (see `empty_rule`), in the hold.
-            if !g.file.cas_committed && !self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty()) {
+            if !g.file.cas_committed && !self.has_manifest(ino)? {
                 self.meta.set_manifest(ino, &[]).map_err(manifest_err)?;
             }
             return Ok(());
@@ -3207,15 +3387,38 @@ impl SliceFsFilesystem {
             })
     }
 
-    /// True if the committed file has bytes (so a fresh stream would lose them).
-    fn has_content(&self, ino: u64) -> bool {
-        self.meta.get_inode(ino).is_ok_and(|m| m.size > 0)
-            && self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty())
+    /// `Ok(true)` if the committed file has bytes (so a fresh stream would
+    /// lose them). A read error of the inode or the manifest is its errno
+    /// (CR-01 of the Phase 72 review): taken as "no content", it made a fresh
+    /// stream (or an empty base) replace the committed bytes, and the request
+    /// returned success.
+    fn has_content(&self, ino: u64) -> Result<bool, i32> {
+        Ok(self.committed_size(ino)? > 0 && self.has_manifest(ino)?)
+    }
+
+    /// The committed size of `ino` (0 if there is no such inode). A read error
+    /// is its errno (CR-01 of the Phase 72 review).
+    fn committed_size(&self, ino: u64) -> Result<u64, i32> {
+        match self.meta.get_inode(ino) {
+            Ok(m) => Ok(m.size),
+            Err(MetaError::NotFound(_)) => Ok(0),
+            Err(e) => Err(meta_read_err(e)),
+        }
+    }
+
+    /// `Ok(true)` if `ino` has a manifest with blocks (`Ok(false)` if it has
+    /// none). A read error is its errno (CR-01 of the Phase 72 review).
+    fn has_manifest(&self, ino: u64) -> Result<bool, i32> {
+        match self.meta.get_manifest(ino) {
+            Ok(m) => Ok(!m.is_empty()),
+            Err(MetaError::NotFound(_)) => Ok(false),
+            Err(e) => Err(meta_read_err(e)),
+        }
     }
 
     /// Switch the stream of the locked cell `g` to an overlay (D-02). Phase
     /// A clones the stream and reads its generation. Phase B (with the cell
-    /// unlocked if `unlocked`) ends the clone as the base (no zero padding),
+    /// unlocked; with the cell held in the fallback form) ends the clone as the base (no zero padding),
     /// or takes the committed content if nothing was streamed, and stores
     /// the manifest node. Phase C installs the base in the manifest at once
     /// (online GC keeps it, and replay starts from it) only if the stream
@@ -3226,9 +3429,26 @@ impl SliceFsFilesystem {
     /// `Ok(true)`: switched (or not a stream); `Ok(false)`: dropped (the
     /// stream changed, or the cell was retired meanwhile).
     ///
-    /// Phase B runs as the cell's step (`CellGuard::run_step`): the caller
+    /// Phase B runs as the cell's step (`CellGuard::run_step`), or with the
+    /// cell held as a fallback step (`to_overlay_fallback`): the caller
     /// makes sure no step is in flight.
     fn to_overlay(&self, g: &mut CellGuard<'_>) -> Result<bool, i32> {
+        self.to_overlay_in(g, StepMode::Unlocked)
+    }
+
+    /// `to_overlay` as the pessimistic fallback of a write (#655, D-01):
+    /// Phase B runs with the cell locked. It takes no step token, does not
+    /// consult the drop hook, and cannot be dropped (nothing else can change
+    /// the stream while the cell is locked): the result is `Ok(true)`. The
+    /// caller makes sure no step token is in flight. Readers, fsync, the
+    /// flusher and the release of the same file wait on the cell lock
+    /// meanwhile.
+    fn to_overlay_fallback(&self, g: &mut CellGuard<'_>) -> Result<bool, i32> {
+        self.to_overlay_in(g, StepMode::Fallback)
+    }
+
+    /// The body of `to_overlay` and `to_overlay_fallback`.
+    fn to_overlay_in(&self, g: &mut CellGuard<'_>, mode: StepMode) -> Result<bool, i32> {
         let s = &g.file;
         let WriteMode::Streaming { state, next_expected_offset, .. } = &s.write_mode else {
             return Ok(true);
@@ -3236,8 +3456,14 @@ impl SliceFsFilesystem {
         let (ino, next, generation, committed) = (s.ino, *next_expected_offset, s.generation, s.last_committed_root);
         let clone = (next > 0).then(|| state.clone());
         let io = move || self.overlay_base(ino, clone, next);
-        let (base, base_len, old, digest) = g.run_step(io)?;
-        if g.retired || self.forced_drop(g.no_drop_hook) {
+        let (base, base_len, old, digest) = match mode {
+            StepMode::Fallback => {
+                debug_assert!(g.stepping.is_none(), "a locked step runs with no step in flight");
+                io()?
+            }
+            StepMode::Unlocked | StepMode::Settle => g.run_step(io)?,
+        };
+        if g.retired || (mode != StepMode::Fallback && self.forced_drop(g.no_drop_hook)) {
             return Ok(false);
         }
         let s = &mut g.file;
@@ -3290,13 +3516,17 @@ impl SliceFsFilesystem {
         let old = self.meta.get_manifest(ino).ok().and_then(|m| m.first().copied());
         let (base, base_len) = match clone {
             Some(st) => (Some(st.finish(cs).map_err(store_err)?), next),
-            None if self.has_content(ino) => {
+            None if self.has_content(ino)? => {
                 let k = old.ok_or(libc::EIO)?;
                 (Some(k), content::Reader::open(cs, &k).map_err(store_err)?.len())
             }
             None => (None, 0),
         };
         let digest = self.meta.prepare_manifest(base.as_slice()).map_err(manifest_err)?;
+        // A test seam (#655): a test runs a real `fsync` of this file here, in
+        // the I/O phase of the switch. With no hook set it costs one short
+        // lock and no allocation.
+        self.run_push_hook();
         Ok((base, base_len, old, digest))
     }
 
@@ -3314,24 +3544,38 @@ impl SliceFsFilesystem {
     /// gone, the cell was retired, or a test hook dropped it). On an error
     /// nothing changes.
     fn stream_step(&self, g: &mut CellGuard<'_>, zeros_to: u64, bytes: &[u8], pending_key: Option<u64>) -> Result<bool, i32> {
-        self.stream_step_in(g, zeros_to, bytes, pending_key, true)
+        self.stream_step_in(g, zeros_to, bytes, pending_key, StepMode::Unlocked)
     }
 
     /// `stream_step` with Phase B in the cell hold: only for the locked
     /// settle of `test_destroy` (`finalize_locked`), where no request runs.
-    /// Never on a request path.
+    /// No push hook runs. Not for a request path: a request that has to run
+    /// a locked step uses `stream_step_fallback`.
     fn stream_step_locked(&self, g: &mut CellGuard<'_>, zeros_to: u64, bytes: &[u8], pending_key: Option<u64>) -> Result<bool, i32> {
-        self.stream_step_in(g, zeros_to, bytes, pending_key, false)
+        self.stream_step_in(g, zeros_to, bytes, pending_key, StepMode::Settle)
     }
 
-    /// The body of `stream_step` (`as_step`) and `stream_step_locked`.
+    /// `stream_step` as the pessimistic fallback of a write (#655, D-01): the
+    /// step runs with the cell locked across its I/O, after the policy asked
+    /// for it (`write_in_cell`, after K dropped steps in a row). It takes no
+    /// step token, does not consult the drop hook, and cannot be dropped:
+    /// nothing else can change the stream while the cell is locked. The
+    /// caller makes sure no step token is in flight. The push hook runs after
+    /// the I/O (a test can park the step there). Readers, fsync, the flusher
+    /// and the release of the same file wait on the cell lock meanwhile.
+    fn stream_step_fallback(&self, g: &mut CellGuard<'_>, zeros_to: u64, bytes: &[u8], pending_key: Option<u64>) -> Result<bool, i32> {
+        self.stream_step_in(g, zeros_to, bytes, pending_key, StepMode::Fallback)
+    }
+
+    /// The body of `stream_step`, `stream_step_locked` and
+    /// `stream_step_fallback`.
     fn stream_step_in(
         &self,
         g: &mut CellGuard<'_>,
         zeros_to: u64,
         bytes: &[u8],
         pending_key: Option<u64>,
-        as_step: bool,
+        mode: StepMode,
     ) -> Result<bool, i32> {
         let s = &g.file;
         let WriteMode::Streaming { state, next_expected_offset, .. } = &s.write_mode else {
@@ -3348,21 +3592,25 @@ impl SliceFsFilesystem {
             }
             Ok(())
         };
-        let r = if as_step {
-            g.run_step(|| {
+        let r = match mode {
+            StepMode::Unlocked => g.run_step(|| {
                 let r = io(&mut st);
                 self.run_push_hook();
                 r
-            })
-        } else {
-            io(&mut st)
+            }),
+            StepMode::Settle => io(&mut st),
+            StepMode::Fallback => {
+                let r = io(&mut st);
+                self.run_push_hook();
+                r
+            }
         };
         if let Err(e) = r {
             note_store_busy(&e);
             eprintln!("[{}][FUSE] stream: content store error: {e}", ts());
             return Err(libc::EIO);
         }
-        if g.retired || (as_step && self.forced_drop(g.no_drop_hook)) {
+        if g.retired || (mode == StepMode::Unlocked && self.forced_drop(g.no_drop_hook)) {
             return Ok(false);
         }
         let s = &mut g.file;
@@ -3404,27 +3652,44 @@ impl SliceFsFilesystem {
 
     /// Push the pending writes of the stream of `g` that now start at its
     /// end, one stream step each, with the I/O unlocked. A dropped step is
-    /// tried again (at most `STEP_TRIES` in a row, then EIO; the entry then
-    /// stays pending).
+    /// tried again; after K dropped steps in a row (the policy of the file
+    /// system) the next step runs with the cell locked (#655, D-01), cannot
+    /// be dropped, and the entry is streamed. With `write.step_fallback =
+    /// off`: at most `STEP_TRIES` in a row, then EIO (counted in
+    /// `step_tries`), and the entry stays pending. The count of drops is of
+    /// this call to `drain_lined_up` (D-06).
     fn drain_lined_up(&self, g: &mut CellGuard<'_>) -> Result<(), i32> {
-        let mut drops = 0usize;
+        let mut tries = self.tries();
         loop {
             if g.retired {
                 return Ok(());
+            }
+            let decision = tries.decide();
+            if decision == StepDecision::GiveUp {
+                tries.gave_up();
+                return Err(libc::EIO);
             }
             let WriteMode::Streaming { next_expected_offset, pending, .. } = &g.file.write_mode else {
                 return Ok(());
             };
             let o = *next_expected_offset;
             let Some(v) = pending.get(&o).cloned() else { return Ok(()) };
-            if self.stream_step(g, o, &v, Some(o))? {
-                drops = 0;
+            if decision == StepDecision::Locked {
+                // The fallback (#655, D-01): the step runs with the cell
+                // locked and cannot be dropped. No token is in flight: the
+                // caller published its step with the cell held, and each
+                // unlocked step of this loop holds the token while the cell
+                // is unlocked and clears it before the cell is locked again,
+                // so no other step can start meanwhile (WR-04).
+                debug_assert!(g.stepping.is_none(), "a locked drain step runs with no step in flight");
+                let _stop_ends = tries.fell_back();
+                let r = self.stream_step_fallback(g, o, &v, Some(o));
+                locked_step_done(r, &mut g.notes, "drain")?;
+                tries.published();
+            } else if self.stream_step(g, o, &v, Some(o))? {
+                tries.published();
             } else {
-                drops += 1;
-                if drops >= STEP_TRIES {
-                    self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
-                    return Err(libc::EIO);
-                }
+                tries.dropped();
             }
         }
     }
@@ -3444,13 +3709,32 @@ impl SliceFsFilesystem {
     /// and the old base stays in the manifest until the new root is
     /// installed.
     ///
-    /// Only for `finalize_locked` (`test_destroy`, where no request runs);
-    /// never on a request path. Returns the rebase trace line, for
+    /// Used by `finalize_locked` (`test_destroy`, where no request runs) and
+    /// by the locked fallback of a cap step (`cap_step`, #655), which counts
+    /// its step as an unlocked one does (`rebase_step_counted`). The rebase
+    /// hook runs with the cell held in both: a test hook must not wait for
+    /// a request of the same file. Returns the rebase trace line, for
     /// the caller to print after its hold.
     fn rebase_step(&self, ino: u64, s: &mut OpenFileState, free: usize) -> Result<Option<String>, i32> {
+        self.rebase_step_in(ino, s, free, false)
+    }
+
+    /// `rebase_step` that also keeps the step accounting of an unlocked step
+    /// (`mark_copy`, `count_published`): the bounded-copy mark, `save_steps`
+    /// and `freed_bytes`.
+    fn rebase_step_counted(&self, ino: u64, s: &mut OpenFileState, free: usize) -> Result<Option<String>, i32> {
+        self.rebase_step_in(ino, s, free, true)
+    }
+
+    /// The body of `rebase_step` and `rebase_step_counted`.
+    fn rebase_step_in(&self, ino: u64, s: &mut OpenFileState, free: usize, counted: bool) -> Result<Option<String>, i32> {
         let Some((plan, part)) = Self::step_plan(s, free, free != usize::MAX) else {
             return Ok(None);
         };
+        if counted {
+            Self::mark_copy(&plan);
+        }
+        let cost_before = plan.cost_before;
         let (root, digest, line) = match (&part, &s.write_mode) {
             (Some(p), _) => self.step_io(ino, p, &plan),
             (None, WriteMode::Overlay(ov)) => self.step_io(ino, ov, &plan),
@@ -3460,7 +3744,31 @@ impl SliceFsFilesystem {
         if self.forced_fail() {
             return Err(libc::EIO);
         }
-        self.step_publish(ino, s, plan, (root, digest)).map(|_| Some(line))
+        let published = self.step_publish(ino, s, plan, (root, digest))?;
+        if counted && published {
+            self.count_published(cost_before, s);
+        }
+        Ok(Some(line))
+    }
+
+    /// The bounded-copy mark of a step: the most bytes that one step of this
+    /// thread's write copied with the cell locked (its Phase A).
+    fn mark_copy(plan: &StepPlan) {
+        let copied = plan.pieces.iter().map(|&(_, n)| n as u64).sum::<u64>();
+        WRITE_MAX_COPY.with(|c| c.set(c.get().max(copied)));
+    }
+
+    /// The step accounting after a rebase step published: `save_steps` and
+    /// `freed_bytes` (the cost freed from `cost_before`). One place for the
+    /// unlocked step (`rebase_unlocked`) and the locked cap step.
+    fn count_published(&self, cost_before: usize, s: &OpenFileState) {
+        let after = match &s.write_mode {
+            WriteMode::Overlay(ov) => ov.cost(),
+            _ => 0,
+        };
+        let c = &*self.flush_ctl;
+        c.save_steps.fetch_add(1, Ordering::Relaxed);
+        c.freed_bytes.fetch_add(cost_before.saturating_sub(after) as u64, Ordering::Relaxed);
     }
 
     /// Most dirty cost of one file (#98, RESEARCH Pitfall 1): the limit, the
@@ -3495,19 +3803,35 @@ impl SliceFsFilesystem {
     /// move up to `REORDER_WINDOW` of pending writes in, and one step then
     /// copies no more than `final_step` in its Phase A hold; the caller
     /// steps again while it is above the cap). A dropped own step counts in
-    /// `drops`, a published one resets it. The caller looks at the cost again.
+    /// `tries`, a published one resets it. After K dropped steps in a row
+    /// (the policy of the file system) the step runs locked (#655, D-01):
+    /// `rebase_step_counted` with the cell held, no token, no drop hook, so
+    /// it cannot be dropped; it counts `save_steps`, `freed_bytes` and the
+    /// bounded-copy mark as an unlocked step does, and its trace line goes
+    /// to the notes of the guard. The caller looks at the cost again.
     /// The caller has counted itself at the cap (`CellGuard::enter_cap`):
     /// no other writer changes the overlay while this step is in flight, so
     /// only a forced drop (a test hook) or a retire drops it (CR-01).
-    fn cap_step(&self, g: &mut CellGuard<'_>, excess: usize, drops: &mut usize) -> Result<(), i32> {
+    fn cap_step(&self, g: &mut CellGuard<'_>, excess: usize, tries: &mut Tries<'_>) -> Result<(), i32> {
         if g.stepping.is_some() {
             return g.wait_step();
         }
         let most = self.final_step.load(Ordering::Relaxed).max(1);
-        if self.rebase_unlocked(g, excess.max(REBASE_STEP).min(most))? {
-            *drops = 0;
+        let free = excess.max(REBASE_STEP).min(most);
+        if tries.decide() == StepDecision::Locked {
+            // No token is in flight (the wait above); the cell stays locked.
+            let _stop_ends = tries.fell_back();
+            let ino = g.file.ino;
+            if let Some(line) = self.rebase_step_counted(ino, &mut g.file, free)? {
+                g.notes.push(line);
+            }
+            tries.published();
+            return Ok(());
+        }
+        if self.rebase_unlocked(g, free)? {
+            tries.published();
         } else {
-            *drops += 1;
+            tries.dropped();
         }
         Ok(())
     }
@@ -3530,8 +3854,7 @@ impl SliceFsFilesystem {
         let Some((plan, Some(part))) = Self::step_plan(&g.file, free, true) else {
             return Ok(true);
         };
-        let copied = plan.pieces.iter().map(|&(_, n)| n as u64).sum::<u64>();
-        WRITE_MAX_COPY.with(|c| c.set(c.get().max(copied)));
+        Self::mark_copy(&plan);
         let ino = g.file.ino;
         let done = g.run_step(|| -> Result<(Option<ObjectKey>, ObjectKey), i32> {
             let (root, digest, line) = self.step_io(ino, &part, &plan)?;
@@ -3552,13 +3875,7 @@ impl SliceFsFilesystem {
         let cost_before = plan.cost_before;
         let published = self.step_publish(ino, &mut g.file, plan, done)?;
         if published {
-            let after = match &g.file.write_mode {
-                WriteMode::Overlay(ov) => ov.cost(),
-                _ => 0,
-            };
-            let c = &*self.flush_ctl;
-            c.save_steps.fetch_add(1, Ordering::Relaxed);
-            c.freed_bytes.fetch_add(cost_before.saturating_sub(after) as u64, Ordering::Relaxed);
+            self.count_published(cost_before, &g.file);
         }
         Ok(published)
     }
@@ -3888,12 +4205,30 @@ impl SliceFsFilesystem {
     /// Run `f` with `stripe(ino)` held and then the inode's cell locked, if
     /// it has a live one (RESEARCH Pattern 4 rule 5: stripe, then cell), so
     /// a setattr or xattr change of the inode is ordered with its writes.
+    ///
+    /// No stripe is held while the cell is awaited (WR-01 of the Phase 72
+    /// review): a locked fallback step (#655) holds the cell across its store
+    /// I/O, and a stripe is shared by other inodes (1 of 256), whose opens,
+    /// closes, creates and unlinks must not wait for that I/O. So under the
+    /// stripe the cell lock is only tried. If another thread holds it, the
+    /// stripe is released, the cell is awaited with no stripe held, and the
+    /// pass starts again with the stripe (the rank order stays stripe, then
+    /// cell). Each pass that starts again waited for one hold of the cell.
     fn with_inode_locked<R>(&self, ino: u64, f: impl FnOnce(Option<&mut OpenFileState>) -> R) -> R {
-        let _ns = self.ns.lock(&[ino]);
-        let cell = self.cells.get(ino);
-        self.pause(Pause::FieldsStriped);
-        let mut g = cell.as_deref().map(|c| self.lock_cell(c)).filter(|g| !g.retired);
-        f(g.as_mut().map(|g| &mut g.file))
+        loop {
+            let ns = self.ns.lock(&[ino]);
+            let cell = self.cells.get(ino);
+            self.pause(Pause::FieldsStriped);
+            let Some(cell) = cell else { return f(None) };
+            if let Some(mut g) = self.try_lock_cell(&cell) {
+                let r = f((!g.retired).then_some(&mut g.file));
+                drop(g);
+                drop(ns);
+                return r;
+            }
+            drop(ns);
+            drop(self.lock_cell(&cell));
+        }
     }
 
     /// Orphans kept for open handles (for tests).
@@ -4037,8 +4372,10 @@ impl SliceFsFilesystem {
     /// (D-02): the stream is cloned, pushed with no cell lock, and swapped
     /// in only if it did not change. One step of a cell is in flight at a
     /// time (the step token): another stream writer waits for it with the
-    /// cell unlocked. A dropped step is tried again with its I/O unlocked
-    /// (at most `STEP_TRIES` in a row, then EIO).
+    /// cell unlocked. A dropped step is tried again with its I/O unlocked;
+    /// after K dropped steps in a row (the policy, #655) the next step runs
+    /// with the cell locked and cannot be dropped. With `write.step_fallback =
+    /// off`: at most `STEP_TRIES` in a row, then EIO.
     /// Only a write handle may write (else EBADF).
     pub fn test_write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, i32> {
         self.write_logged(fh, offset, data, 0, None).0.map(|(n, _)| n)
@@ -4134,8 +4471,9 @@ impl SliceFsFilesystem {
             }
         };
         let mut end = offset.saturating_add(data.len() as u64);
-        // Dropped steps in a row; each is tried again with its I/O unlocked.
-        let mut drops = 0usize;
+        // Dropped steps in a row of this call (D-06); the policy of the file
+        // system says how each is tried again.
+        let mut tries = self.tries();
         // Dirty cost before this write (after a switch: of the new overlay).
         let mut cost_before;
         let result = loop {
@@ -4143,8 +4481,13 @@ impl SliceFsFilesystem {
                 // The handle was released while a step ran unlocked.
                 return Err(libc::EBADF);
             }
-            if drops >= STEP_TRIES {
-                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
+            // The `off` mode: the policy gives up at 16 drops in a
+            // row (the old rule, EIO and `step_tries`). With any other policy
+            // every step kind of this loop has a locked twin, so no count of
+            // drops ends the call: after K drops the next step runs locked.
+            let decision = tries.decide();
+            if decision == StepDecision::GiveUp {
+                tries.gave_up();
                 // No other write changes the stream while a step is in flight
                 // (they wait for the token), nor an overlay while a writer is
                 // at the hard cap (CR-01), so only a forced drop (a test
@@ -4177,9 +4520,19 @@ impl SliceFsFilesystem {
                     s.byte_count
                 } else {
                     let generation = s.generation;
-                    let size = g.run_step(|| self.meta.get_inode(ino).map_or(0, |m| m.size));
+                    let size = if decision == StepDecision::Locked {
+                        // The fallback (#655, D-01): the read runs with the
+                        // cell locked, takes no token, and cannot be dropped
+                        // (no step is in flight: a stream writer waited above).
+                        let _stop_ends = tries.fell_back();
+                        self.committed_size(ino)
+                    } else {
+                        g.run_step(|| self.committed_size(ino))
+                    };
+                    // A read error is its errno (CR-01): never offset 0.
+                    let size = size?;
                     if g.retired || g.file.generation != generation {
-                        drops += 1;
+                        tries.dropped();
                         continue;
                     }
                     size
@@ -4203,7 +4556,7 @@ impl SliceFsFilesystem {
                 }
                 if cost_before > 0 && after > cap {
                     g.enter_cap();
-                    self.cap_step(&mut g, after - cap, &mut drops)?;
+                    self.cap_step(&mut g, after - cap, &mut tries)?;
                     continue;
                 }
                 g.leave_cap();
@@ -4224,9 +4577,18 @@ impl SliceFsFilesystem {
                 true
             } else {
                 let generation = g.file.generation;
-                let has = g.run_step(|| self.has_content(ino));
+                let has = if decision == StepDecision::Locked {
+                    // The fallback (#655, D-01): the check runs with the cell
+                    // locked, takes no token, and cannot be dropped.
+                    let _stop_ends = tries.fell_back();
+                    self.has_content(ino)
+                } else {
+                    g.run_step(|| self.has_content(ino))
+                };
+                // A read error is its errno (CR-01): never a fresh stream.
+                let has = has?;
                 if g.retired || g.file.generation != generation {
-                    drops += 1;
+                    tries.dropped();
                     continue;
                 }
                 !has
@@ -4242,13 +4604,28 @@ impl SliceFsFilesystem {
                 // reordered writes: stream the pending writes and the gap as zeros
                 // (O(1) memory), one step at a time, and go on.
                 let piece = pending.first_key_value().filter(|(o, _)| **o < offset).map(|(&o, v)| (o, v.clone()));
-                let r = match &piece {
-                    Some((o, v)) => self.stream_step(&mut g, *o, v, Some(*o)),
-                    None => self.stream_step(&mut g, offset, &[], None),
+                let (zeros_to, bytes, key) = match &piece {
+                    Some((o, v)) => (*o, v.as_slice(), Some(*o)),
+                    None => (offset, &[][..], None),
                 };
-                match r {
-                    Ok(true) => drops = 0,
-                    Ok(false) => drops += 1,
+                if decision == StepDecision::Locked {
+                    // The fallback (#655, D-01): the step runs with the cell
+                    // locked and cannot be dropped. A stream writer waited
+                    // for the token at the top of this turn, and a locked
+                    // turn does not unlock the cell before here (WR-04).
+                    debug_assert!(g.stepping.is_none(), "a locked gap step runs with no step in flight");
+                    let _stop_ends = tries.fell_back();
+                    let r = self.stream_step_fallback(&mut g, zeros_to, bytes, key);
+                    if let Err(e) = locked_step_done(r, &mut g.notes, "gap") {
+                        eprintln!("[{}][FUSE] test_write: CAS I/O error while filling a gap", ts());
+                        return Err(e);
+                    }
+                    tries.published();
+                    continue;
+                }
+                match self.stream_step(&mut g, zeros_to, bytes, key) {
+                    Ok(true) => tries.published(),
+                    Ok(false) => tries.dropped(),
                     Err(e) => {
                         eprintln!("[{}][FUSE] test_write: CAS I/O error while filling a gap", ts());
                         return Err(e);
@@ -4259,10 +4636,22 @@ impl SliceFsFilesystem {
 
             if fresh && offset == next && !overlaps_pending {
                 // In order: push, then the pending writes that now line up.
-                if !self.stream_step(&mut g, next, data, None)? {
-                    drops += 1;
+                if decision == StepDecision::Locked {
+                    // The policy asks for the fallback (#655, D-01): this
+                    // step runs with the cell locked, takes no token and
+                    // cannot be dropped. A stream writer waited for the
+                    // token at the top of this turn, so none is in flight
+                    // (a locked turn does not unlock the cell before here,
+                    // WR-04).
+                    debug_assert!(g.stepping.is_none(), "a locked in-order step runs with no step in flight");
+                    let _stop_ends = tries.fell_back();
+                    let r = self.stream_step_fallback(&mut g, next, data, None);
+                    locked_step_done(r, &mut g.notes, "stream")?;
+                } else if !self.stream_step(&mut g, next, data, None)? {
+                    tries.dropped();
                     continue;
                 }
+                tries.published();
                 // Still the hold of Phase C that published the write: log it
                 // before `drain_lined_up` can unlock the cell.
                 log(lsn, offset);
@@ -4289,10 +4678,20 @@ impl SliceFsFilesystem {
             *switch = Some(SwitchNote { ino, offset, expected: next, pending: pending_bytes, fresh, overlap: overlaps_pending });
             // Older pending writes go in first; the next turn applies this
             // (newest) write to the overlay.
-            if self.to_overlay(&mut g)? {
-                drops = 0;
+            if decision == StepDecision::Locked {
+                // The policy asks for the fallback (#655, D-01): the switch
+                // runs with the cell locked and cannot be dropped. A stream
+                // writer waited for the token at the top of this turn (a
+                // locked turn does not unlock the cell before here, WR-04).
+                debug_assert!(g.stepping.is_none(), "a locked switch runs with no step in flight");
+                let _stop_ends = tries.fell_back();
+                let r = self.to_overlay_fallback(&mut g);
+                locked_step_done(r, &mut g.notes, "switch")?;
+                tries.published();
+            } else if self.to_overlay(&mut g)? {
+                tries.published();
             } else {
-                drops += 1;
+                tries.dropped();
             }
         };
         if result.is_ok() {
@@ -4329,16 +4728,19 @@ impl SliceFsFilesystem {
         // step fails.
         let cap = self.hard_cap();
         while result.is_ok() && !g.retired && matches!(&g.file.write_mode, WriteMode::Overlay(_)) && dirty_cost(&g.file) > cap {
-            if drops >= STEP_TRIES {
+            // With the `off` policy only: after K dropped steps in a row
+            // `cap_step` runs the step locked (#655, D-01), which cannot be
+            // dropped, so no count of drops ends this loop with another policy.
+            if tries.decide() == StepDecision::GiveUp {
                 // This count does not fail the write: it returns Ok, and only
                 // `after_err` reports the error.
-                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
+                tries.gave_up();
                 after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
                 break;
             }
             let excess = dirty_cost(&g.file) - cap;
             g.enter_cap();
-            if let Err(e) = self.cap_step(&mut g, excess, &mut drops) {
+            if let Err(e) = self.cap_step(&mut g, excess, &mut tries) {
                 after_err(&mut g, "the hard-cap step", e);
                 break;
             }
@@ -5521,25 +5923,31 @@ impl SliceFsFilesystem {
     /// runs as unlocked steps under the token: the content check of a
     /// stream extension, the manifest read and the empty manifest of a
     /// truncate to 0, and for a cut of a stream the settle of the pending
-    /// writes and the switch to an overlay. A dropped step is tried again,
-    /// at most `STEP_TRIES` in a row, then EIO. The hold changes only
-    /// memory, the manifest digest and the inode.
+    /// writes and the switch to an overlay. A dropped step is tried again;
+    /// after K dropped steps in a row (the policy of the file system, #655)
+    /// the next step runs with the cell locked (each of the four steps has a
+    /// locked twin) and cannot be dropped. With `write.step_fallback = off`:
+    /// at most `STEP_TRIES` in a row, then EIO (counted in `step_tries`). The
+    /// hold changes only memory, the manifest digest and the inode.
     ///
     /// `Ok(false)`: the cell was retired while this change waited (the
     /// caller looks the inode up again); nothing was changed.
     fn setattr_size_open(&self, g: &mut CellGuard<'_>, new_size: u64) -> Result<bool, i32> {
         let ino = g.file.ino;
-        let mut drops = 0usize;
+        let mut tries = self.tries();
         loop {
-            if drops >= STEP_TRIES {
-                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
+            let decision = tries.decide();
+            if decision == StepDecision::GiveUp {
+                tries.gave_up();
                 g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
                 return Err(libc::EIO);
             }
+            // The precondition of a locked step too: no token in flight.
             g.wait_step()?;
             if g.retired {
                 return Ok(false);
             }
+            let locked = decision == StepDecision::Locked;
             let streaming = matches!(g.file.write_mode, WriteMode::Streaming { .. });
             if streaming && new_size > 0 && new_size >= g.file.byte_count {
                 // Extending a stream: record the size, no materializing. A
@@ -5549,12 +5957,22 @@ impl SliceFsFilesystem {
                     true
                 } else {
                     let generation = g.file.generation;
-                    let has = g.run_step(|| self.has_content(ino));
+                    let has = if locked {
+                        // The fallback (#655, D-01): the check runs with the
+                        // cell locked, takes no token, and cannot be dropped.
+                        let _stop_ends = tries.fell_back();
+                        self.has_content(ino)
+                    } else {
+                        g.run_step(|| self.has_content(ino))
+                    };
+                    // A read error is its errno (CR-01): never an extension
+                    // of a stream with no base.
+                    let has = has?;
                     if g.retired {
                         return Ok(false);
                     }
                     if g.file.generation != generation {
-                        drops += 1;
+                        tries.dropped();
                         continue;
                     }
                     !has
@@ -5577,12 +5995,30 @@ impl SliceFsFilesystem {
                 // under its cell lock, with a new generation or a new
                 // `last_committed_root`).
                 let (generation, committed) = (g.file.generation, g.file.last_committed_root);
-                let digest = g.run_step(|| self.meta.prepare_manifest(&[]).map_err(manifest_err))?;
+                let digest = if locked {
+                    // The fallback (#655, D-01): the node is made with the
+                    // cell locked; no token, no drop.
+                    let _stop_ends = tries.fell_back();
+                    let digest = self.meta.prepare_manifest(&[]).map_err(manifest_err)?;
+                    // A test seam, as in `overlay_base` (#655): with the cell
+                    // held, a hook must not lock this file.
+                    self.run_push_hook();
+                    digest
+                } else {
+                    g.run_step(|| -> Result<_, i32> {
+                        let digest = self.meta.prepare_manifest(&[]).map_err(manifest_err)?;
+                        // A test seam (#655): a test runs a real `fsync` of
+                        // this file here, in the I/O phase of the step. With
+                        // no hook set it costs one short lock.
+                        self.run_push_hook();
+                        Ok(digest)
+                    })?
+                };
                 if g.retired {
                     return Ok(false);
                 }
                 if g.file.generation != generation || g.file.last_committed_root != committed {
-                    drops += 1;
+                    tries.dropped();
                     continue;
                 }
                 g.file = OpenFileState { modified: Some(now_pair()), ..OpenFileState::new(ino) };
@@ -5600,17 +6036,30 @@ impl SliceFsFilesystem {
                     WriteMode::Streaming { pending, .. } => pending.first_key_value().map(|(&o, v)| (o, v.clone())),
                     WriteMode::Overlay(_) => None,
                 };
-                let published = match first {
-                    Some((o, v)) => self.stream_step(g, o, &v, Some(o))?,
-                    None => self.to_overlay(g)?,
+                let published = if locked {
+                    // The fallback (#655, D-01): the step runs with the cell
+                    // locked and cannot be dropped (`wait_step` above left
+                    // no token in flight).
+                    let _stop_ends = tries.fell_back();
+                    let r = match first {
+                        Some((o, v)) => self.stream_step_fallback(g, o, &v, Some(o)),
+                        None => self.to_overlay_fallback(g),
+                    };
+                    locked_step_done(r, &mut g.notes, "size change")?;
+                    true
+                } else {
+                    match first {
+                        Some((o, v)) => self.stream_step(g, o, &v, Some(o))?,
+                        None => self.to_overlay(g)?,
+                    }
                 };
                 if g.retired {
                     return Ok(false);
                 }
                 if published {
-                    drops = 0;
+                    tries.published();
                 } else {
-                    drops += 1;
+                    tries.dropped();
                 }
                 continue;
             }
@@ -9579,6 +10028,68 @@ mod tests {
         };
         let total = apply(8, dirty_move(5, 2));
         assert_eq!(apply(total, dirty_move(3, 10)), 12);
+    }
+
+    /// CR-01 of the Phase 72 review, at the base of a switch (`overlay_base`,
+    /// reached through `to_overlay` and `to_overlay_fallback` with a fresh
+    /// stream). A request reaches it only after a content check of the same
+    /// write that read the same nodes, so a hook that fails the next reads
+    /// cannot reach it there: this calls it directly. A read error of the
+    /// committed state must be an errno. Before the fix it was "no content",
+    /// and the switch installed an empty base over the committed bytes.
+    // The rig of `patient_wait_tests` (not built with `--cfg loom`).
+    #[cfg(not(loom))]
+    #[test]
+    fn cr01_the_base_of_a_switch_gives_the_errno_of_a_read_error() {
+        let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+        let rig = crate::patient_wait_tests::rig_tuned(None, tuning);
+        let fs = &rig.fs;
+        let (ino, fh) = fs.test_create(1, "b", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(fh, 0, &[7u8; 64 << 10]).unwrap();
+        fs.test_release(ino, fh).unwrap();
+        let base = |fs: &SliceFsFilesystem| fs.overlay_base(ino, None, 0).map(|(base, len, _, _)| (base.is_some(), len));
+        assert_eq!(base(fs), Ok((true, 64 << 10)), "control: the base is the committed content");
+        fs.meta().test_fail_inode_reads(ino, 1);
+        let inode_fault = base(fs);
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit");
+        rig.mem.fail_reads(true);
+        let manifest_fault = base(fs);
+        rig.mem.fail_reads(false);
+        eprintln!("cr01 overlay_base: inode fault {inode_fault:?}, manifest fault {manifest_fault:?}");
+        assert_eq!(inode_fault, Err(libc::EIO), "a failed inode read keeps its errno");
+        assert_eq!(manifest_fault, Err(libc::EIO), "a failed manifest read keeps its errno");
+        assert_eq!(base(fs), Ok((true, 64 << 10)), "the store works again");
+    }
+
+    /// CR-01 of the Phase 72 review: the reads of the committed state that the
+    /// write steps use. A missing inode or manifest is "no content" (a new
+    /// file); every other read error is EIO.
+    // The rig of `patient_wait_tests` (not built with `--cfg loom`).
+    #[cfg(not(loom))]
+    #[test]
+    fn cr01_the_reads_of_the_committed_state_give_the_errno_of_a_read_error() {
+        let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+        let rig = crate::patient_wait_tests::rig_tuned(None, tuning);
+        let fs = &rig.fs;
+        let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(fh, 0, &[9u8; 4096]).unwrap();
+        fs.test_release(ino, fh).unwrap();
+        let (empty, efh) = fs.test_create(1, "e", 0o644, 0, 0, 0).unwrap();
+        fs.test_release(empty, efh).unwrap();
+        let gone = 1 << 40;
+        assert_eq!((fs.committed_size(ino), fs.has_manifest(ino), fs.has_content(ino)), (Ok(4096), Ok(true), Ok(true)));
+        assert_eq!((fs.committed_size(empty), fs.has_content(empty)), (Ok(0), Ok(false)), "a new empty file");
+        assert_eq!((fs.committed_size(gone), fs.has_manifest(gone), fs.has_content(gone)), (Ok(0), Ok(false), Ok(false)), "no such inode");
+        fs.meta().test_fail_inode_reads(ino, 1);
+        assert_eq!(fs.committed_size(ino), Err(libc::EIO), "a failed inode read");
+        fs.meta().test_fail_inode_reads(ino, 1);
+        assert_eq!(fs.has_content(ino), Err(libc::EIO), "a failed inode read in the content check");
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit");
+        rig.mem.fail_reads(true);
+        let (manifest, content) = (fs.has_manifest(ino), fs.has_content(ino));
+        rig.mem.fail_reads(false);
+        assert_eq!((manifest, content), (Err(libc::EIO), Err(libc::EIO)), "a failed manifest read");
+        assert_eq!(fs.has_content(ino), Ok(true), "the store works again");
     }
 }
 

@@ -111,6 +111,39 @@ fn a_bad_variable_exits_1_and_names_it() {
     assert!(err.contains("SLICEFS_MOUNT_WORKERS"), "{err}");
 }
 
+/// `write.step_fallback` in the binary: a bad value from the variable or the
+/// file exits 1 and names its source (the file as text and with `--json`),
+/// the refused command makes no store; `off` in the file is accepted.
+#[test]
+fn a_bad_step_fallback_exits_1_and_names_its_source() {
+    let rule = "use off or a whole number of 1 or more";
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let out = slicefs(&["stats", s(&store)], &[("SLICEFS_WRITE_STEP_FALLBACK", "0")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("SLICEFS_WRITE_STEP_FALLBACK") && err.contains(rule), "{err}");
+
+    let file = dir.path().join("f.toml");
+    std::fs::write(&file, "[write]\nstep_fallback = 0\n").unwrap();
+    let out = slicefs(&["--config", s(&file), "stats", s(&store)], &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.starts_with("slicefs error: ") && err.contains("write.step_fallback") && err.contains(rule), "{err}");
+
+    let out = slicefs(&["--json", "--config", s(&file), "stats", s(&store)], &[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let v: serde_json::Value = serde_json::from_str(err.trim_end()).unwrap_or_else(|e| panic!("{err:?} is not JSON: {e}"));
+    let text = v["error"].as_str().unwrap();
+    assert!(text.contains("write.step_fallback") && text.contains(rule), "{v}");
+    assert!(!store.exists(), "a refused command made no store");
+
+    let (store, off) = store_and_file(&dir, "[write]\nstep_fallback = \"off\"\n");
+    let out = slicefs(&["--json", "--config", &off, "stats", &store], &[]);
+    ok(&out);
+}
+
 #[test]
 fn a_missing_file_exits_1_and_names_it() {
     let dir = TempDir::new().unwrap();

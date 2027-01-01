@@ -1,0 +1,71 @@
+# 72-02 Task 1: red run of the new tests against the stub (the App ignores write.step_fallback and AppBuilder::step_policy and builds the default policy; recovery_fs does not set the policy of its settings; check_step_fallback accepts 0).
+
+# run: cargo test -p slicefs --lib -- the_step_fallback_ recovery_settings_take_the_step_policy the_recovery_file_system_gets_the_step_policy
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.60s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 6 tests
+test config::tests::the_step_fallback_shows_as_off_or_the_number ... ok
+test step_policy::tests::policy_of_maps_the_data_of_the_key_to_the_policy ... ok
+test config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept ... FAILED
+test mount::tests::recovery_settings_take_the_step_policy_of_the_app ... FAILED
+test mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings ... FAILED
+01a2c445-f6ac-727e-a52f-d3b404964ce4
+test mount::tests::the_step_fallback_of_the_config_reaches_the_file_system ... FAILED
+failures:
+---- config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept stdout ----
+thread 'config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept' (140970371) panicked at crates/slicefs/src/config.rs:415:63:
+called `Result::unwrap_err()` on an `Ok` value: After(0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- mount::tests::recovery_settings_take_the_step_policy_of_the_app stdout ----
+thread 'mount::tests::recovery_settings_take_the_step_policy_of_the_app' (140970373) panicked at crates/slicefs/src/mount.rs:3237:9:
+assertion `left == right` failed
+  left: Locked
+ right: Unlocked
+---- mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings stdout ----
+thread 'mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings' (140970374) panicked at crates/slicefs/src/mount.rs:3271:9:
+assertion `left == right` failed: Off: EIO at 16 drops
+  left: (Ok(16384), 1, 0)
+ right: (Err(5), 0, 1)
+---- mount::tests::the_step_fallback_of_the_config_reaches_the_file_system stdout ----
+01a2c445-f354-7270-826a-48b690b5d726 base
+Compression of new data: zstd default level (the engine has no setting for none).
+[00:07:29.618][FUSE] destroy: ENTRY
+[00:07:29.856][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:07:29.856][FUSE] destroy: pools: compress hits=17 misses=1 returns=18 dropped=0 held=1 decompress hits=19 misses=1 returns=20 dropped=0 held=1 buffers hits=50 misses=2 returns=52 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:07:29.856][FUSE] destroy: EXIT — commit_ok=true
+thread 'mount::tests::the_step_fallback_of_the_config_reaches_the_file_system' (140970375) panicked at crates/slicefs/src/mount.rs:3197:9:
+assertion `left == right` failed: off: EIO at 16 drops
+  left: (Ok(16384), 3, 1, 0)
+ right: (Err(5), 16, 0, 1)
+failures:
+    config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept
+    mount::tests::recovery_settings_take_the_step_policy_of_the_app
+    mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings
+    mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+test result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 867 filtered out; finished in 4.01s
+error: test failed, to rerun pass `-p slicefs --lib`
+# exit: 101 (the stub run: 4 of 6 tests FAILED)
+
+# break: policy_of(Off) gives After(3)
+# run: cargo test -p slicefs --lib -- --exact step_policy::tests::policy_of_maps_the_data_of_the_key_to_the_policy
+# exit: 101
+running 1 test
+test step_policy::tests::policy_of_maps_the_data_of_the_key_to_the_policy ... FAILED
+thread 'step_policy::tests::policy_of_maps_the_data_of_the_key_to_the_policy' (141020796) panicked at crates/slicefs/src/step_policy.rs:125:9:
+assertion `left == right` failed
+  left: Locked
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+# restored, tree under crates/ clean: True
+
+# break: Display of Off gives 0
+# run: cargo test -p slicefs --lib -- --exact config::tests::the_step_fallback_shows_as_off_or_the_number
+# exit: 101
+running 1 test
+test config::tests::the_step_fallback_shows_as_off_or_the_number ... FAILED
+thread 'config::tests::the_step_fallback_shows_as_off_or_the_number' (141026013) panicked at crates/slicefs/src/config.rs:435:9:
+assertion `left == right` failed
+  left: "0"
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+# restored, tree under crates/ clean: True

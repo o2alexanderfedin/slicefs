@@ -16,8 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///   (see `HandBack`).
 /// - `step_wait`: a wait for the step of another request saw no progress
 ///   of the store or of the step for `stall_limit`.
-/// - `step_tries`: `STEP_TRIES` steps in a row were dropped (the hard-cap
-///   site does not fail the write).
+/// - `step_tries`: counted only with `write.step_fallback = off`: `STEP_TRIES`
+///   (16) dropped steps in a row at one of the four sites (the in-order and
+///   cap steps of a write, the drain of lined-up pending writes, the size
+///   change). The hard-cap site after the apply does not fail the write. With
+///   the fallback on, no site gives up, so this counter stays at 0.
 /// - `request_deadline`: a wait or a busy retry ended because the request
 ///   deadline passed.
 /// - `gate_deadline`: the commit-gate wait of a request ended at its deadline.
@@ -30,6 +33,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// When one condition tests both the deadline and the limit, the deadline
 /// wins. A shutdown exit counts nothing.
+///
+/// The last two fields are not busy sources. They count the steps of the
+/// pessimistic step fallback (#655), and an exit of a call does not count
+/// them:
+///
+/// - `steps_dropped`: an unlocked write step was dropped (the state it checked
+///   changed while its I/O ran), at each of the four sites that count drops in
+///   a row, in both modes (`off` and the fallback). A step of the rules that
+///   have no count of drops (the over-limit step and the budget step after the
+///   apply) counts nothing.
+/// - `step_fallbacks`: a locked fallback step ran, after the policy asked for
+///   it (one per locked step, also for a read-only step such as the content
+///   check).
 #[derive(Debug, Default)]
 pub struct BusyCounters {
     pub slot_wait: AtomicU64,
@@ -39,6 +55,8 @@ pub struct BusyCounters {
     pub gate_deadline: AtomicU64,
     pub parked_queue_space: AtomicU64,
     pub busy_limit: AtomicU64,
+    pub steps_dropped: AtomicU64,
+    pub step_fallbacks: AtomicU64,
 }
 
 /// The values of [`BusyCounters`] at one moment.
@@ -51,6 +69,8 @@ pub struct BusySnapshot {
     pub gate_deadline: u64,
     pub parked_queue_space: u64,
     pub busy_limit: u64,
+    pub steps_dropped: u64,
+    pub step_fallbacks: u64,
 }
 
 impl BusyCounters {
@@ -64,6 +84,8 @@ impl BusyCounters {
             gate_deadline: self.gate_deadline.load(Ordering::Relaxed),
             parked_queue_space: self.parked_queue_space.load(Ordering::Relaxed),
             busy_limit: self.busy_limit.load(Ordering::Relaxed),
+            steps_dropped: self.steps_dropped.load(Ordering::Relaxed),
+            step_fallbacks: self.step_fallbacks.load(Ordering::Relaxed),
         }
     }
 }

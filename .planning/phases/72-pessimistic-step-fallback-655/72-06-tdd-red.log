@@ -1,0 +1,68 @@
+# Red run 1 (Task 1): stub LiveStats::of leaves the two fields 0, no rows; tests written first
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 46.07s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 4 tests
+test stats::tests::an_old_live_object_gives_zero_step_counters ... ok
+test stats::tests::an_old_client_parses_the_new_live_object ... ok
+test stats::tests::the_human_output_has_a_live_section ... FAILED
+01a2c4bc-aa50-7862-83f0-7e7e6a93fead
+01a2c4bc-ac6c-74e7-9b94-1fb97040cf28
+01a2c4bc-ae28-7fc9-9a39-2fbb80d84f6d
+test store_host::tests::a_stats_request_reads_the_step_counters_of_a_fallback_write ... FAILED
+
+failures:
+
+---- stats::tests::the_human_output_has_a_live_section stdout ----
+
+thread 'stats::tests::the_human_output_has_a_live_section' (142181639) panicked at crates/slicefs/src/stats.rs:830:13:
+Steps dropped 8 in SliceFS Store Statistics
+========================
+Logical bytes    : 0 B
+Unique content   : 0 B (each distinct file content once)
+CAS bytes        : 957 B (3 packs)
+File dedup ratio : 0.00x (logical / unique content; whole-file duplicates)
+Overall ratio    : 0.00x (logical / CAS bytes; block dedup and format cost included)
+Content sharing  : 0 unique, 0 shared by 2, 0 shared by 3+
+Mounted          : no
+Store format     : 11
+Chunk profile    : 4/8/32 KiB
+Feature flags    : incompat refs (needs SliceFS v2.5; known here)
+                   incompat engine (needs SliceFS v2.5; known here)
+Access           : read-write
+Live mount counters
+  Slot wait          : 1
+  Step wait          : 2
+  Step tries         : 3
+  Request deadline   : 4
+  Gate deadline      : 5
+  Parked-queue space : 6
+  Busy limit         : 7
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- store_host::tests::a_stats_request_reads_the_step_counters_of_a_fallback_write stdout ----
+01a2c4bc-a4ca-73c8-9338-6b36945a9352 base
+Compression of new data: zstd default level (the engine has no setting for none).
+
+thread 'store_host::tests::a_stats_request_reads_the_step_counters_of_a_fallback_write' (142181640) panicked at crates/slicefs/src/store_host.rs:1190:47:
+assertion `left == right` failed: the host answers with both step counters
+  left: LiveStats { busy_sources: BusySources { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }, steps_dropped: 0, step_fallbacks: 0 }
+ right: LiveStats { busy_sources: BusySources { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }, steps_dropped: 3, step_fallbacks: 1 }
+
+
+failures:
+    stats::tests::the_human_output_has_a_live_section
+    store_host::tests::a_stats_request_reads_the_step_counters_of_a_fallback_write
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 874 filtered out; finished in 6.01s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+
+# break: Task 2, steps_line_shows_the_step_counters against the old steps_line (no counters)
+test steps_line_shows_the_step_counters ... FAILED
+thread 'steps_line_shows_the_step_counters' (142216795) panicked at crates/slicefs-cli/tests/step_fallback.rs:1248:5:
+the counters are the last fields: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.64s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
