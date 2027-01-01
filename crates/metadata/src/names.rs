@@ -768,9 +768,6 @@ pub struct RefMap {
     on_wait: Option<OnWait>,
 }
 
-/// Names per page of a listing.
-const PAGE: usize = 256;
-
 /// The kind of the ref that has the engine `name` in the space of branches
 /// (`branch`) or of tags, or `None` for a name that is not a ref (`sys/`).
 fn kind_of(branch: bool, name: &str) -> Option<RefKind> {
@@ -807,22 +804,16 @@ impl RefMap {
     }
 
     fn each_name(&self, branch: bool, prefix: &str, f: &mut dyn FnMut(&str) -> Result<(), RefError>) -> Result<(), RefError> {
-        let mut after: Option<String> = None;
-        loop {
-            let page = if branch {
-                self.store.list_branches(prefix, after.as_deref(), PAGE)
-            } else {
-                self.store.list_tags(prefix, after.as_deref(), PAGE)
-            }
-            .map_err(|e| RefError::Failed(e.to_string()))?;
-            for name in &page {
-                f(name)?;
-            }
-            if page.len() < PAGE {
-                return Ok(());
-            }
-            after = page.last().cloned();
+        let names = if branch {
+            self.store.all_branches(prefix)
+        } else {
+            self.store.all_tags(prefix)
         }
+        .map_err(|e| RefError::Failed(e.to_string()))?;
+        for name in &names {
+            f(name)?;
+        }
+        Ok(())
     }
 
     /// The ref with the engine name `name`, from the space of branches or of

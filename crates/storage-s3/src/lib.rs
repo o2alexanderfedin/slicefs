@@ -111,6 +111,9 @@ pub struct S3Store {
     nonce: [u8; 16],
     marks: AtomicU64,
     windows: windows::Windows,
+    // Limit added multipart concurrency to one upload on this handle.
+    multipart_parallel: std::sync::Mutex<()>,
+    multipart_workers: usize,
 }
 
 /// HTTP and TLS: one client for the store and for the login chain, and if it
@@ -407,6 +410,8 @@ impl S3Store {
             nonce,
             marks: AtomicU64::new(0),
             windows: windows::Windows::default(),
+            multipart_parallel: std::sync::Mutex::new(()),
+            multipart_workers: shared::multipart_workers(),
         })
     }
 
