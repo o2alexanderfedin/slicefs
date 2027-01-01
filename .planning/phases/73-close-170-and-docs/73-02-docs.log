@@ -25,3 +25,40 @@ crates/slicefs/src/filesystem.rs:360:        assert_eq!(locked_step_done(Err(lib
 (the three hits: filesystem.rs:360 is a unit test of the locked step; signals.rs:299 and :304 are the errno-save test of the signal handler. No production path returns these errnos. raw_os_error is read only in unmount.rs for ESRCH.)
 $ grep -c -- "--device-write-bps" docs/user/limits.md
 0
+
+## Task 3: Known issues bullets #170 and #734
+
+af:plain step: the two bullets use the words of the old text, with two new sentences in the same style (the link sentence of #170 and the short text of #734). The new sentences followed the same writing-plainly rules as the section.
+
+same-facts of the old bullets against the new bullets fails on purpose (exit 1, 9 lines). Each line is a fact that moved to the section "Waits under load". Nothing was lost:
+
+| same-facts line | where the fact is now |
+|---|---|
+| span lost: ENOTCONN | section: the error table (row ENOTCONN) and way out 7 (the pool watchdog) |
+| span lost: Tuning::pack_bytes | section: paragraph of the slow-link floor |
+| span lost: slicefs seed | section: paragraph of the slow-link floor (a seed stops with the busy error of the store) |
+| number 32 (3 to 0), 4 (1 to 0), 64 (1 to 0), 550 (1 to 0) | section: pack of 32 MiB, 4 times the largest chunk, 64 MiB, about 550 KiB/s |
+| number 60 (3 to 1) | section: the default 60 s and the 60 s of the floor |
+| number 10 (2 to 1) | the release that stops its wait after 10 s is now in the first-try sentence of the #170 bullet (a write, a flush, an fsync or a release); the other 10 is the hand-back |
+
+Facts removed from a bullet and their new place:
+
+- #170: "a write, a flush and an fsync wait and try again while the store makes progress; they fail with EIO when no pack upload ends for mount.stall_limit": section, first paragraph and the error table.
+- #170: "On a disk that stops, the daemon can stop. The mount then gives ENOTCONN.": section, way out 7.
+- #734: pack sizes, the floor, the failure with EIO and the busy error of a seed, the other waits that end at the limit: section, paragraph of the slow-link floor.
+- #734: "A release stops its wait after 10 s, as a write does, and SliceFS tries it again later": #170 bullet (first try of a release) and the text of the same bullet on the release.
+
+Kept in the bullets: the 10 s hand-back, the park and its 8 MiB limit, the order of writes to one file, the stop rule, the release that does not fail, the replay and the commit that wait (exit 75), the unmount that keeps the write log, the note on #846.
+
+```text
+$ docs-check pages docs/user/*.md README.md / inbound docs/user/limits.md / index
+pages: ok
+inbound: ok
+index: ok
+```
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/limits.md | new section + changed Known issues | yes | ok |
