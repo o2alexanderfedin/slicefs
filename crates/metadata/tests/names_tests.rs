@@ -15,9 +15,57 @@ use tempfile::TempDir;
 
 const NODE: [u8; 16] = [7; 16];
 
+/// The sync of every store and journal of these tests: none (see [`Guard`]).
+/// Every opener of a test folder uses it: a handle of another sync replaces
+/// the shared handle of the folder.
+const SYNC: storage::FileSync = storage::FileSync::Skip;
+
+/// The real-time bound of one test (see [`Guard`]).
+const DOG: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The guard of one test: a real-time watchdog, and the check that the test
+/// made no disk sync (#907, #908).
+///
+/// The watchdog aborts the process when the guard is not dropped after
+/// `limit`, so a hang fails CI and does not block it.
+///
+/// At its drop (the end of the test, after the drop of the stores) the guard
+/// checks that the thread of the test made no disk sync. The stores are in
+/// temporary folders and no test crashes the system, so they use
+/// `FileSync::Skip` ([`SYNC`]). With full syncs the real time of a test
+/// follows the disk of the host: under disk load all tests of a file slow
+/// down at the same time (#907, as #463 and #728). The counter is per
+/// thread: work on another thread (a collector round) checks its own count.
+struct Guard {
+    _dog: std::sync::mpsc::Sender<()>,
+    syncs: u64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let made = storage::syncs_on_this_thread() - self.syncs;
+        if !std::thread::panicking() {
+            assert_eq!(made, 0, "the test made {made} disk syncs on its thread: its real time follows the disk (#907)");
+        }
+    }
+}
+
+fn watchdog(name: &'static str, limit: std::time::Duration) -> Guard {
+    let syncs = storage::syncs_on_this_thread();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: watchdog: the real-time bound of a test that hangs
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    Guard { _dog: tx, syncs }
+}
+
 fn map(dir: &Path) -> RefMap {
     let opts = metadata::refs::options();
-    let store = ChunkStore::prepare(chunk_store::engine::dir_store(dir).unwrap(), &opts).unwrap();
+    let store = ChunkStore::prepare(chunk_store::engine::dir_store_with(dir, SYNC).unwrap(), &opts).unwrap();
     RefMap::new(store, opts, dir.to_path_buf(), NODE, None)
 }
 
@@ -30,7 +78,7 @@ fn fresh(n: u8) -> Fresh {
 fn source(dir: &Path, name: &str, files: &[&str]) -> Props {
     let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [9; 10]), RefKind::Branch, 1_700_000_000);
     props.name = Some(name.to_owned());
-    let (io, log) = StoreIo::open_on(dir, name).unwrap();
+    let (io, log) = StoreIo::open_on_with(dir, name, SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(io)));
     meta.attach_refs(RefsInit { node_id: NODE, head: None, note: props.encode().unwrap() });
@@ -61,6 +109,7 @@ fn files_of(refs: &RefMap, info: &metadata::names::RefInfo) -> Vec<String> {
 
 #[test]
 fn refs_live_in_engine_names() {
+    let _dog = watchdog("refs_live_in_engine_names", DOG);
     let dir = TempDir::new().unwrap();
     let refs = map(dir.path());
     let named = refs.create_branch(Some("feature"), BTreeMap::new(), None, fresh(1)).unwrap();
@@ -98,6 +147,7 @@ fn refs_live_in_engine_names() {
 
 #[test]
 fn a_selector_finds_a_ref_by_name_or_by_id_prefix() {
+    let _dog = watchdog("a_selector_finds_a_ref_by_name_or_by_id_prefix", DOG);
     let dir = TempDir::new().unwrap();
     let refs = map(dir.path());
     let a = refs.create_branch(Some("alpha"), BTreeMap::new(), None, fresh(1)).unwrap();
@@ -111,11 +161,12 @@ fn a_selector_finds_a_ref_by_name_or_by_id_prefix() {
 
 #[test]
 fn a_branch_that_a_writer_holds_cannot_be_deleted() {
+    let _dog = watchdog("a_branch_that_a_writer_holds_cannot_be_deleted", DOG);
     let dir = TempDir::new().unwrap();
     let refs = map(dir.path());
     let made = refs.create_branch(Some("held"), BTreeMap::new(), None, fresh(1)).unwrap();
     // A writer of the branch, as a mount holds it.
-    let (_io, _log) = StoreIo::open_on(dir.path(), "held").unwrap();
+    let (_io, _log) = StoreIo::open_on_with(dir.path(), "held", SYNC).unwrap();
     assert!(refs.is_leased(&made).unwrap());
     let e = refs.delete(&made).unwrap_err();
     assert!(matches!(e, RefError::Busy(_)), "{e}");
@@ -126,6 +177,7 @@ fn a_branch_that_a_writer_holds_cannot_be_deleted() {
 /// lease.
 #[test]
 fn a_lease_record_that_does_not_read_is_an_error() {
+    let _dog = watchdog("a_lease_record_that_does_not_read_is_an_error", DOG);
     let dir = TempDir::new().unwrap();
     let refs = map(dir.path());
     assert!(!refs.branch_leased("nothing").unwrap(), "no record: no lease");
@@ -136,6 +188,7 @@ fn a_lease_record_that_does_not_read_is_an_error() {
 
 #[test]
 fn clone_reads_back_whole() {
+    let _dog = watchdog("clone_reads_back_whole", DOG);
     let dir = TempDir::new().unwrap();
     let props = source(dir.path(), "src", &["a", "b", "c"]);
     let refs = map(dir.path());
@@ -159,6 +212,7 @@ fn clone_reads_back_whole() {
 
 #[test]
 fn a_pin_of_an_older_commit_of_another_branch_reads_back_whole() {
+    let _dog = watchdog("a_pin_of_an_older_commit_of_another_branch_reads_back_whole", DOG);
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a", "b", "c"]);
     let refs = map(dir.path());
@@ -202,6 +256,7 @@ fn a_pin_of_an_older_commit_of_another_branch_reads_back_whole() {
 
 #[test]
 fn a_log_ends_at_the_first_commit_and_a_damaged_note_does_not_stop_the_list() {
+    let _dog = watchdog("a_log_ends_at_the_first_commit_and_a_damaged_note_does_not_stop_the_list", DOG);
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a"]);
     let refs = map(dir.path());
@@ -214,7 +269,7 @@ fn a_log_ends_at_the_first_commit_and_a_damaged_note_does_not_stop_the_list() {
     .unwrap();
     assert_eq!(n, 1);
     // A branch whose note does not read: listed, and marked.
-    let (io, log) = StoreIo::open_on(dir.path(), "odd").unwrap();
+    let (io, log) = StoreIo::open_on_with(dir.path(), "odd", SYNC).unwrap();
     let cs = Arc::clone(io.store());
     let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(io)));
     meta.attach_refs(RefsInit { node_id: NODE, head: None, note: vec![1, 2, 3] });
@@ -236,6 +291,7 @@ fn a_log_ends_at_the_first_commit_and_a_damaged_note_does_not_stop_the_list() {
 /// no journal to replay.
 #[test]
 fn a_ref_change_is_durable_at_the_name_swap() {
+    let _dog = watchdog("a_ref_change_is_durable_at_the_name_swap", DOG);
     let dir = TempDir::new().unwrap();
     let writer = map(dir.path());
     let reader = map(dir.path());
@@ -259,6 +315,7 @@ fn a_ref_change_is_durable_at_the_name_swap() {
 /// are, on the packs of a holder branch; a name that is there is not changed.
 #[test]
 fn a_copier_makes_a_ref_once_and_reports_a_name_that_differs() {
+    let _dog = watchdog("a_copier_makes_a_ref_once_and_reports_a_name_that_differs", DOG);
     let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let from = map(a.path());
     let user = BTreeMap::from([("owner".to_owned(), "ann".to_owned())]);
@@ -348,6 +405,7 @@ impl storage::SharedPacks for HeldRemove {
 /// after the round.
 #[test]
 fn a_pin_of_an_older_commit_never_names_what_a_round_deletes() {
+    let _dog = watchdog("a_pin_of_an_older_commit_never_names_what_a_round_deletes", DOG);
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a", "b", "c"]);
     let refs = map(dir.path());
@@ -365,17 +423,24 @@ fn a_pin_of_an_older_commit_never_names_what_a_round_deletes() {
     // A collector round that stops right before its delete.
     let (removing_tx, removing) = std::sync::mpsc::channel();
     let (go, go_rx) = std::sync::mpsc::channel();
-    let shared = storage::SharedDir::shared(dir.path()).unwrap();
+    let shared = storage::SharedDir::shared_with(dir.path(), SYNC).unwrap();
     let held = Arc::new(HeldRemove { inner: Arc::clone(&shared), removing: Mutex::new(removing_tx), go: Mutex::new(go_rx) });
     let opts = metadata::refs::options();
     let es = ChunkStore::prepare(storage_engine::Store::new(held, shared, dir.path().join("local").join("gc-scratch")), &opts).unwrap();
-    let round = std::thread::spawn(move || storage_engine::collect(&es, &metadata::refs::SliceRefs, &storage_engine::CollectOptions::default()));
+    // The round runs on its own thread: it returns the disk syncs of that
+    // thread, which the guard of the test does not see.
+    let round = std::thread::spawn(move || {
+        let done = storage_engine::collect(&es, &metadata::refs::SliceRefs, &storage_engine::CollectOptions::default());
+        (done, storage::syncs_on_this_thread())
+    });
     removing.recv_timeout(LIMIT).expect("the round dooms the packs of the old commit");
 
     let pin = refs.pin(old, &src, Some("old"), None, fresh(1));
     let tag = refs.tag(Some("old-tag"), old, &src, fresh(2));
     go.send(()).unwrap();
-    let done = round.join().unwrap().unwrap();
+    let (done, syncs) = round.join().unwrap();
+    let done = done.unwrap();
+    assert_eq!(syncs, 0, "the round made {syncs} disk syncs on its thread: its real time follows the disk (#907)");
     assert!(done.packs >= 1, "the round deleted packs: {done:?}");
     for made in [pin, tag] {
         match made {
@@ -461,10 +526,11 @@ impl storage::Values for Timed {
 /// loop of a mount does (`Tuning::renew_every`), not after the full `renew`.
 #[test]
 fn a_long_pin_walk_renews_the_lease_in_the_watch() {
+    let _dog = watchdog("a_long_pin_walk_renews_the_lease_in_the_watch", DOG);
     let dir = TempDir::new().unwrap();
     source(dir.path(), "src", &["a", "b", "c"]);
     let clock = Arc::new(storage_engine::conformance::VirtualClock::default());
-    let shared = storage::SharedDir::shared(dir.path()).unwrap();
+    let shared = storage::SharedDir::shared_with(dir.path(), SYNC).unwrap();
     let mut tuning = storage_engine::Tuning::default();
     let step = tuning.renew.mul_f64(0.6);
     let timed = Arc::new(Timed {
