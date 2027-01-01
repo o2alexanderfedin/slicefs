@@ -503,10 +503,10 @@ Plans:
   2. `docs/user/limits.md`, written through af:plain, says: a wait lasts while the store makes progress; what can still fail and with which errno; that no errno means "busy"; the floor for a slow link (one whole pack within the stall limit); and the ways out of a stuck store (the stop signal, `umount -f`, the FUSE connection abort, and the pool watchdog that ends the daemon with `ENOTCONN`). The docs checks pass (DOC-02).
   3. No comment cites the removed `STORE_WAIT`, and a test fails if the write path maps the busy mark to EIO (DOC-03).
   4. No wait on the write path ends in EIO or `Busy` by a fixed time while the store makes progress: a list of each wait of the write path shows that it goes through `Stall`. This is the closing check of "the only time rule" of STALL-01, which Phase 68 builds and Phases 69-72 apply.
-**Plans**: 2/6 plans executed
+**Plans**: 3/6 plans executed
 - [x] 73-01-PLAN.md
 - [x] 73-02-PLAN.md
-- [ ] 73-03-PLAN.md
+- [x] 73-03-PLAN.md
 - [ ] 73-04-PLAN.md
 - [ ] 73-05-PLAN.md
 - [ ] 73-06-PLAN.md

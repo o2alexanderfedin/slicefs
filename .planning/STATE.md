@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 72
 current_phase_name: "Pessimistic step fallback (#655)"
 status: executing
-stopped_at: Completed 73-02-PLAN.md
-last_updated: "2027-01-01T12:04:58.930Z"
+stopped_at: Completed 73-03-PLAN.md
+last_updated: "2027-01-01T12:51:51.442Z"
 last_activity: 2027-01-01
 last_activity_desc: "Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)"
-state_head: 64a7d4e9c527a794abedfd72032e9ba0c85ab8f3
+state_head: 11b3838cb63fc827c4268d2d783318f487baad3a
 progress:
   total_phases: 7
   completed_phases: 5
   total_plans: 55
-  completed_plans: 51
+  completed_plans: 52
   percent: 71
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 ## Current Position
 
 Phase: 73 (Close #170 and docs) — EXECUTING (Phase 72 done, merged as #911)
-Plan: 2 of 6 complete (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md)
-Status: branch gsd/phase-73-close-170-docs; 73-01 done (68223e95, d8c0065d, 599a4db5, de40ca34); 73-02 done (3f8b128d, d4e172b7, cc833723, 64a7d4e9); no PR, #170 stays open
-Last activity: 2027-01-01 — 73-02 complete, no finding in the waits list; open owner questions: the by-hand names HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL, and the SC4 wording for W12 SLOT_YIELD
+Plan: 3 of 6 complete (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change)
+Status: branch gsd/phase-73-close-170-docs; 73-01 done (68223e95, d8c0065d, 599a4db5, de40ca34); 73-02 done (3f8b128d, d4e172b7, cc833723, 64a7d4e9); 73-03 done (4bad2970, 11b3838c); no PR, #170 stays open
+Last activity: 2027-01-01 — 73-03 complete (8 mutants red, M69 equivalent, M66 has no unit test); 73-02: no finding in the waits list; open owner questions: the by-hand names HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL, and the SC4 wording for W12 SLOT_YIELD
 
 
 ## Performance Metrics
@@ -168,6 +168,7 @@ Last activity: 2027-01-01 — 73-02 complete, no finding in the waits list; open
 | Phase 72 P09 | about 9 h | 10 tasks | 13 files |
 | Phase 72 P10 | about 6 h | 6 tasks | 10 files |
 | Phase 73 P02 | 90min | 3 tasks | 4 files |
+| Phase 73 P03 | 75min | 3 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -380,6 +381,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 72]: 72-10: a stop ends the slot wait of a locked fallback step (storage_engine::StopEnds scope, entered only by Tries::fell_back; no slot_wait, no give-up mark); StepFallback and StepDecision are #[non_exhaustive]; meta_read_err marks MetaError::Busy
 - [Phase 73]: 73-01: run.sh harness knobs HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL (by hand, reversible; owner OK wanted); argv self-check harness-knobs-selftest.sh
 - [Phase 73]: 73-02: the page says a full disk gives EIO (no ENOSPC); busy rows link to README stats; SLOT_YIELD and THROTTLE_WAIT are named exceptions in 73-WAITS.md, open owner question on SC4 wording
+- [Phase 73]: 73-03: no new test; every busy-mark consumer has an existing test red under its mutant; M67 named tests survived but wider tests are red; M69 equivalent; M66 has no unit test (level gap)
 
 ### Pending Todos
 
@@ -474,8 +476,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-01T12:04:57.476Z
-Stopped at: Completed 73-02-PLAN.md
+Last session: 2027-01-01T12:51:49.912Z
+Stopped at: Completed 73-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

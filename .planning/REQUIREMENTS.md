@@ -56,7 +56,7 @@
   - No errno means "busy".
   - The floor for a slow link: one whole pack within the stall limit.
   - The ways out of a stuck store: the stop signal, `umount -f`, the FUSE connection abort, and the pool watchdog, which ends the daemon with `ENOTCONN`.
-- [ ] **DOC-03**: Comments that cite the removed `STORE_WAIT` are fixed. A test checks that the write path never maps the busy mark to EIO.
+- [x] **DOC-03**: Comments that cite the removed `STORE_WAIT` are fixed. A test checks that the write path never maps the busy mark to EIO.
 
 ## Future Requirements
 
@@ -113,7 +113,7 @@
 | STEP-03 | Phase 72 | Complete |
 | DOC-01 | Phase 73 | Pending |
 | DOC-02 | Phase 73 | Complete |
-| DOC-03 | Phase 73 | Pending |
+| DOC-03 | Phase 73 | Complete |
 | COND-01 (conditional) | Phase 73 | Conditional, not counted |
 
 **Coverage:**
