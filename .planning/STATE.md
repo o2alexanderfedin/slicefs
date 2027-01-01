@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 72
 current_phase_name: "Pessimistic step fallback (#655)"
 status: executing
-stopped_at: Completed 73-04-PLAN.md
-last_updated: "2027-01-01T14:03:10.069Z"
+stopped_at: Completed 73-05-PLAN.md
+last_updated: "2027-01-01T14:21:04.248Z"
 last_activity: 2027-01-01
 last_activity_desc: "Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)"
-state_head: a6793fc520ed54c849591cf96f5f771f1f3bcf4d
+state_head: 6277085ecb2949e6b5b0498daac175801e8b2d16
 progress:
   total_phases: 7
   completed_phases: 5
   total_plans: 55
-  completed_plans: 53
+  completed_plans: 54
   percent: 71
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 ## Current Position
 
 Phase: 73 (Close #170 and docs) — EXECUTING (Phase 72 done, merged as #911)
-Plan: 4 of 6 complete (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
-Status: branch gsd/phase-73-close-170-docs; 73-01 done (68223e95, d8c0065d, 599a4db5, de40ca34); 73-02 done (3f8b128d, d4e172b7, cc833723, 64a7d4e9); 73-03 done (4bad2970, 11b3838c); 73-04 done (b1965c22, a6793fc5), H = 02543a3b; no PR, #170 stays open
-Last activity: 2027-01-01 — 73-04 complete (28 local gates pass, run.sh all exit 0, coverage 95.61 floor ok on H, no flake); 73-03: 8 mutants red, M69 equivalent, M66 has no unit test; 73-02: no finding in the waits list; open owner questions: the by-hand names HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL, and the SC4 wording for W12 SLOT_YIELD
+Plan: 5 of 6 complete (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
+Status: branch gsd/phase-73-close-170-docs; 73-01 done (68223e95, d8c0065d, 599a4db5, de40ca34); 73-02 done (3f8b128d, d4e172b7, cc833723, 64a7d4e9); 73-03 done (4bad2970, 11b3838c); 73-04 done (b1965c22, a6793fc5), H = 02543a3b; 73-05 done (e1a07ac2, d7f2da8f, 6277085e): FAST=PASS, SLOW=NOT-RUN (probe fail), COND-01 owner decision, COMMENT=not-allowed; no PR, #170 stays open
+Last activity: 2027-01-01 — 73-05 complete (fast S7 run passes; dd probe control 41.1 MB/s < 2 x 34.2, so the slow run did not run; blocker for the owner); 73-04 complete (28 local gates pass, run.sh all exit 0, coverage 95.61 floor ok on H, no flake); 73-03: 8 mutants red, M69 equivalent, M66 has no unit test; 73-02: no finding in the waits list; open owner questions: the by-hand names HARNESS_WRITE_BPS, HARNESS_THROTTLE_DEV, HARNESS_TMPDIR_VOL, and the SC4 wording for W12 SLOT_YIELD
 
 
 ## Performance Metrics
@@ -170,6 +170,7 @@ Last activity: 2027-01-01 — 73-04 complete (28 local gates pass, run.sh all ex
 | Phase 73 P02 | 90min | 3 tasks | 4 files |
 | Phase 73 P03 | 75min | 3 tasks | 1 files |
 | Phase 73 P04 | 75min | 2 tasks | 2 files |
+| Phase 73 P05 | 20min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -384,6 +385,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 73]: 73-02: the page says a full disk gives EIO (no ENOSPC); busy rows link to README stats; SLOT_YIELD and THROTTLE_WAIT are named exceptions in 73-WAITS.md, open owner question on SC4 wording
 - [Phase 73]: 73-03: no new test; every busy-mark consumer has an existing test red under its mutant; M67 named tests survived but wider tests are red; M69 equivalent; M66 has no unit test (level gap)
 - [Phase 73]: 73-04: H = 02543a3b (head of 73-03); 28 local gates, run.sh all exit 0, coverage floor 95.00 ok (workspace 95.61); no flake, no fix commit
+- [Phase 73]: 73-05: FAST=PASS on H; the dd probe control was 41.1 MB/s (needs 68.4), so the slow run did not run (SLOW=NOT-RUN); COND-01 is an owner decision; COMMENT=not-allowed, 73-06 must not post on #170
 
 ### Pending Todos
 
@@ -411,6 +413,7 @@ None.
 - v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
 - Phase 57 (57-10): owner decisions open. (1) BOPEN-01: the branch open is flat, `root create` is bounded but not equal at about 100 and 5,000 packs (accept, or first make the hit proof read cheaper, F2). (2) F1: the index does not name packs of a writer with no delta (v2.6.0/v2.7.0 or `store_index` off) after a gc that says "up to date"; rebuild in that case, or keep D7.
 - (resolved) 57-11 coverage gate: #712 fixed by #732; the slot wait of large uploads fixed by e7c9b7b0; the gate passed at 95.53
+- 73-05: no slow-disk evidence: the Docker VM disk under host load gave 41.1 MB/s unthrottled vs 34.2 limited at 40mb (needs 2x). Owner decides: rerun on a quiet host, another method, or accept the fast run. 73-06 must not post the #170 comment
 
 ### Roadmap Evolution
 
@@ -478,8 +481,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-01T14:03:07.851Z
-Stopped at: Completed 73-04-PLAN.md
+Last session: 2027-01-01T14:21:02.465Z
+Stopped at: Completed 73-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
