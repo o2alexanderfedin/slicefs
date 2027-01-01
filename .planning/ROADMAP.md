@@ -298,7 +298,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
 - [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
 - [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
-- [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
+- [x] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store (completed 2027-01-01)
 
 ### Phase 67: Evidence, counters and red tests
 
@@ -503,7 +503,13 @@ Plans:
   2. `docs/user/limits.md`, written through af:plain, says: a wait lasts while the store makes progress; what can still fail and with which errno; that no errno means "busy"; the floor for a slow link (one whole pack within the stall limit); and the ways out of a stuck store (the stop signal, `umount -f`, the FUSE connection abort, and the pool watchdog that ends the daemon with `ENOTCONN`). The docs checks pass (DOC-02).
   3. No comment cites the removed `STORE_WAIT`, and a test fails if the write path maps the busy mark to EIO (DOC-03).
   4. No wait on the write path ends in EIO or `Busy` by a fixed time while the store makes progress: a list of each wait of the write path shows that it goes through `Stall`. This is the closing check of "the only time rule" of STALL-01, which Phase 68 builds and Phases 69-72 apply.
-**Plans**: TBD
+**Plans**: 6/6 plans executed
+- [x] 73-01-PLAN.md — dead S7 store wait variable removed, `RIG_HAND_BACK`, opt-in throttle knobs of `run.sh harness`
+- [x] 73-02-PLAN.md — the waits list `73-WAITS.md` and the section Waits under load in `limits.md`
+- [x] 73-03-PLAN.md — mutation proof of the busy-mark consumers
+- [x] 73-04-PLAN.md — gates on the final code head H
+- [x] 73-05-PLAN.md — S7 runs (fast and 40 MiB/s disk) on H, COND-01 not needed
+- [x] 73-06-PLAN.md — the #170 comment, phase summary and records
 
 ## Progress
 
@@ -520,4 +526,4 @@ Plans:
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (release v2.8.0, through v2.9) | 2026-12-22 |
 | v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | Complete (release v2.8.0; Phase 66 in the next release) | 2026-12-23 |
-| v2.10 Writes do not fail under load | 67-73 | 0 | In progress | - |
+| v2.10 Writes do not fail under load | 67-73 | 55 | In progress (Phase 73 executed, not merged) | - |

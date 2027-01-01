@@ -2,7 +2,7 @@
 //!
 //! The file system core runs on an engine store with the in-memory pack
 //! storage (`MemShared`) and small packs, on a `ManualClock`. Each thread
-//! that puts in a test has a short hand-back (`STORE_WAIT`): a `HandBack`
+//! that puts in a test has a short hand-back (`RIG_HAND_BACK`): a `HandBack`
 //! scope on the thread, or a park with that `slot_yield`. The pack writes of the disk are held (a slow disk); the
 //! progress of the store is the end of a real pack upload: the test ends the
 //! hold, an upload ends, and `Store.progress` goes up. Each test was red on
@@ -32,7 +32,7 @@ const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
 /// The short hand-back of each thread that puts in these tests: a put that
 /// waits for a free upload slot gives a busy error after it.
-const STORE_WAIT: Duration = Duration::from_millis(150);
+const RIG_HAND_BACK: Duration = Duration::from_millis(150);
 /// The bytes of a pack. Small, so a few MiB of writes fill the packs.
 const PACK: usize = 4 * MIB;
 /// Pieces of one MiB, more than the open pack can take: the writes meet it.
@@ -152,7 +152,7 @@ fn create(fs: &SliceFsFilesystem, name: &str, flags: i32) -> (u64, u64) {
 /// One write request as the FUSE job does it: the throttle with no lock, then
 /// the attempts, each one under the commit gate.
 fn request_write(fs: &SliceFsFilesystem, fh: u64, offset: u64, data: &[u8], flags: i32) -> WriteResult {
-    let _hand_back = HandBack::enter(Some(STORE_WAIT));
+    let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
     let admit = fs.throttle_write();
     h::handle_write_retrying(fs, || {
         let _op = fs.gate_shared();
@@ -190,7 +190,7 @@ impl Disk {
                 let (r, stop) = (Arc::clone(rig), Arc::clone(&stop));
                 thread::spawn(move || {
                     // A put that finds no free slot gives up quickly.
-                    let _hand_back = HandBack::enter(Some(STORE_WAIT));
+                    let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
                     let mut n = 0;
                     while !stop.load(Ordering::SeqCst) {
                         // An error is a busy store: the loop looks at `stop` and goes on.
@@ -267,10 +267,10 @@ fn finish(rig: &Rig, (done, h): Script) {
 
 /// Fill the open pack with small objects while both upload slots wait: the
 /// put that fills it finds no free slot and gives a busy error after
-/// `STORE_WAIT`, its hand-back (on the clock). Then the next put of the writer also needs a
+/// `RIG_HAND_BACK`, its hand-back (on the clock). Then the next put of the writer also needs a
 /// slot: the store stays busy for it.
 fn fill_open_pack(r: &Rig, seed: u64) {
-    let _hand_back = HandBack::enter(Some(STORE_WAIT));
+    let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for i in 0u64.. {
         let obj: Vec<u8> = (0..4096)
@@ -475,7 +475,7 @@ fn write_until_parked(r: &Rig, park: &RetryPark, fh: u64, tx: &mpsc::Sender<(usi
 fn a_parked_write_waits_while_real_uploads_end() {
     let _dog = watchdog();
     let r = rig();
-    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &r.fs).unwrap().with_slot_yield(Some(STORE_WAIT));
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &r.fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
     let (ino, fh) = create(&r.fs, "parked", 0);
     let (tx, rx) = mpsc::channel();
     let disk = Disk::hold(&r, 2);

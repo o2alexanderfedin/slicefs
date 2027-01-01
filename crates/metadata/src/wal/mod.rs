@@ -267,10 +267,11 @@ impl std::fmt::Display for WriteWaitTimeout {
 
 impl std::error::Error for WriteWaitTimeout {}
 
-/// True if `e` is a wait for another thread's record write that reached
-/// `WRITE_WAIT` (issue #170). Nothing is lost then, and the log is not
-/// failed: the records stay queued (or held), and the next write-out, fsync
-/// or cut writes them.
+/// True if `e` is the error of a `wait_for` that reached its limit. Only the
+/// tests of the store make it: `wait_for` is `#[cfg(test)]`, and no strategy of
+/// the branch journal has such a wait. Nothing is lost then, and the log is
+/// not failed: the records stay queued (or held), and the next write-out,
+/// fsync or cut writes them.
 pub fn is_write_wait(e: &WalError) -> bool {
     matches!(e, WalError::Io(e) if e.get_ref().is_some_and(|r| r.is::<WriteWaitTimeout>()))
 }

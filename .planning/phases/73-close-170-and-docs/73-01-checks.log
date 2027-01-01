@@ -1,0 +1,104 @@
+# 73-01 checks
+
+HEAD before the plan: ad37b2535d6116469f0cd1687343c298b4fb094a
+
+## Task 1: base argv of `run.sh harness s7_budget_baseline`, knobs unset
+
+The base argv was taken with a PATH-stubbed docker before any edit (63 tokens).
+The argv of the edited run.sh (61 tokens) equals the base argv minus the two adjacent
+tokens `-e`, `S7_STORE_WAIT_MS` (compared token by token).
+
+BASE-ARGV ok
+
+## Task 1: self-check case A
+
+bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs ok cases=1
+
+## Task 1: test runs
+
+cargo +1.101.0 test -p slicefs-cli --features extended-tests --test stress_harness --no-run: exit 0 (S7 code compiles)
+cargo +1.101.0 test -p slicefs-cli --test stress_harness: exit 0, "test result: ok. 15 passed; 0 failed; 0 ignored"
+(the plan expected 14 passed, 6 ignored from the 72-10 record; the count differs, no test was removed by this plan)
+
+## Task 2: comment sweep
+
+grep -rnE 'fixed 10 s|10 s store wait|store wait of 10|waited 10 s' crates --include='*.rs'
+
+| hit | class | note |
+|-----|-------|------|
+| crates/slicefs-cli/tests/upload_slot_waits.rs:5 | history | says what the phase base (030a3894) did |
+| crates/metadata/src/store.rs:2494 | history | the #170 bug as it was, the test comment explains the fix |
+| crates/chunk-store/src/lib.rs:62 | message | doc of the live hand-back exit text |
+| crates/chunk-store/src/lib.rs:345 | message | asserts the live text of a hand-back exit |
+| crates/chunk-store/src/engine.rs:1206 | message | asserts the live text of a hand-back exit |
+
+Counts: history 2, message 3, current-claim 0.
+The two stale comments of the research were fixed in this task (tests/common/mod.rs option example; metadata wal/mod.rs is_write_wait doc).
+Docs hits of a 10 s hand-back (docs/design/request-handling.md:326, docs/user/limits.md:285, docs/research/multithreaded-request-handling.md:380) are outside this sweep; the hand-back of 10 s is live product behavior (SLOT_YIELD), left to 73-04.
+
+## Task 2: test runs
+
+cargo +1.101.0 test -p slicefs-cli --test store_busy_tests: exit 0, "test result: ok. 27 passed; 0 failed; 0 ignored"
+cargo +1.101.0 test -p slicefs-cli --test patient_waits: exit 0, "test result: ok. 3 passed; 0 failed; 0 ignored"
+cargo +1.101.0 check -p metadata --all-targets: exit 0
+grep -rn STORE_WAIT crates docs scripts: 0 hits; grep -rn WRITE_WAIT crates docs scripts: 0 hits; grep -c store_wait tests/common/mod.rs: 0
+
+## RED before the knobs
+
+The new cases B, C and D on the Task 1 run.sh. The committed self-check stops at the
+first failed check (FAIL: B first, exit 1); the lines below are all FAIL lines of a
+copy of it that does not stop at the first one.
+
+SELFTEST harness-knobs FAIL: B: the pair --device-write-bps /dev/vdb:40mb is missing
+SELFTEST harness-knobs FAIL: B: the pair -v s7-selftest-vol:/s7tmp is missing
+SELFTEST harness-knobs FAIL: B: the pair -e TMPDIR=/s7tmp is missing
+SELFTEST harness-knobs FAIL: B: --device-write-bps is not before the image name
+SELFTEST harness-knobs FAIL: B: /dev/vdb:40mb is not before the image name
+SELFTEST harness-knobs FAIL: B: s7-selftest-vol:/s7tmp is not before the image name
+SELFTEST harness-knobs FAIL: B: TMPDIR=/s7tmp is not before the image name
+SELFTEST harness-knobs FAIL: C: the pair -v s7-selftest-vol:/s7tmp is missing
+SELFTEST harness-knobs FAIL: C: the pair -e TMPDIR=/s7tmp is missing
+SELFTEST harness-knobs FAIL: D/bps-shell-char: run.sh exit 0, want 2
+SELFTEST harness-knobs FAIL: D/bps-shell-char: docker run was called
+SELFTEST harness-knobs FAIL: D/bps-without-dev: run.sh exit 0, want 2
+SELFTEST harness-knobs FAIL: D/bps-without-dev: docker run was called
+SELFTEST harness-knobs FAIL: D/dev-not-dev-name: run.sh exit 0, want 2
+SELFTEST harness-knobs FAIL: D/dev-not-dev-name: docker run was called
+SELFTEST harness-knobs FAIL: D/vol-is-a-path: run.sh exit 0, want 2
+SELFTEST harness-knobs FAIL: D/vol-is-a-path: docker run was called
+
+## GREEN after the knobs
+
+bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs ok cases=7
+
+bash -n scripts/docker-linux-test/run.sh: exit 0
+
+Base argv again, knobs unset, after the knobs were added: equal to the base argv minus the
+two tokens -e, S7_STORE_WAIT_MS.
+
+BASE-ARGV ok
+
+## M70: the regex check of HARNESS_WRITE_BPS removed -> harness-knobs-selftest.sh
+
+Edit: delete the line `[[ "$HARNESS_WRITE_BPS" =~ ^[0-9]+[kKmMgG]?[bB]?$ ]] || { ... exit 2; }` of run.sh.
+Command: bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs FAIL: D/bps-shell-char: run.sh exit 0, want 2
+rc=1
+RESULT M70: red
+
+Restored with git checkout -- scripts/docker-linux-test/run.sh; git status --short -- crates scripts is empty.
+
+## M71: the throttle array is filled also when HARNESS_WRITE_BPS is unset -> harness-knobs-selftest.sh
+
+Edit: add `[ ${#THROTTLE[@]} -gt 0 ] || THROTTLE=(--device-write-bps /dev/vda:1mb)` before the volume block of run.sh.
+(A first try, the test of the variable inverted with `-z`, gave `SELFTEST harness-knobs FAIL: A: run.sh exit 1, want 0`
+because of `set -u`; it is red too, but the edit above is the one that matches the intent.)
+Command: bash scripts/docker-linux-test/harness-knobs-selftest.sh
+SELFTEST harness-knobs FAIL: A: --device-write-bps is present
+rc=1
+RESULT M71: red
+
+Restored with git checkout -- scripts/docker-linux-test/run.sh; git status --short -- crates scripts is empty.
+After both restores: SELFTEST harness-knobs ok cases=7

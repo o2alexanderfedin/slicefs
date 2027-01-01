@@ -169,8 +169,8 @@ pub fn new_fs_on(app: &slicefs::App, store: &Path, config: WalConfig) -> SliceFs
     fs
 }
 
-/// `new_fs_with` with chunk store options (for example a short
-/// `store_wait`, which makes a slow background sync a busy store).
+/// `new_fs_with` with chunk store options (for example `read_only`, or a
+/// chunk `profile` of a store that is not the default).
 pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::Options) -> SliceFsFilesystem {
     let (cs, log) = branch_front(store, opts);
     let wal = create_wal(config, log).unwrap();

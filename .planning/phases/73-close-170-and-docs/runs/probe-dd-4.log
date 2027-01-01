@@ -1,0 +1,21 @@
+# ===== device discovery 2027-01-01T14:27:03Z
+mountinfo: 1116 1091 0:36 /docker/volumes/s7-slow-vol/_data /v rw,noatime master:330 - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+major:minor=0:36
+cat: '/sys/dev/block/0:36/uevent': No such file or directory
+# no device name found; using /dev/vdb (the #170 record, E2)
+DEV=/dev/vdb
+# ===== control 1, no limit, first (p1) 2027-01-01T14:27:11Z; host load averages: 115.98 123.14 196.13
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 1.41238 s, 148 MB/s
+# sync 14:27:15
+# ===== limited 40mb (p2) 2027-01-01T14:27:19Z; host load averages: 120.95 123.97 195.57
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 5.91327 s, 35.5 MB/s
+# sync 14:27:27
+# ===== control 2, no limit, third file (p3) 2027-01-01T14:27:28Z; host load averages: 135.16 126.93 195.79
+200+0 records in
+200+0 records out
+209715200 bytes (210 MB, 200 MiB) copied, 0.837427 s, 250 MB/s
+# PROBE ok limited=35.5 control1=148 control2=250 dev=/dev/vdb

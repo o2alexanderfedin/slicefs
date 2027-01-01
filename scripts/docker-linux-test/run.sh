@@ -26,7 +26,7 @@
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)
 #        scripts/docker-linux-test/run.sh s4   (spike S4: FUSE queue depth during random writes and readahead; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh s6 [files]   (spike S6: small fsynced files per WAL strategy; by hand, not in CI)
-#        scripts/docker-linux-test/run.sh harness <test-name>   (one extended test of the stress harness in release, no mount: s3_store_lock, s5_gate_fairness, s7_budget_baseline (S7_SERIALIZE=0 for the parallel form, S7_FLUSHER=1 for the flusher form, S7_THREADS=n writers, default 4; S7_STORE_WAIT_MS=n is read, printed and ignored: the engine front has no such wait); HARNESS_FEATURES=lock-stats for lock rows; by hand, not in CI)
+#        scripts/docker-linux-test/run.sh harness <test-name>   (one extended test of the stress harness in release, no mount: s3_store_lock, s5_gate_fairness, s7_budget_baseline (S7_SERIALIZE=0 for the parallel form, S7_FLUSHER=1 for the flusher form, S7_THREADS=n writers, default 4); HARNESS_FEATURES=lock-stats for lock rows; HARNESS_WRITE_BPS=<rate> (for example 40mb; a write limit for the container, needs HARNESS_THROTTLE_DEV=/dev/<name>, the block device of the Docker VM disk) and HARNESS_TMPDIR_VOL=<volume> (a named volume for TMPDIR, so the S7 store is on that volume) are off by default and checked by harness-knobs-selftest.sh; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh pool-bench   (POOL-05 bench: 16 clients at 1-16 workers, release; POOL_BENCH_QUICK=1, POOL_BENCH_N, POOL_BENCH_ROUNDS, POOL_BENCH_EXTRA; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh coverage   (TSAFE-05: line coverage of the tests and the FUSE smoke; COVERAGE_FLOOR gates the tests number; see coverage.sh)
 #        scripts/docker-linux-test/run.sh crash kill|stop   (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml; see crash-host.sh)
@@ -134,12 +134,25 @@ case "${1:-all}" in
     # HARNESS_FEATURES (for example lock-stats) is passed to cargo only when set;
     # the STRESS_*, S3_*, S5_*, S6_* and S7_* variables pass through from the host.
     # The recorder is process-global, so run one test per call, nothing else beside it.
+    # The throttle knobs are off by default; off means the command of before.
+    # Each value is checked before docker runs, and goes in as one array element
+    # (the shell does not parse it again). The volume must be a volume name, never a host path.
     shift
-    docker run --rm -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
+    THROTTLE=(); TMPVOL=()
+    if [ -n "${HARNESS_WRITE_BPS:-}" ]; then
+      [[ "$HARNESS_WRITE_BPS" =~ ^[0-9]+[kKmMgG]?[bB]?$ ]] || { echo "run.sh: HARNESS_WRITE_BPS must be a number with an optional k, m or g (for example 40mb)" >&2; exit 2; }
+      [[ "${HARNESS_THROTTLE_DEV:-}" =~ ^/dev/[A-Za-z0-9]+$ ]] || { echo "run.sh: HARNESS_WRITE_BPS needs HARNESS_THROTTLE_DEV=/dev/<name>" >&2; exit 2; }
+      THROTTLE=(--device-write-bps "$HARNESS_THROTTLE_DEV:$HARNESS_WRITE_BPS")
+    fi
+    if [ -n "${HARNESS_TMPDIR_VOL:-}" ]; then
+      [[ "$HARNESS_TMPDIR_VOL" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || { echo "run.sh: HARNESS_TMPDIR_VOL must be a volume name, not a path" >&2; exit 2; }
+      TMPVOL=(-v "$HARNESS_TMPDIR_VOL":/s7tmp -e TMPDIR=/s7tmp)
+    fi
+    docker run --rm ${THROTTLE[@]+"${THROTTLE[@]}"} ${TMPVOL[@]+"${TMPVOL[@]}"} -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
       -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e HARNESS_FEATURES \
       -e STRESS_SEED -e STRESS_THREADS -e STRESS_SECS -e STRESS_FILE_MIB -e STRESS_SERIALIZE -e STRESS_MODE \
       -e S3_THREADS -e S3_FILE_MIB -e S3_SERIALIZE -e S5_FILES -e S5_SECS -e S5_HOLD_MS \
-      -e S6_FILES -e S7_FILE_MIB -e S7_WRITE_MIB -e S7_COMMIT_SECS -e S7_SERIALIZE -e S7_FLUSHER -e S7_THREADS -e S7_STORE_WAIT_MS \
+      -e S6_FILES -e S7_FILE_MIB -e S7_WRITE_MIB -e S7_COMMIT_SECS -e S7_SERIALIZE -e S7_FLUSHER -e S7_THREADS \
       slicefs-fusetest bash -c '
         rustc -V
         cargo test -q --release -p slicefs-cli --features "extended-tests${HARNESS_FEATURES:+,$HARNESS_FEATURES}" --test stress_harness -- --exact --nocapture "$@"' harness ${@+"$@"} ;;
