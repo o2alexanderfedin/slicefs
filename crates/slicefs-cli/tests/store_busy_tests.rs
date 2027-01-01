@@ -12,7 +12,7 @@
 //!
 //! The tests use the in-memory pack storage of the engine, with its pack
 //! writes held (the slow disk), small packs, and the real file system core.
-//! Each thread that puts in a test has a short hand-back (`STORE_WAIT`): a
+//! Each thread that puts in a test has a short hand-back (`RIG_HAND_BACK`): a
 //! `HandBack` scope on the thread, or a park with that `slot_yield`. So a put
 //! that waits for a slot gives the busy error quickly. Two helper threads fill two packs, so both upload slots
 //! wait in the held backend; the next put that fills a pack finds no free
@@ -49,7 +49,7 @@ use storage_engine::{Clock, HandBack, ManualClock};
 const MIB: usize = 1 << 20;
 /// The short hand-back of each thread that puts in these tests: a put that
 /// waits for a free upload slot gives a busy error after it.
-const STORE_WAIT: Duration = Duration::from_millis(150);
+const RIG_HAND_BACK: Duration = Duration::from_millis(150);
 /// The bytes of a pack. Small, so a few MiB of writes fill the packs.
 const PACK: usize = 4 * MIB;
 /// Pieces of one MiB, more than the open pack can take: the writes meet it.
@@ -176,7 +176,7 @@ fn create(fs: &SliceFsFilesystem, name: &str, flags: i32) -> (u64, u64) {
 /// One write request as the FUSE job does it: the throttle with no lock, then
 /// the attempts, each one under the commit gate.
 fn request_write(fs: &SliceFsFilesystem, fh: u64, offset: u64, data: &[u8], flags: i32) -> WriteResult {
-    let _hand_back = HandBack::enter(Some(STORE_WAIT));
+    let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
     let admit = fs.throttle_write();
     h::handle_write_retrying(fs, || {
         let _op = fs.gate_shared();
@@ -223,7 +223,7 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
             // Dropped when the helper ends: the channel disconnects after both.
             let _alive = alive;
             // A put that finds no free slot gives up quickly.
-            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
             let mut n = 0;
             while !stop.load(Ordering::SeqCst) {
                 // An error is a busy store (a third helper cannot be: only two
@@ -311,13 +311,13 @@ fn with_slow_disk<R>(r: &Rig, body: impl FnOnce() -> R) -> R {
             is_tracked.recv().expect("the disk thread ended before it was tracked");
             // The body runs: no thread can move the clock until it waits on it.
             assert_eq!(r.manual.now(), before, "the clock moved before the body ran");
-            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
             body()
         })
     });
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
     // A busy write waited one slot wait of the manual clock at least.
-    assert!(r.manual.now() >= STORE_WAIT, "the busy waits did not run on the manual clock: {:?}", r.manual.now());
+    assert!(r.manual.now() >= RIG_HAND_BACK, "the busy waits did not run on the manual clock: {:?}", r.manual.now());
     out
 }
 
@@ -404,10 +404,10 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let limit = Duration::from_millis(500);
     r.fs.test_set_stall_limit(limit);
     let counted_before = r.fs.busy_counters().snapshot();
-    // The upper bound: the limit, one more attempt that waits `STORE_WAIT` for
+    // The upper bound: the limit, one more attempt that waits `RIG_HAND_BACK` for
     // a slot, and the steps of the clock. A write that the limit does not end
     // reaches it, and `drive` fails the test.
-    let drive_limit = limit + STORE_WAIT * 2 + STEP * 2;
+    let drive_limit = limit + RIG_HAND_BACK * 2 + STEP * 2;
     let stop = AtomicBool::new(false);
     let failed = thread::scope(|s| {
         slow_disk(&r, s, &stop);
@@ -445,9 +445,9 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
 
 /// Fill the open pack with small objects while the uploads of two packs wait:
 /// the put that fills it finds no free slot and gives a busy error after
-/// `STORE_WAIT` (its hand-back).
+/// `RIG_HAND_BACK` (its hand-back).
 fn fill_to_the_cap(fs: &SliceFsFilesystem) {
-    let _hand_back = HandBack::enter(Some(STORE_WAIT));
+    let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
     let mut x = 0x1234_5678_9abc_def1u64;
     for i in 0u64.. {
         let obj: Vec<u8> = (0..4096)
@@ -495,7 +495,7 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
         // The put that fills the pack and the step wait for a slot on the clock.
         let (st, stats) = r.manual.drive(STEP, LIMIT, || {
             // The step of the flusher has the short hand-back too.
-            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
             fill_to_the_cap(&r.fs);
             // Any dirty byte is over this budget: the flusher takes the file.
             r.fs.test_set_dirty_budget(1);
@@ -581,7 +581,7 @@ fn a_busy_manifest_page_put_installs_no_zero_digest() {
     let digest = r.fs.meta().manifest_digest(ino);
     let retries = r.fs.store_busy_retries();
     assert_eq!(again_took, Duration::ZERO, "the content put moved the clock: it was not a hit");
-    assert!(took >= STORE_WAIT, "the seam did not reach the page put: the flush waited only {took:?} on the clock");
+    assert!(took >= RIG_HAND_BACK, "the seam did not reach the page put: the flush waited only {took:?} on the clock");
     assert!(retries > 0, "the busy page put was not a busy outcome of the flush: no busy retry (flush took {took:?})");
     assert!(matches!(flush, EmptyResult::Ok), "the flush failed after the store was free: {flush:?}");
     assert!(digest.is_some_and(|d| d != ObjectKey::ZERO), "a busy manifest-page put installed the digest {digest:?}");
@@ -633,7 +633,7 @@ fn a_commit_that_meets_a_busy_store_keeps_the_busy_mark() {
     assert!(res.is_err(), "the commit on a busy store gave {res:?}");
     assert!(busy, "the commit thread lost the busy mark: {res:?}");
     assert!(!busy_after_take, "take did not clear the mark");
-    assert!(took >= STORE_WAIT, "the commit did not wait for a slot: it took {took:?} on the clock ({res:?})");
+    assert!(took >= RIG_HAND_BACK, "the commit did not wait for a slot: it took {took:?} on the clock ({res:?})");
 }
 
 /// The stall limit of the tests of `MetaError::Busy` (Phase 71, owner
@@ -914,7 +914,7 @@ fn hold_both_slots<'s>(cs: &'s ChunkStore, mem: &'s MemShared, s: &'s thread::Sc
         let alive = alive.clone();
         s.spawn(move || {
             let _alive = alive;
-            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
             let mut n = 0;
             while !stop.load(Ordering::SeqCst) {
                 let _ = cs.put(&filler(h + 20, n));
@@ -1075,7 +1075,7 @@ fn a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end() {
         is_tracked.recv().expect("the script ended before it was tracked");
         // The fill waits one slot wait on the clock: it runs in `drive` too.
         let got = r.manual.drive(STEP, 2 * free_at, || {
-            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
             fill_to_the_cap(&r.fs);
             retry_busy(&r.fs, "commit", || r.fs.meta().commit(), Result::is_err)
         });
@@ -1106,7 +1106,7 @@ fn a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end() {
         let _end = FreeDisk(&r, &stop);
         let ended_before = r.fs.content().progress();
         let got = r.manual.drive(STEP, 2 * stall, || {
-            let _hand_back = HandBack::enter(Some(STORE_WAIT));
+            let _hand_back = HandBack::enter(Some(RIG_HAND_BACK));
             fill_to_the_cap(&r.fs);
             retry_busy(&r.fs, "commit", || r.fs.meta().commit(), Result::is_err)
         });
@@ -1146,7 +1146,7 @@ fn a_busy_manifest_page_put_of_a_symlink_leaves_no_entry() {
         let made = h::handle_symlink(&r.fs, 1, "l", target, 501, 20);
         (made, r.manual.now() - t0)
     });
-    assert!(took >= STORE_WAIT, "the seam did not reach the page put: the symlink waited only {took:?} on the clock");
+    assert!(took >= RIG_HAND_BACK, "the seam did not reach the page put: the symlink waited only {took:?} on the clock");
     assert!(matches!(made, EntryResult::Error(libc::EIO)), "a busy page put did not fail the symlink with EIO: {made:?}");
     let _op = r.fs.gate_shared();
     assert!(matches!(h::handle_lookup(&r.fs, 1, "l"), EntryResult::Error(libc::ENOENT)), "the failed symlink left an entry");
@@ -1248,7 +1248,7 @@ fn a_parked_write_lets_other_requests_run() {
     let _dog = watchdog();
     let r = rig();
     // The park on the clock of the mount, as `mount::start` starts it.
-    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap().with_slot_yield(Some(STORE_WAIT));
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
     let (ino, fh) = create(&r.fs, "parked", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -1304,7 +1304,7 @@ fn two_parked_writes_to_one_file_keep_their_order() {
     let _dog = watchdog();
     let r = rig();
     // The park on the clock of the mount, as `mount::start` starts it.
-    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap().with_slot_yield(Some(STORE_WAIT));
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
     let (ino, fh) = create(&r.fs, "ordered", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -1357,7 +1357,7 @@ fn two_parked_writes_to_one_file_keep_their_order() {
 /// no store progress, with no real wait for the limit. The disk stays held,
 /// so no pack upload ends (no progress) and only the limit ends the write.
 /// The engine store is on the same clock: a put waits for an upload slot for
-/// `STORE_WAIT` of the clock, also in the first attempt on this thread. So the
+/// `RIG_HAND_BACK` of the clock, also in the first attempt on this thread. So the
 /// clock must move while that attempt waits (#434); else the attempt waits
 /// until the held pack writes let go by themselves, and no write is parked.
 ///
@@ -1385,7 +1385,7 @@ fn parked_write_gives_up(scoped: bool) -> storage_engine::BusySnapshot {
     r.fs.test_set_stall_limit(Duration::from_secs(2));
     let counted_before = r.fs.busy_counters().snapshot();
     // The park on the clock of the mount, as `mount::start` starts it.
-    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap().with_slot_yield(Some(STORE_WAIT));
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -1399,7 +1399,7 @@ fn parked_write_gives_up(scoped: bool) -> storage_engine::BusySnapshot {
             let _scope = scoped.then(|| RequestScope::enter(r.fs.clock(), r.fs.stall_limit()));
             // The first attempt waits for a slot on the clock: a pump moves
             // the clock until the write is parked.
-            manual.drive(Duration::from_millis(50), STORE_WAIT * 2, || write_until_parked(&r, &park, fh, 0, &tx, &rx))
+            manual.drive(Duration::from_millis(50), RIG_HAND_BACK * 2, || write_until_parked(&r, &park, fh, 0, &tx, &rx))
         };
         manual.advance(Duration::from_secs(1));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write ended before the clock passed the stall limit");

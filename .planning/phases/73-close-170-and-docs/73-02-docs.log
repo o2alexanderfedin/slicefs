@@ -1,0 +1,66 @@
+# 73-02 docs checks (HEAD 3f8b128d plus the edits of Task 2)
+
+## Task 2: section Waits under load
+af:plain step: the draft text was written first, then the af:plain skill (it loads the writing-plainly rules of ASD-STE100) was invoked on it, and the final text was written from those rules and put in docs/user/limits.md.
+$ python3 -I scripts/docs-check.py same-facts <draft> <final>
+same-facts: ok
+$ python3 -I scripts/docs-check.py selftest | tail -1
+SELFTEST ok
+$ docs-check pages docs/user/*.md README.md
+pages: ok
+$ docs-check index
+index: ok
+$ docs-check inbound docs/user/limits.md
+inbound: ok
+
+## Token check of 73-02-facts.md
+rows=23 bad=0
+(a first run found F19 with 0 hits: the quote was split over two lines in write-log.md; the token was shortened to the words of one line, then the run above gave bad=0)
+
+## Errnos that the page says SliceFS never returns
+$ grep -rnE '\bE(AGAIN|BUSY|WOULDBLOCK|TIMEDOUT|NOSPC)\b' --include='*.rs' crates/*/src
+crates/metadata/src/rehash/mod.rs:1256:    /// A full new store (ENOSPC) stops the copy with a write error; after the
+crates/slicefs/src/signals.rs:299:        unsafe { *errno_ptr() = libc::EAGAIN };
+crates/slicefs/src/signals.rs:304:        assert_eq!(after, libc::EAGAIN);
+crates/slicefs/src/filesystem.rs:360:        assert_eq!(locked_step_done(Err(libc::ENOSPC), &mut notes, "stream"), Err(libc::ENOSPC));
+crates/slicefs/src/filesystem.rs:3177:        // A1 of Phase 71: no errno means "busy"; EAGAIN is wrong for a
+(all crates of the repo, prefix-free. Two comments, one unit test of the locked step, and the errno-save test of the signal handler. No production path returns these errnos. raw_os_error is read only in unmount.rs for ESRCH. The hit of rehash is a comment about a full store in the rehash tool, not a reply to a write.)
+$ grep -c -- "--device-write-bps" docs/user/limits.md
+0
+
+## Task 3: Known issues bullets #170 and #734
+
+af:plain step: the new bullets (with the link sentence of #170 and the short text of #734) were saved as the draft. The af:plain skill was invoked on the draft, and its final text is in docs/user/limits.md (a follow-up commit; the first Task 3 commit held the draft text). `same-facts <draft> <final>` gave `same-facts: ok`. The final changed two phrases only ("tells" for "says", "cause the request to fail", "each parked request").
+
+A second run, `same-facts` of the OLD bullets (before this plan) against the new final bullets, fails on purpose (exit 1, 9 lines). Each line is a fact that moved to the section "Waits under load". Nothing was lost:
+
+| same-facts line | where the fact is now |
+|---|---|
+| span lost: ENOTCONN | section: the error table (row ENOTCONN) and way out 7 (the pool watchdog) |
+| span lost: Tuning::pack_bytes | section: paragraph of the slow-link floor |
+| span lost: slicefs seed | section: paragraph of the slow-link floor (a seed stops with the busy error of the store) |
+| number 32 (3 to 0), 4 (1 to 0), 64 (1 to 0), 550 (1 to 0) | section: pack of 32 MiB, 4 times the largest chunk, 64 MiB, about 550 KiB/s |
+| number 60 (3 to 1) | section: the default 60 s and the 60 s of the floor |
+| number 10 (2 to 1) | the release that stops its wait after 10 s is now in the first-try sentence of the #170 bullet (a write, a flush, an fsync or a release); the other 10 is the hand-back |
+
+Facts removed from a bullet and their new place:
+
+- #170: "a write, a flush and an fsync wait and try again while the store makes progress; they fail with EIO when no pack upload ends for mount.stall_limit": section, first paragraph and the error table.
+- #170: "On a disk that stops, the daemon can stop. The mount then gives ENOTCONN.": section, way out 7.
+- #734: pack sizes, the floor, the failure with EIO and the busy error of a seed, the other waits that end at the limit: section, paragraph of the slow-link floor.
+- #734: "A release stops its wait after 10 s, as a write does, and SliceFS tries it again later": #170 bullet (first try of a release) and the text of the same bullet on the release.
+
+Kept in the bullets: the 10 s hand-back, the park and its 8 MiB limit, the order of writes to one file, the stop rule, the release that does not fail, the replay and the commit that wait (exit 75), the unmount that keeps the write log, the note on #846.
+
+```text
+$ docs-check pages docs/user/*.md README.md / inbound docs/user/limits.md / index
+pages: ok
+inbound: ok
+index: ok
+```
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/limits.md | new section + changed Known issues | yes | ok |

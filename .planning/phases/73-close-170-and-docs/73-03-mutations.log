@@ -1,0 +1,591 @@
+# 73-03 mutations of the consumers of the busy mark, on code head b8b2fa39 (head of 73-01; 73-02 changed docs only)
+# date 2027-01-01T12:11Z, host load averages at start: 129.28 107.61 143.65
+# each mutant is applied to a committed file, one or more test targets run, the file restored with git checkout
+
+## BASE (no mutation; every named test, one run each)
+rc=0 secs=16
+$ cargo test -p slicefs --lib -- handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not
+running 1 test
+test handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.41s
+rc=0 secs=3
+$ cargo test -p slicefs --lib -- retry::tests::a_parked_flush_completes_once
+running 1 test
+test retry::tests::a_parked_flush_completes_once ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.40s
+rc=0 secs=1
+$ cargo test -p slicefs --lib -- retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request
+running 1 test
+test retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.45s
+rc=0 secs=1
+$ cargo test -p slicefs --lib -- patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later
+running 1 test
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 7.86s
+rc=0 secs=9
+$ cargo test -p slicefs --lib -- patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back
+running 1 test
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.61s
+rc=0 secs=1
+$ cargo test -p slicefs --lib -- patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back
+running 1 test
+test patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 2.29s
+rc=0 secs=3
+$ cargo test -p chunk-store --lib -- store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type
+running 1 test
+test store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
+rc=0 secs=2
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_write_waits_for_a_busy_store_and_succeeds
+running 1 test
+test a_write_waits_for_a_busy_store_and_succeeds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.16s
+rc=0 secs=3
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again
+running 1 test
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.29s
+rc=0 secs=1
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_blocking_write_retry_waits_while_real_uploads_end
+running 1 test
+test a_blocking_write_retry_waits_while_real_uploads_end ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.78s
+rc=0 secs=5
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_parked_write_waits_while_real_uploads_end
+running 1 test
+test a_parked_write_waits_while_real_uploads_end ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 3.28s
+rc=0 secs=3
+RESULT BASE: all 11 named tests passed (rc=0 each)
+tree under crates/ clean at start: True
+
+## M62: retry_busy_with: the else arm of is_busy is false (the typed arm of commits stays) -> handlers unit test, store_busy_tests, patient_waits (-p slicefs, -p slicefs-cli)
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index 77e2362a..ac02427b 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -687,3 +687,3 @@ pub fn retry_busy_with<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, m
+         let r = attempt();
+-        let is_busy = if opts.busy_by_result { failed(&r) } else { failed(&r) && take_store_busy() };
++        let is_busy = if opts.busy_by_result { failed(&r) } else { false };
+         if !is_busy {
+```
+$ cargo test -p slicefs --lib --no-run
+rc=0 secs=125
+$ cargo test -p slicefs --lib -- handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not
+running 1 test
+test handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not ... FAILED
+thread 'handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not' (166080919) panicked at crates/slicefs/src/handlers.rs:1096:9:
+  assertion failed: matches!(r, EmptyResult::Ok)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.32s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=4
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=52
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_write_waits_for_a_busy_store_and_succeeds
+running 1 test
+test a_write_waits_for_a_busy_store_and_succeeds ... FAILED
+thread 'a_write_waits_for_a_busy_store_and_succeeds' (166090877) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:363:42:
+  write 3 of 10 MiB failed with errno 5 after 311.981704ms
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.32s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+rc=101 secs=2
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_blocking_write_retry_waits_while_real_uploads_end
+running 1 test
+test a_blocking_write_retry_waits_while_real_uploads_end ... FAILED
+thread 'a_blocking_write_retry_waits_while_real_uploads_end' (166091174) panicked at crates/slicefs-cli/tests/patient_waits.rs:418:5:
+  no write met a busy store: the test did not run the case
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.88s
+error: test failed, to rerun pass `-p slicefs-cli --test patient_waits`
+rc=101 secs=3
+tree under crates/ clean after restore: True
+levels: unit rc=101, store_busy_tests rc=101, patient_waits rc=101 (101 = a named test FAILED)
+RESULT M62: red
+# M62 is red at three levels: unit (handlers), integration (store_busy_tests, errno 5), integration (patient_waits: the write no longer meets a busy store)
+
+## M63: Req::attempt: take_store_busy() no longer read (the parked retry) -> retry unit test, patient_waits, e2e (-p slicefs, -p slicefs-cli)
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 3d3336e2..f3bc537e 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -902,3 +902,3 @@ impl<R: Retry> Parked for Req<R> {
+         };
+-        if r.is_eio() && take_store_busy() {
++        if r.is_eio() && false {
+             self.busy += 1;
+```
+$ cargo test -p slicefs --lib --no-run
+rc=0 secs=104
+$ cargo test -p slicefs --lib -- retry::tests::a_parked_flush_completes_once
+running 1 test
+test retry::tests::a_parked_flush_completes_once ... FAILED
+thread 'retry::tests::a_parked_flush_completes_once' (166101805) panicked at crates/slicefs/src/retry.rs:1791:9:
+  assertion failed: matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.41s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=5
+$ cargo test -p slicefs --lib -- patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back
+running 1 test
+test patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back ... FAILED
+thread 'patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back' (166101854) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+  ManualClock::advance_until: the condition is still false after 240s of virtual time (limit 240s)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 6.04s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=6
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=45
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_parked_write_waits_while_real_uploads_end
+running 1 test
+test a_parked_write_waits_while_real_uploads_end ... FAILED
+thread 'a_parked_write_waits_while_real_uploads_end' (166105049) panicked at crates/slicefs-cli/tests/patient_waits.rs:495:47:
+  the parked write 3 failed with errno 5 at 1s
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.73s
+error: test failed, to rerun pass `-p slicefs-cli --test patient_waits`
+rc=101 secs=6
+tree under crates/ clean after restore: True
+
+RESULT M63: red
+# M63 is red at unit (retry::tests::a_parked_flush_completes_once), e2e (patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back) and integration (patient_waits a_parked_write_waits_while_real_uploads_end, errno 5)
+
+## M64: retry_or_park: the first attempt is always answered (if true) -> retry unit test, patient_waits (-p slicefs, -p slicefs-cli)
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 3d3336e2..33bcc9da 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -996,3 +996,3 @@ pub fn retry_or_park<R: Retry>(
+     };
+-    if !(r.is_eio() && take_store_busy()) {
++    if true {
+         done(r);
+```
+$ cargo test -p slicefs --lib --no-run
+rc=0 secs=105
+$ cargo test -p slicefs --lib -- retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request
+running 1 test
+test retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request ... FAILED
+thread 'retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request' (166111742) panicked at crates/slicefs/src/retry.rs:1392:9:
+  the request is parked: no reply yet
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.45s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=6
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=47
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_parked_write_waits_while_real_uploads_end
+running 1 test
+test a_parked_write_waits_while_real_uploads_end ... FAILED
+thread 'a_parked_write_waits_while_real_uploads_end' (166115053) panicked at crates/slicefs-cli/tests/patient_waits.rs:460:47:
+  write 3 failed with errno 5
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.34s
+error: test failed, to rerun pass `-p slicefs-cli --test patient_waits`
+rc=101 secs=4
+tree under crates/ clean after restore: True
+
+RESULT M64: red
+# M64 is red at unit (a_busy_first_attempt_parks_with_the_deadline_of_the_request) and integration (patient_waits a_parked_write_waits_while_real_uploads_end, errno 5)
+
+## M65: release attempt: busy = !ran (the busy mark of a release no longer read) -> release unit test, release e2e (-p slicefs)
+```diff
+diff --git a/crates/slicefs/src/fuse_callbacks.rs b/crates/slicefs/src/fuse_callbacks.rs
+index bad46c4d..0f353311 100644
+--- a/crates/slicefs/src/fuse_callbacks.rs
++++ b/crates/slicefs/src/fuse_callbacks.rs
+@@ -224,3 +224,3 @@ fn release_attempt(fs: &SliceFsFilesystem, slot_yield: Option<Duration>, ino: u6
+     // detached (SC5, D-08).
+-    let busy = !ran || (matches!(r, EmptyResult::Error(libc::EIO)) && crate::filesystem::take_store_busy());
++    let busy = !ran;
+     (!busy).then_some(r)
+```
+$ cargo test -p slicefs --lib --no-run
+rc=0 secs=118
+$ cargo test -p slicefs --lib -- patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later
+running 1 test
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (166124926) panicked at crates/slicefs/src/patient_wait_tests.rs:4408:5:
+  the release gave Error(5) after 1s: on a busy store it must park and reply Ok at once
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 18.83s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=23
+$ cargo test -p slicefs --lib -- patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back
+running 1 test
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... FAILED
+thread 'patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back' (166126244) panicked at crates/slicefs/src/patient_wait_tests.rs:2782:5:
+  the release gave Error(5) after 10s: it must hand back, park and reply Ok
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.26s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=1
+tree under crates/ clean after restore: True
+
+RESULT M65: red
+# M65 is red at unit (rel01_...) and e2e (e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back): the release gives EIO
+
+## M66: flush_step: the arm Err(_) if take_store_busy() => FlushStep::Busy removed -> store_busy_tests flusher test (-p slicefs-cli)
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 6597b165..6ef19ba3 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -5099,3 +5099,2 @@ impl SliceFsFilesystem {
+             // keeps its dirty data and the step is tried again later.
+-            Err(_) if take_store_busy() => FlushStep::Busy,
+             Err(e) => FlushStep::Failed(e),
+```
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=52
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again
+running 1 test
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... FAILED
+thread 'a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again' (166129098) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:511:5:
+  assertion `left == right` failed: a busy store counted as a failed step: PassStats { steps: 1, published: 0, drops: 0, skips: 0, errors: 1, busy: 0 }
+    left: (1, 1)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.28s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+rc=101 secs=4
+tree under crates/ clean after restore: True
+# grep -rn 'FlushStep::Busy' crates/slicefs/src:
+crates/slicefs/src/filesystem.rs:5100:            Err(_) if take_store_busy() => FlushStep::Busy,
+crates/slicefs/src/flusher.rs:208:/// chunk store (a store wait ended in a busy error, `FlushStep::Busy`, issue
+crates/slicefs/src/flusher.rs:304:        FlushStep::Busy => {
+
+RESULT M66: red
+# M66 is red at integration (store_busy_tests a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again: the busy step counts as errors: 1). Level gap: see M66b, no unit test of the slicefs lib reaches the busy arm of flush_step; FlushStep::Busy is built only in filesystem.rs:flush_step and read only in flusher.rs (grep below).
+
+## M67: is_store_busy returns false at its top -> chunk-store unit test, store_busy_tests (-p chunk-store, -p slicefs-cli)
+```diff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index b09d9d91..58eb07ae 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -131,2 +131,5 @@ fn is_store_wait(e: &Error) -> bool {
+ pub fn is_store_busy(e: &(dyn std::error::Error + 'static)) -> bool {
++    if true {
++        return false;
++    }
+     if let Some(e) = e.downcast_ref::<Error>() {
+```
+$ cargo test -p chunk-store --lib --no-run
+rc=0 secs=10
+$ cargo test -p chunk-store --lib -- store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type
+running 1 test
+test store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
+rc=0 secs=3
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=63
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_write_waits_for_a_busy_store_and_succeeds
+running 1 test
+test a_write_waits_for_a_busy_store_and_succeeds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.31s
+rc=0 secs=4
+tree under crates/ clean after restore: True
+
+RESULT M67 (named tests of the table): survived
+# The named unit test and the named write test do not read is_store_busy: slot_busy sets the mark at the source, so both stay green. See M67b: the tests that do read it are red.
+
+## M68: slot_busy: the mark_store_busy() line removed (one of two marks) -> chunk-store unit test, store_busy_tests, patient_waits (-p chunk-store, -p slicefs-cli)
+```diff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index b09d9d91..80a2f5ac 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -71,3 +71,2 @@ pub type Result<T> = std::result::Result<T, Error>;
+ fn slot_busy(limit: Duration) -> Error {
+-    mark_store_busy();
+     busy_error(limit, storage_engine::HandBack::current() != Some(limit))
+```
+$ cargo test -p chunk-store --lib --no-run
+rc=0 secs=10
+$ cargo test -p chunk-store --lib -- store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type
+running 1 test
+test store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type ... FAILED
+thread 'store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type' (166140607) panicked at crates/chunk-store/src/lib.rs:300:9:
+  the mark is set after a busy error: commit: node write failed: chunk store I/O: no pack upload of the store ended for 1 s (the upload slots stay full)
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p chunk-store --lib`
+rc=101 secs=2
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=65
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_write_waits_for_a_busy_store_and_succeeds
+running 1 test
+test a_write_waits_for_a_busy_store_and_succeeds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.47s
+rc=0 secs=3
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again
+running 1 test
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.33s
+rc=0 secs=1
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_blocking_write_retry_waits_while_real_uploads_end
+running 1 test
+test a_blocking_write_retry_waits_while_real_uploads_end ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 3.01s
+rc=0 secs=4
+tree under crates/ clean after restore: True
+
+RESULT M68: red
+# M68 is red at unit (chunk-store store_busy_tests::a_store_wait_timeout_sets_the_busy_mark_for_any_error_type: the mark is not set). The integration tests stay green: note_store_busy marks again in the stream step (two marks, as the research expected, but the unit test pins the source mark).
+
+## M69: stream_step_in: the note_store_busy(&e) line before the stream print removed (the other mark) -> handlers unit test, store_busy_tests, patient_waits (-p slicefs, -p slicefs-cli)
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 6597b165..d830a63f 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -3608,3 +3608,2 @@ impl SliceFsFilesystem {
+         if let Err(e) = r {
+-            note_store_busy(&e);
+             eprintln!("[{}][FUSE] stream: content store error: {e}", ts());
+```
+$ cargo test -p slicefs --lib --no-run
+rc=0 secs=122
+$ cargo test -p slicefs --lib -- handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not
+running 1 test
+test handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 994 filtered out; finished in 0.42s
+rc=0 secs=4
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=45
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_write_waits_for_a_busy_store_and_succeeds
+running 1 test
+test a_write_waits_for_a_busy_store_and_succeeds ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.32s
+rc=0 secs=4
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again
+running 1 test
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.37s
+rc=0 secs=1
+$ cargo test -p slicefs-cli --test patient_waits -- --exact a_blocking_write_retry_waits_while_real_uploads_end
+running 1 test
+test a_blocking_write_retry_waits_while_real_uploads_end ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.74s
+rc=0 secs=5
+tree under crates/ clean after restore: True
+
+RESULT M69 (literal): survived
+# Equivalent for every existing test (see also M69b: the whole slicefs lib and both integration targets stay green): slot_busy marks the calling thread at the source, and the stream step runs on that thread, so note_store_busy marks a mark that is already set. It matters only for a busy error that is built with no mark (chunk_store::test_busy_error) or that lost its mark before the step reads it; no existing test injects that into stream_step_in. Not a survivor of M62 to M67 or M68b, so no test is added (plan 73-03, task 3).
+
+## M68b: M68 and M69 together (both marks removed) -> store_busy_tests write and flusher tests (-p slicefs-cli)
+```diff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index b09d9d91..80a2f5ac 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -71,3 +71,2 @@ pub type Result<T> = std::result::Result<T, Error>;
+ fn slot_busy(limit: Duration) -> Error {
+-    mark_store_busy();
+     busy_error(limit, storage_engine::HandBack::current() != Some(limit))
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 6597b165..d830a63f 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -3608,3 +3608,2 @@ impl SliceFsFilesystem {
+         if let Err(e) = r {
+-            note_store_busy(&e);
+             eprintln!("[{}][FUSE] stream: content store error: {e}", ts());
+```
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits --no-run
+rc=0 secs=45
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_write_waits_for_a_busy_store_and_succeeds
+running 1 test
+test a_write_waits_for_a_busy_store_and_succeeds ... FAILED
+thread 'a_write_waits_for_a_busy_store_and_succeeds' (166171578) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:363:42:
+  write 3 of 10 MiB failed with errno 5 after 275.093597ms
+  note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.29s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+rc=101 secs=2
+$ cargo test -p slicefs-cli --test store_busy_tests -- --exact a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again
+running 1 test
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.30s
+rc=0 secs=1
+tree under crates/ clean after restore: True
+
+RESULT M68b: red
+# M68b is red at integration (store_busy_tests a_write_waits_for_a_busy_store_and_succeeds, errno 5). The flusher test stays green: one of the two marks is enough there.
+
+## M67b: M67 again with the wider set of existing tests (the named tests of M67 did not read is_store_busy): chunk-store lib, metadata busy_map, slicefs lib, store_busy_tests target (no-fail-fast; only FAILED lines and totals are logged)
+```diff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index b09d9d91..58eb07ae 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -131,2 +131,5 @@ fn is_store_wait(e: &Error) -> bool {
+ pub fn is_store_busy(e: &(dyn std::error::Error + 'static)) -> bool {
++    if true {
++        return false;
++    }
+     if let Some(e) = e.downcast_ref::<Error>() {
+```
+$ cargo test -p chunk-store --lib
+test engine::tests::the_busy_text_tells_the_stall_from_the_hand_back ... FAILED
+test store_busy_tests::a_hand_back_busy_error_has_no_stall_limit ... FAILED
+test file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress ... FAILED
+test file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait ... FAILED
+test result: FAILED. 89 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.52s
+rc=101 secs=29
+$ cargo test -p metadata --lib busy
+test busy_map_tests::a_busy_head_write_of_a_commit_is_busy ... FAILED
+test busy_map_tests::tree_err_of_a_busy_store_error_is_busy ... FAILED
+test busy_map_tests::node_err_of_a_busy_store_error_is_busy ... FAILED
+test busy_map_tests::busy_or_keeps_other_errors ... FAILED
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+rc=101 secs=70
+$ cargo test -p slicefs --lib
+test mount::tests::a_failed_replay_marks_nothing_as_replayed ... FAILED
+test mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type ... FAILED
+test mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data ... FAILED
+test mount::tests::a_busy_write_in_a_replay_is_tried_again ... FAILED
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... FAILED
+test mount::tests::a_busy_setattr_size_in_a_replay_waits ... FAILED
+test mount::tests::a_busy_symlink_in_a_replay_is_tried_again ... FAILED
+test mount::tests::a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log ... FAILED
+test mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply ... FAILED
+test mount::tests::recover_pending_after_a_stop_gives_no_busy_type ... FAILED
+test mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up ... FAILED
+test mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up ... FAILED
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... FAILED
+test mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds ... FAILED
+test mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds ... FAILED
+test mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit ... FAILED
+test mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit ... FAILED
+test mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log ... FAILED
+test mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log ... FAILED
+test patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it ... FAILED
+test patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy ... FAILED
+test patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit ... FAILED
+test patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+test patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed ... FAILED
+test patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back ... FAILED
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+test patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits ... FAILED
+test patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back ... FAILED
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+test patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back ... FAILED
+test patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back ... FAILED
+test mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits ... FAILED
+test patient_wait_tests::e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_mount ... FAILED
+test patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back ... FAILED
+test patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back ... FAILED
+test patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount ... FAILED
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... FAILED
+test patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+test patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+test patient_wait_tests::e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes ... FAILED
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+test patient_wait_tests::handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+test patient_wait_tests::in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... FAILED
+test patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount ... FAILED
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... FAILED
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... FAILED
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... FAILED
+test patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits ... FAILED
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... FAILED
+test patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried ... FAILED
+test patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up ... FAILED
+test patient_wait_tests::rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds ... FAILED
+test patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit ... FAILED
+test patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit ... FAILED
+test patient_wait_tests::rel03_a_busy_close_after_the_final_commit_is_tried_again_and_ends ... FAILED
+test patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress ... FAILED
+test rehash::tests::a_busy_rehash_copy_keeps_the_busy_type ... FAILED
+test rehash::tests::a_busy_rehash_sync_keeps_the_busy_type ... FAILED
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... FAILED
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... FAILED
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... FAILED
+test patient_wait_tests::review72_a_stop_ends_the_slot_wait_of_a_locked_step_with_no_move_of_the_clock ... FAILED
+test patient_wait_tests::step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_limit ... FAILED
+test patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends ... FAILED
+test patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot ... FAILED
+test patient_wait_tests::wr01_a_writer_stores_while_a_root_commit_waits_for_its_reserved_slot ... FAILED
+test patient_wait_tests::wr01_a_root_commit_whose_cut_meets_full_slots_with_no_progress_gives_busy_at_the_stall_limit ... FAILED
+test patient_wait_tests::wr01_with_one_slot_the_pre_gate_sync_of_the_owner_uses_its_kept_slot ... FAILED
+test patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back ... FAILED
+test result: FAILED. 923 passed; 72 failed; 0 ignored; 0 measured; 0 filtered out; finished in 202.20s
+rc=101 secs=320
+$ cargo test -p slicefs-cli --test store_busy_tests
+test an_xattr_put_on_a_busy_store_keeps_the_busy_type ... FAILED
+test a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+test a_commit_whose_content_sync_is_busy_gives_meta_error_busy ... FAILED
+test a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy ... FAILED
+test a_busy_manifest_page_put_installs_no_zero_digest ... FAILED
+test a_busy_manifest_page_put_of_a_symlink_leaves_no_entry ... FAILED
+test a_busy_truncate_in_a_replay_fails_the_replay ... FAILED
+test a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+test an_object_sync_that_is_busy_gives_meta_error_busy ... FAILED
+test a_commit_that_meets_a_busy_store_keeps_the_busy_mark ... FAILED
+test a_busy_destroy_syncs_the_write_log_before_the_finalize_waits ... FAILED
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... FAILED
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest ... FAILED
+test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... FAILED
+test a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit ... FAILED
+rc=101 secs=67
+tree under crates/ clean after restore: True
+
+RESULT M67: red
+# M67 (whole run, existing tests, none new): red at chunk-store unit (store_busy_tests::a_hand_back_busy_error_has_no_stall_limit, engine::tests::the_busy_text_tells_the_stall_from_the_hand_back), metadata unit (busy_map_tests, 4 tests), 72 slicefs lib tests (mount::tests, patient_wait_tests, rehash::tests) and 16 store_busy_tests integration tests, among them the flusher test of M66. The guard of is_store_busy is therefore existing tests; the named write test is not one of them.
+
+## M69b: M69 again with the wider set of existing tests: slicefs lib, store_busy_tests and patient_waits targets (no-fail-fast; only FAILED lines and totals are logged)
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 6597b165..d830a63f 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -3608,3 +3608,2 @@ impl SliceFsFilesystem {
+         if let Err(e) = r {
+-            note_store_busy(&e);
+             eprintln!("[{}][FUSE] stream: content store error: {e}", ts());
+```
+$ cargo test -p slicefs --lib
+test result: ok. 995 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 202.21s
+rc=0 secs=214
+$ cargo test -p slicefs-cli --test store_busy_tests --test patient_waits
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.40s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.95s
+rc=0 secs=17
+tree under crates/ clean after restore: True
+
+RESULT M69b (literal): survived (the same reason as M69)
+
+## M66b: M66 again on the unit level: the whole slicefs lib (does any unit test reach the busy arm of flush_step; no-fail-fast, only FAILED lines and totals are logged)
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 6597b165..6ef19ba3 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -5099,3 +5099,2 @@ impl SliceFsFilesystem {
+             // keeps its dirty data and the step is tried again later.
+-            Err(_) if take_store_busy() => FlushStep::Busy,
+             Err(e) => FlushStep::Failed(e),
+```
+$ cargo test -p slicefs --lib
+test result: ok. 995 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 198.10s
+rc=0 secs=314
+tree under crates/ clean after restore: True
+RESULT M66b: survived at unit level (level gap)
+# The whole slicefs lib (995 tests) stays green with the busy arm of flush_step removed: level gap, no unit test reaches that arm. The integration test of M66 is the guard (red). A fact for the summary, not a survivor of M62 to M67 or M68b.
+
+NO SURVIVOR: no new test (D-13: the existing tests are proven red). M67 survived only the two tests the research named; the wider existing tests are red (M67). M69 and M66b are equivalent or a recorded level gap.
+# totals: red=8 survived-equivalent=1 new-tests=0
+# level gaps: 1 (M66: no unit test of the busy arm of flush_step)

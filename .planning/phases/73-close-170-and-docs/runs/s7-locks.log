@@ -1,0 +1,42 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:04:58Z (hold A)
+# lock taken 2027-01-01T14:04:58Z after 0 s; host load averages: 158.53 219.89 302.89
+# HEAD 8a3d7a878e4d159a542d6ec04ff413bc3885e822
+# touched 437 files under crates/; git status --short: []
+# warm-up check ok
+# driver A done rc=0
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:15:36Z (hold B)
+# lock taken 2027-01-01T14:15:36Z after 0 s; host load averages: 244.17 286.21 306.64
+# HEAD e1a07ac28dad2d54e5cf8cf0bb53bcfcb6555e73
+s7-slow-vol
+# PROBE fail limited=34.2 control=41.1 dev=/dev/vdb
+s7-slow-vol
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:22:15Z (hold B)
+# lock taken 2027-01-01T14:22:15Z after 0 s; host load averages: 91.18 153.62 234.26
+# HEAD 2b1e4e9c5ecb3ba67dec7d4273b28a53a10eb4bc
+s7-slow-vol
+# PROBE fail limit=40mb limited=35.3 control=39.1 dev=/dev/vdb band=25-45
+# PROBE fail limit=15mb limited=15.5 control=15.6 dev=/dev/vdb band=10-17
+s7-slow-vol
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:26:25Z (diagnostic hold)
+# lock taken 2027-01-01T14:26:25Z after 0 s; host load averages: 94.22 122.30 199.88
+s7-slow-vol
+# RATES control1 limited control2 = 151 36.8 220 
+# diagnostic done
+s7-slow-vol
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-01T14:27:02Z (hold B)
+# lock taken 2027-01-01T14:27:02Z after 0 s; host load averages: 115.11 123.09 196.54
+# HEAD 0ce3e9ed931c866c0f612fd7629ba8e2035fbdc0
+s7-slow-vol
+# PROBE ok limited=35.5 control1=148 control2=250 dev=/dev/vdb
+# touched 437 files under crates/; git status --short: []
+# warm-up check ok
+# binary mtimes before:
+stat: cannot statx '/target/release/deps/stress_harness-*': No such file or directory
+# binary mtimes after:
+stat: cannot statx '/target/release/deps/stress_harness-*': No such file or directory
+# driver B done rc=0
+s7-slow-vol
+# note (73-05): the driver looked for the test binary at /target/release/deps/stress_harness-*; with this cargo the binary is at /target/release/build/slicefs-cli/<hash>/out/stress_harness-<hash>, so the two `stat` lines above printed an error and no mtime. Checked by hand instead, during the throttled run and after it, on the right path:
+# binary mtime during the run (14:32 UTC): 2027-01-01 14:30:40.377944164 +0000 1798813840 stress_harness-cf139bb7552034df
+# binary mtime after the run (14:35 UTC):  2027-01-01 14:30:40.377944164 +0000 1798813840 stress_harness-cf139bb7552034df
+# The binary was built by the unthrottled warm-up (warm-up end 14:30:47Z) before the throttled run (start 14:30:50Z); the mtimes are equal; the throttled log has no `Compiling` line.

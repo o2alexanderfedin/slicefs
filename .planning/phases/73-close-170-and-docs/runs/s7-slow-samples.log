@@ -1,0 +1,24 @@
+# container 34f2451f2846 14:31:00
+mounts=volume:s7-slow-vol->/s7tmp bind:->/src volume:slicefs-target-4026934643->/target volume:slicefs-cargo->/usr/local/cargo/registry  blkio_write_bps=[{"Path":"/dev/vdb","Rate":41943040}]
+TMPDIR=/s7tmp
+/dev/vdb1         577344 183726    393619  32% /s7tmp
+1116 1091 0:36 /docker/volumes/s7-slow-vol/_data /s7tmp rw,noatime master:330 - btrfs /dev/vdb1 rw,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker
+# sample 14:31:00 288 MiB in /s7tmp
+# sample 14:31:11 712 MiB in /s7tmp
+# sample 14:31:21 1104 MiB in /s7tmp
+# sample 14:31:31 1487 MiB in /s7tmp
+# sample 14:31:42 1047 MiB in /s7tmp
+# sample 14:31:52 1487 MiB in /s7tmp
+# sample 14:32:02 1871 MiB in /s7tmp
+# sample 14:32:12 2272 MiB in /s7tmp
+# sample 14:32:23 1656 MiB in /s7tmp
+# sample 14:32:33 2056 MiB in /s7tmp
+# sample 14:32:43 2488 MiB in /s7tmp
+# sample 14:32:54 2882 MiB in /s7tmp
+# sample 14:33:04 2330 MiB in /s7tmp
+# sample 14:33:14 2610 MiB in /s7tmp
+# sample 14:33:25 2877 MiB in /s7tmp
+# sample 14:33:35 3161 MiB in /s7tmp
+# sample 14:33:45 3068 MiB in /s7tmp
+# sample 14:33:56 3360 MiB in /s7tmp
+# sample 14:34:06 3624 MiB in /s7tmp
