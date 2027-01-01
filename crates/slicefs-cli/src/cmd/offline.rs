@@ -40,11 +40,21 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                 fail(json, "import", &e, exit_code(&*e, 1));
             }
         }
-        Cmd::Gc { store, grace, name_grace, stay, .. } => {
+        Cmd::Gc { store, grace, name_grace, stay, index_only, rebuild_index, .. } => {
+            if index_only {
+                match gc::compact_index(app, &store) {
+                    Ok(report) if json => println!("{}", serde_json::json!({
+                        "merged": report.merged, "input_bytes": report.input_bytes, "output_bytes": report.output_bytes
+                    })),
+                    Ok(report) => println!("store index: compacted {} deltas, {} input bytes, {} output bytes", report.merged, report.input_bytes, report.output_bytes),
+                    Err(e) => fail(json, "gc --index-only", &e, exit_code(&*e, 1)),
+                }
+                return;
+            }
             // `config.gc` holds a flag that the user gave (config_file::load).
             let grace = config.gc.grace.unwrap_or(grace);
             let name_grace = config.gc.name_grace.unwrap_or(name_grace);
-            let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay) };
+            let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay), rebuild_index };
             if let Err(e) = gc::run_gc(app, &store, &opts) {
                 // 3: the store-index step failed, the next gc tries again;
                 // 75: the store is busy; 1: every other error, also damaged

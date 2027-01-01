@@ -14,3 +14,6 @@ libc = "0.2"
 [dev-dependencies]
 lab-conformance = { path = "../conformance" }
 tempfile = "3"
+
+[features]
+extended-tests = []

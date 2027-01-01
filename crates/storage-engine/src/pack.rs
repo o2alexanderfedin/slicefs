@@ -246,6 +246,13 @@ pub fn set_origin(pack: &mut [u8], origin: Origin) {
 
 /// Reads the table of a pack.
 pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Table> {
+    read_table_hint(packs, name, false)
+}
+
+/// A one-entry candidate from an advisory index lets the first range be
+/// exactly the entry and tail. The actual table, including its hash and
+/// bounds, is still checked. A wrong hint merely needs a second range.
+pub(crate) fn read_table_hint(packs: &dyn SharedPacks, name: PackName, one_entry: bool) -> Result<Table> {
     let len = name.len;
     let bad = || corrupt("pack.table");
     let read = |n: u64| -> Result<Vec<u8>> {
@@ -258,7 +265,8 @@ pub fn read_table(packs: &dyn SharedPacks, name: PackName) -> Result<Table> {
     if len < TAIL as u64 {
         return Err(bad());
     }
-    let mut buf = read(len.min(FIRST_READ))?;
+    let first = if one_entry { (ENTRY + TAIL) as u64 } else { FIRST_READ };
+    let mut buf = read(len.min(first))?;
     let tail: [u8; TAIL] = buf[buf.len() - TAIL..].try_into().expect("a tail");
     let count = u32_at(&tail, 8) as usize;
     let want = count as u64 * ENTRY as u64 + TAIL as u64;
@@ -369,6 +377,27 @@ mod tests {
         let t = read_table(&m, put(&m, &other)).unwrap();
         assert_eq!((t.origin, t.entries), (origin(8), entries));
         assert_ne!(key_of(DEFAULT_HASHER, &bytes), key_of(DEFAULT_HASHER, &other));
+    }
+
+    #[test]
+    fn one_entry_hint_still_checks_the_actual_table_and_tail_hash() {
+        let m = storage::mem_shared::MemShared::new();
+        let mut bytes = noise(128 << 10, 91);
+        let id = object_id(&bytes);
+        let loc = loc_of(0, &bytes, &bytes);
+        seal(&mut bytes, &[(id, loc)], origin(9));
+        let name = put(&m, &bytes);
+        let normal = read_table(&m, name).unwrap();
+        let short = read_table_hint(&m, name, true).unwrap();
+        assert_eq!(normal.entries, short.entries);
+        assert_eq!(normal.origin, short.origin);
+        // A wrong hint does not skip the other entries.
+        let (many, entries) = sealed(origin(8));
+        assert_eq!(read_table_hint(&m, put(&m, &many), true).unwrap().entries, entries);
+        // A corrupted table still fails.
+        let at = bytes.len() - TAIL - ENTRY;
+        bytes[at] ^= 1;
+        assert_eq!(read_table_hint(&m, put(&m, &bytes), true).unwrap_err().kind, ErrorKind::Corrupt);
     }
 
     #[test]

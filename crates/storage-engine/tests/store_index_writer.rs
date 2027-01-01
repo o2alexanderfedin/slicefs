@@ -562,6 +562,57 @@ fn scattered_duplicates_cost_one_table_read_for_each_pack() {
     assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages");
 }
 
+/// The bounded batch path may overlap advisory lookups but it still reads
+/// the real pack table for each old pack, coalesces repeated hits, and puts
+/// misses in stream order. Run with SLICEFS_IO_MIB as well as without it.
+#[test]
+fn chunk_batch_preserves_pack_membership_and_order() {
+    let _dog = watchdog("chunk_batch_preserves_pack_membership_and_order", LIMIT);
+    let (p, clock) = packed(24);
+    gc(&p, &clock);
+    make_branch(&p.store, &p.tag, "batch");
+    let w = open_branch(&p.store, "batch");
+    assert!(w.is_lazy());
+    let seeds = [9, 1, 7, 9, 1, 5, 7, 5];
+    let block: Vec<_> = seeds.iter().flat_map(|&k| blob_bytes(k, BLOB)).collect();
+    let ranges: Vec<_> = (0..seeds.len()).map(|i| i * BLOB..(i + 1) * BLOB).collect();
+    let before = p.counting.pack_count().unwrap();
+    let (ids, counts) = p.counting.count(|| {
+        let ids = w.put_chunks(Arc::new(block), &ranges).unwrap();
+        w.flush().unwrap();
+        ids
+    });
+    assert_eq!(ids, seeds.iter().map(|&k| p.ids[k as usize]).collect::<Vec<_>>());
+    assert_eq!(p.counting.pack_count().unwrap(), before);
+    assert_eq!((counts.table_reads, counts.pack_lists, counts.puts), (4, 0, 0), "{counts:?}");
+
+    // A forged advisory entry has the right structure and names an existing
+    // pack but the actual table cannot prove membership. A real copy must
+    // be stored, not a hit against the unrelated pack.
+    w.close().unwrap();
+    let fake = blob_bytes(10_000, BLOB);
+    let id = p.store.object_id(&fake);
+    let ix = StoreIndex::open(&p.store, IndexCfg::of(&p.store.t)).unwrap().unwrap();
+    let Probe::Found(pack, loc) = ix.lookup(&p.ids[0]).unwrap() else {
+        panic!("expected indexed pack");
+    };
+    write_delta(&p.store, storage_engine::snapshot::Origin { writer: WriterId(77), num: 1 }, [(id, pack, loc)]).unwrap();
+    let w = open_branch(&p.store, "batch");
+    let mut block = fake.clone();
+    block.extend(blob_bytes(0, BLOB));
+    let ids = w.put_chunks(Arc::new(block), &[0..BLOB, BLOB..2 * BLOB]).unwrap();
+    assert_eq!(ids, vec![id, p.ids[0]]);
+    assert_eq!(w.get(&id).unwrap(), fake);
+    let refs: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.commit(root, 1, b"batch").unwrap();
+    w.close().unwrap();
+    gc(&p, &clock);
+    let w = open_branch(&p.store, "batch");
+    assert_eq!(w.get(&id).unwrap(), fake);
+    w.close().unwrap();
+}
+
 /// The objects of the pack list of the commit `c` (D-10): one page, or an
 /// index and its pages. Read after the count.
 fn list_objects(s: &Store, c: &Commit) -> u64 {
@@ -754,6 +805,98 @@ fn deltas_share_one_open_file() {
     for id in &ids {
         assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(..)));
     }
+}
+
+/// #729: a bounded maintenance step reduces the delta fan-out without
+/// a pack scan. A reader that listed the old keys still reads their objects,
+/// and a concurrent writer's new delta is not removed.
+#[test]
+fn compact_index_reduces_fanout_and_keeps_concurrent_delta() {
+    let _dog = watchdog("compact_index_reduces_fanout_and_keeps_concurrent_delta", LIMIT);
+    let s = mem_store(Tuning::default());
+    let entries = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let ids = absent(&s, 17);
+    let pack = entries[0].1;
+    let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+    for (k, id) in ids[..16].iter().enumerate() {
+        write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
+    }
+    let before = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    assert_eq!(before.deltas(), 16);
+    let old = delta_keys(&s);
+    let concurrent = s.clone();
+    let new_id = ids[16];
+    let mut once = true;
+    let with_hook = faulty(&s, 0, Some(Box::new(move || {
+        if once {
+            once = false;
+            write_delta(&concurrent, storage_engine::snapshot::Origin { writer: WriterId(9), num: 1 }, [(new_id, pack, loc)]).unwrap();
+        }
+    })));
+    let report = storage_engine::compact_index(&with_hook).unwrap();
+    assert_eq!(report.merged, 16);
+    assert!(report.input_bytes > 0 && report.output_bytes > 0);
+    let after = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    assert_eq!(after.deltas(), 2);
+    assert!(old.is_disjoint(&delta_keys(&s)));
+    for id in &ids[..16] {
+        assert!(matches!(before.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
+    }
+    for id in &ids {
+        assert!(matches!(after.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
+    }
+    assert_eq!(after.delta_fetches(), 2);
+    assert_eq!(storage_engine::compact_index(&s).unwrap().merged, 0);
+}
+
+/// A failed replacement key publication must not remove any source key.
+#[test]
+fn compact_index_publication_failure_leaves_all_inputs() {
+    let _dog = watchdog("compact_index_publication_failure_leaves_all_inputs", LIMIT);
+    let s = mem_store(Tuning::default());
+    let entries = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let ids = absent(&s, 16);
+    let pack = entries[0].1;
+    let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+    for (k, id) in ids.iter().enumerate() {
+        write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
+    }
+    let before = delta_keys(&s);
+    assert!(storage_engine::compact_index(&faulty(&s, 1, None)).is_err());
+    assert_eq!(delta_keys(&s), before);
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    for id in &ids {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
+    }
+    assert_eq!(storage_engine::compact_index(&s).unwrap().merged, 16);
+}
+
+/// #729: small delta objects copied to scratch need not keep their entire
+/// contents in RAM. Lookups of every ID stay local after the first GET.
+#[test]
+fn copied_deltas_keep_only_roots_and_cached_pages() {
+    let _dog = watchdog("copied_deltas_keep_only_roots_and_cached_pages", LIMIT);
+    let s = mem_store(Tuning::default());
+    let base = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let mut ids = absent(&s, 600);
+    ids.sort_unstable();
+    let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+    let name = write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: 1 }, ids.iter().map(|id| (*id, base[0].1, loc))).unwrap().unwrap();
+    assert!(name.len > 4096 && name.len <= 64 << 10, "delta bytes {}", name.len);
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    for id in &ids {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(p, _) if p == base[0].1));
+    }
+    assert_eq!(ix.delta_fetches(), 1);
+    assert!(ix.delta_resident_bytes() < 4096, "retained metadata bytes {}", ix.delta_resident_bytes());
+    assert_eq!(ix.delta_filter_bytes(), 1024);
+    let before = ix.delta_filter_skips();
+    for k in 0..100 {
+        let id = s.object_id(format!("filter-negative {k}").as_bytes());
+        assert_eq!(ix.lookup(&id).unwrap(), Probe::Miss);
+    }
+    assert!(ix.delta_filter_skips() - before >= 80);
+    assert_eq!(ix.delta_fetches(), 1, "negative filters never add backend GETs");
 }
 
 /// Gets each of `ids` through `w` and gives the counts of the gets.

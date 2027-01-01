@@ -182,14 +182,13 @@ mod tests {
         assert!(literal_codes("pub fn fail(json: bool, name: &str, e: &dyn Display, code: i32) -> ! {").is_empty(), "the item is not a call");
         assert!(literal_codes("fail(json, \"stats\", &e, gc_exit_code(&*e));").is_empty(), "gc_exit_code passes");
         let files = [
-            ("mount.rs", include_str!("mount.rs")),
-            ("offline.rs", include_str!("offline.rs")),
-            ("refs.rs", include_str!("refs.rs")),
-            ("store.rs", include_str!("store.rs")),
+            ("mount.rs", include_str!("mount.rs"), 2),
+            ("offline.rs", include_str!("offline.rs"), 9),
+            ("refs.rs", include_str!("refs.rs"), 1),
+            ("store.rs", include_str!("store.rs"), 1),
         ];
-        let found: usize = files.iter().map(|(_, text)| fail_calls(text).len()).sum();
-        assert_eq!(found, 12, "the fail( calls of the commands: mount 2, offline 8, refs 1, store 1");
-        for (name, text) in files {
+        for (name, text, expected) in files {
+            assert_eq!(fail_calls(text).len(), expected, "{name}: number of fail( calls");
             assert_eq!(literal_codes(text), Vec::<Vec<String>>::new(), "{name}: a fail( call with a code that does not go through exit_code(");
         }
     }

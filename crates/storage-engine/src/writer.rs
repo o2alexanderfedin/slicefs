@@ -1045,6 +1045,7 @@ impl Writer {
             Opened::TooManyDeltas => {
                 self.core.delta_on.store(true, Ordering::Relaxed);
                 self.index_full_opens.fetch_add(1, Ordering::Relaxed);
+                crate::collect::schedule_index_maintenance(&self.store, usize::MAX, 0);
                 return self.refresh();
             }
             Opened::Index(index) => *index,
@@ -1056,8 +1057,10 @@ impl Writer {
         if let Some((gc, _)) = self.store.gc_state()? {
             self.state().see(&gc);
         }
+        let deltas = index.deltas();
         *lock(&self.sindex) = Some(Arc::new(index));
         self.lazy.store(true, Ordering::Relaxed);
+        crate::collect::schedule_index_maintenance(&self.store, deltas, 0);
         Ok(())
     }
 
@@ -1527,12 +1530,75 @@ impl Writer {
         let mut ids: Vec<_> = ranges[..mid].iter().map(|r| hasher.id(&block[r.clone()])).collect();
         ids.extend(hash.take().0);
         let mut misses = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            self.check_upload_error()?;
-            if !self.state().hit(id, false)? && !self.map_hit(id, false)? {
-                misses.push(i);
+        let mut order: Vec<_> = (0..ids.len()).collect();
+        // A batch already in hand can share index shards and cached pages.
+        // Never wait for a future request to enlarge it. Only the advisory
+        // lookups are reordered; protected hits still pass State::hit and
+        // the misses are accepted into packs in original stream order.
+        if self.store_index().is_some() {
+            order.sort_unstable_by_key(|&i| ids[i]);
+        }
+        // Keep speculative reads independent of writer state, within the
+        // existing process-wide adaptive READ budget. The coordinator alone
+        // installs authenticated tables and notes hits against the current GC
+        // exclusions. Lean/base maps retain their normal precedence.
+        if self.map.is_none() && self.bases.is_none() && let Some(index) = self.store_index() {
+            for window in order.chunks(4) {
+                let mut work = Vec::with_capacity(window.len());
+                for &i in window {
+                    self.check_upload_error()?;
+                    if self.state().hit(&ids[i], false)? {
+                        continue;
+                    }
+                    let ix = index.clone();
+                    let id = ids[i];
+                    let ticket = crate::tasks::READ.submit(4096, move || ix.lookup(&id));
+                    work.push((i, ticket));
+                }
+                for (i, ticket) in work {
+                    self.check_upload_error()?;
+                    let id = &ids[i];
+                    let hit = match ticket {
+                        Some(ticket) => {
+                            let (probe, _charge) = ticket.take();
+                            // Even if an earlier table supplied this ID, a
+                            // speculative lost run must not hide its loss.
+                            if matches!(&probe, Ok(Probe::Lost)) {
+                                self.index_lost.fetch_add(1, Ordering::Relaxed);
+                                self.newer_index()?;
+                            }
+                            if self.state().hit(id, false)? {
+                                true
+                            } else if self.store_index().is_some_and(|current| Arc::ptr_eq(&current, &index)) {
+                                match probe? {
+                                    Probe::Found(pack, loc) => {
+                                        !matches!(self.load_pack_hint(pack, Some(loc))?, Loaded::No)
+                                            && self.state().hit(id, false)?
+                                    }
+                                    Probe::Miss | Probe::Lost => self.sibling_hit(id, false)?,
+                                }
+                            } else {
+                                // Refresh might have changed the advisory
+                                // index while a helper was in flight.
+                                self.map_hit(id, false)?
+                            }
+                        }
+                        None => self.state().hit(id, false)? || self.map_hit(id, false)?,
+                    };
+                    if !hit {
+                        misses.push(i);
+                    }
+                }
+            }
+        } else {
+            for i in order {
+                self.check_upload_error()?;
+                if !self.state().hit(&ids[i], false)? && !self.map_hit(&ids[i], false)? {
+                    misses.push(i);
+                }
             }
         }
+        misses.sort_unstable();
         let level = self.store.t.zstd_level;
         if !misses.is_empty() && !zstd::compression_level_range().contains(&level) {
             return Err(bad("the zstd level is out of range"));
@@ -1731,13 +1797,22 @@ impl Writer {
     /// [`State::hit`] (#719: a known bad copy that the index names gives no
     /// hit to a put).
     fn map_hit(&self, id: &ObjectId, any: bool) -> Result<bool> {
-        let Some(pack) = self.locate(id)? else {
+        let Some((pack, hint)) = self.locate(id)? else {
             return Ok(false);
         };
-        match self.load_pack(pack)? {
+        match self.load_pack_hint(pack, hint)? {
             Loaded::No => Ok(false),
             _ => self.state().hit(id, any),
         }
+    }
+
+    /// The final advisory source after a store-index miss. As with every
+    /// indexed hit, the actual pack table and State::hit remain authoritative.
+    fn sibling_hit(&self, id: &ObjectId, any: bool) -> Result<bool> {
+        let Some(pack) = self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)) else {
+            return Ok(false);
+        };
+        Ok(!matches!(self.load_pack(pack)?, Loaded::No) && self.state().hit(id, any)?)
     }
 
     /// The pack that the advisory maps name for the object: the dedup map and
@@ -1748,7 +1823,7 @@ impl Writer {
     /// Lock rule: it runs with no lock of this writer held, so the sibling
     /// lookup never holds the own state lock while it takes the state lock of
     /// another writer.
-    fn locate(&self, id: &ObjectId) -> Result<Option<PackName>> {
+    fn locate(&self, id: &ObjectId) -> Result<Option<(PackName, Option<Loc>)>> {
         let found = match self.map.as_ref().and_then(|m| m.find(id)) {
             Some(pack) => Some(pack),
             // D-9: the base snapshots have objects of every size.
@@ -1758,15 +1833,15 @@ impl Writer {
             },
         };
         if let Some(pack) = found {
-            return Ok(Some(pack));
+            return Ok(Some((pack, None)));
         }
-        if let Some(pack) = self.index_find(id)? {
-            return Ok(Some(pack));
+        if let Some((pack, loc)) = self.index_find(id)? {
+            return Ok(Some((pack, Some(loc))));
         }
         // MULTI-01: a durable pack of another writer of this store in this
         // process. The caller holds no state lock here, and the lookup takes
         // the state lock of one other writer at a time (see [`Siblings`]).
-        Ok(self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)))
+        Ok(self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)).map(|pack| (pack, None)))
     }
 
     /// The pack that the store index names for the object. A run that is gone
@@ -1774,12 +1849,12 @@ impl Writer {
     /// are then listed again one time: a newer manifest (a round after the
     /// open) replaces the handle, and the lookup is made again on it. With no
     /// newer manifest the answer is a miss.
-    fn index_find(&self, id: &ObjectId) -> Result<Option<PackName>> {
+    fn index_find(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
         let Some(index) = lock(&self.sindex).clone() else {
             return Ok(None);
         };
         match index.lookup(id)? {
-            Probe::Found(pack, _) => Ok(Some(pack)),
+            Probe::Found(pack, loc) => Ok(Some((pack, loc))),
             Probe::Miss => Ok(None),
             Probe::Lost => {
                 self.index_lost.fetch_add(1, Ordering::Relaxed);
@@ -1790,7 +1865,7 @@ impl Writer {
                     return Ok(None);
                 };
                 match index.lookup(id)? {
-                    Probe::Found(pack, _) => Ok(Some(pack)),
+                    Probe::Found(pack, loc) => Ok(Some((pack, loc))),
                     Probe::Miss => Ok(None),
                     Probe::Lost => {
                         self.index_lost.fetch_add(1, Ordering::Relaxed);
@@ -1866,7 +1941,8 @@ impl Writer {
         self.release_origins(&origin);
         match done {
             Ok(Some(_)) => {
-                self.delta_writes.fetch_add(1, Ordering::Relaxed);
+                let writes = self.delta_writes.fetch_add(1, Ordering::Relaxed) + 1;
+                crate::collect::schedule_index_maintenance(&self.store, 0, writes);
             }
             Ok(None) => {}
             Err(_) => {
@@ -1893,6 +1969,10 @@ impl Writer {
     /// entry unless this writer noted it, and a pack that is gone or damaged
     /// gives none either.
     fn load_pack(&self, pack: PackName) -> Result<Loaded> {
+        self.load_pack_hint(pack, None)
+    }
+
+    fn load_pack_hint(&self, pack: PackName, hint: Option<Loc>) -> Result<Loaded> {
         {
             let st = self.state();
             match st.mapped.get(&pack) {
@@ -1903,7 +1983,10 @@ impl Writer {
                 None => {}
             }
         }
-        let table = match self.store.table(pack) {
+        // Only use the short range when the advisory location would fill
+        // a one-entry pack. The table itself remains the proof of a hit.
+        let one = hint.is_some_and(|loc| loc.off == 0 && u64::from(loc.stored) + (pack::ENTRY + pack::TAIL) as u64 == pack.len);
+        let table = match self.store.table_hint(pack, one) {
             Ok(t) => t,
             // A pack that does not read gives no hits, as in a refresh.
             Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => None,
@@ -1959,8 +2042,8 @@ impl Writer {
     /// The place of an object through the store index: the pack that it names,
     /// and the table of that pack.
     fn via_index(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
-        if let Some(pack) = self.index_find(id)?
-            && !matches!(self.load_pack(pack)?, Loaded::No)
+        if let Some((pack, loc)) = self.index_find(id)?
+            && !matches!(self.load_pack_hint(pack, Some(loc))?, Loaded::No)
         {
             return self.local_place(id);
         }

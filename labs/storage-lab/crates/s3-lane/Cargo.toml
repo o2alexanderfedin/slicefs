@@ -12,3 +12,11 @@ aws-smithy-http-client = { version = "=1.5.3",default-features = false, features
 bytes = "1"
 http-body = "1"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
+
+[features]
+live-s3-tests = []
+
+[[test]]
+name = "emulator"
+path = "tests/emulator.rs"
+required-features = ["live-s3-tests"]

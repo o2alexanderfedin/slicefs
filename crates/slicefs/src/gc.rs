@@ -53,18 +53,24 @@ pub struct GcOptions {
     pub name_grace: Duration,
     /// Go on with rounds for so long (`--for`).
     pub stay: Duration,
+    /// Force a new index base even if normal coverage passes.
+    pub rebuild_index: bool,
 }
 
 impl Default for GcOptions {
     fn default() -> Self {
-        GcOptions { grace: Duration::ZERO, name_grace: Duration::from_secs(24 * 60 * 60), stay: Duration::ZERO }
+        GcOptions { grace: Duration::ZERO, name_grace: Duration::from_secs(24 * 60 * 60), stay: Duration::ZERO, rebuild_index: false }
     }
 }
 
 impl GcOptions {
     /// The options of the collector.
     pub fn collect_options(&self) -> storage_engine::CollectOptions {
-        storage_engine::CollectOptions { grace: self.grace, tombstone_grace: self.name_grace, ..storage_engine::CollectOptions::default() }
+        let mut opts = storage_engine::CollectOptions { grace: self.grace, tombstone_grace: self.name_grace, ..storage_engine::CollectOptions::default() };
+        if self.rebuild_index {
+            opts.index_rebuild_keys = 0;
+        }
+        opts
     }
 }
 
@@ -205,6 +211,16 @@ pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService 
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))
 }
 
+/// Run delta-only index maintenance using the same checked store open as
+/// GC. Deliberately do not run expiry, pack listing, or a collector round.
+pub fn compact_index(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path) -> Result<storage_engine::store_index::IndexCompaction, Box<dyn std::error::Error>> {
+    crate::content::require_store(app, store_path)?;
+    crate::header::check(app, store_path, crate::header::Want::Write)?;
+    crate::header::refuse_beside_readers(app, store_path)?;
+    let store = crate::open::collector_store(app, store_path)?;
+    Ok(storage_engine::compact_index(&store)?)
+}
+
 /// [`run_gc`], and return the lines that it prints.
 ///
 /// # Errors
@@ -272,7 +288,11 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + S
     }
     say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));
-    outcome(&total)
+    outcome(&total)?;
+    if opts.rebuild_index && total.index != storage_engine::IndexBuild::Built {
+        return Err("requested store-index rebuild did not run; check the report and retry".into());
+    }
+    Ok(())
 }
 
 /// The error of a gc round: the text "gc: " and the engine error, which is

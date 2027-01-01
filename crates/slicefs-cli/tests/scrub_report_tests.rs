@@ -480,6 +480,47 @@ fn collect_now(store: &Path) -> storage_engine::Collected {
     storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap()
 }
 
+/// #730: a damaged filter is not user-data damage; the ordinary file walk
+/// cannot see it. The forced GC repair also rebuilds when coverage is intact.
+#[test]
+fn scrub_reports_index_bytes_and_gc_can_rebuild_them() {
+    let app = common::app(None);
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("file.bin"), data(62, 256 << 10)).unwrap();
+    let store = dir.path().join("store");
+    create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    collect_now(&store);
+
+    let es = slicefs_cli::open::collector_store(&app, &store).unwrap();
+    let ix = storage_engine::store_index::StoreIndex::open(&es, storage_engine::store_index::IndexCfg::default()).unwrap().unwrap();
+    let shard = ix.manifest().shards.iter().find(|s| s.filter.is_some()).unwrap();
+    let filter = shard.filter.unwrap();
+    drop(ix);
+
+    assert_eq!(scrub(&store, false).status.code(), Some(0));
+    // Flip one byte of the filter's bitset, without touching its tail or
+    // changing the content-addressed file name.
+    let path = store.join("snap").join(filter.key.path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    drop(es);
+    let out = scrub(&store, true);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    assert_eq!(report["bad_objects"], 0, "{report}");
+    let errors = report["errors"].as_array().unwrap();
+    assert!(errors.iter().any(|e| e.as_str().is_some_and(|s| s.contains(&filter.to_string()) && s.contains("--rebuild-index"))), "{report}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["gc", "--rebuild-index"]).arg(&store).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("store index: built "));
+    let out = scrub(&store, false);
+    assert_eq!(out.status.code(), Some(0), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 /// What a mount and a collector do while `scrub` or `stats` runs (WR-02 of the
 /// Phase 41 review): the branch gets a new head without `big.bin`, and a
 /// collector round with no grace runs. With no hold it frees what only the

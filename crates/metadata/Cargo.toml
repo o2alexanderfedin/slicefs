@@ -6,6 +6,7 @@ authors = ["Alexander Fedin", "Sergey Shandar"]
 license = "MIT OR Apache-2.0"
 
 [features]
+extended-tests = []
 # Lock hold and wait times (stress harness report); forwards to the recorder.
 lock-stats = ["chunk-store/lock-stats"]
 # Lock cycle detection for stress builds; forwards to the shim crate.
@@ -34,3 +35,13 @@ storage-engine = { path = "../storage-engine", features = ["conformance"] }
 chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
+
+[[test]]
+name = "commit_bench"
+path = "tests/commit_bench.rs"
+required-features = ["extended-tests"]
+
+[[test]]
+name = "create_bench"
+path = "tests/create_bench.rs"
+required-features = ["extended-tests"]

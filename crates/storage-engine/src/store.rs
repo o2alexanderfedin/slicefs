@@ -386,11 +386,11 @@ pub struct Tuning {
     /// share one scratch file on the local disk, so they hold one open file
     /// in all, not one each. Each delta that reads holds its roots and its
     /// part of the page cache (half of `index_page_cache`, at least one page
-    /// of 16 KiB each), and a delta of 64 KiB or less is whole in RAM too:
-    /// so the RAM of the deltas is at most about `index_keys_max x 64 KiB`
-    /// plus that half (72 MiB at the defaults: 40 MiB + 32 MiB). The first
-    /// lookup of a handle reads each listed delta whole, one GET each, one
-    /// after the other. Default 640: 10 times the
+    /// of 16 KiB each). A successful local copy retains the roots and
+    /// at most a 4 KiB whole copy (rather than 64 KiB); a remote ranged
+    /// fallback retains the existing 64 KiB first read behavior. The first
+    /// lookup of a handle reads each listed delta whole, one GET each, up
+    /// to `parallel` at a time. Default 640: 10 times the
     /// delta keys at which a round of the collector rebuilds the base
     /// (`CollectOptions::index_rebuild_keys`, 64). 0 is refused.
     pub index_keys_max: usize,
@@ -827,7 +827,12 @@ impl Store {
     /// The table of a pack and its origin. `None`: the pack is gone. One wrong
     /// read is no damage.
     pub(crate) fn table(&self, name: PackName) -> Result<Option<Table>> {
-        let read = || self.again(|| pack::read_table(&*self.packs, name));
+        self.table_hint(name, false)
+    }
+
+    /// The ordinary table validation, with an advisory one-entry range size.
+    pub(crate) fn table_hint(&self, name: PackName, one_entry: bool) -> Result<Option<Table>> {
+        let read = || self.again(|| pack::read_table_hint(&*self.packs, name, one_entry));
         for _ in 0..2 {
             match read() {
                 Err(e) if e.kind == ErrorKind::Corrupt => {}

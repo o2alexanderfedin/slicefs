@@ -896,6 +896,10 @@ Options:
           store `s3://BUCKET/PREFIX` has no directory of its own: it needs this option. One
           directory can serve many stores: each store gets a folder of its own in it
 
+      --index-only
+          Compact a bounded batch of index deltas only; no pack scan or GC round. Repeat
+          periodically between full collector rounds
+
       --machine-id-file <FILE>
           A file with the id of this machine: 32 hex digits, as `/etc/machine-id`. It is used only
           when this machine has no system machine id (`/etc/machine-id`, or the platform UUID on
@@ -913,6 +917,9 @@ Options:
           file (the last 8 such chunks of a file; at most 64 MiB for all files together; the slot of
           a file is normally freed when its last handle closes). The stored bytes and the bytes that
           reads return are the same with both values
+
+      --rebuild-index
+          Force a new store-index base after scrub reports index damage
 
       --s3-endpoint <URL>
           The URL of an S3 server that is not Amazon (for a store `s3://BUCKET/PREFIX`; the s3

@@ -590,6 +590,13 @@ pub enum Cmd {
         /// nothing to do.
         #[arg(long = "for", value_name = "SECS", default_value_t = 0)]
         stay: u64,
+        /// Compact a bounded batch of index deltas only; no pack scan or GC
+        /// round. Repeat periodically between full collector rounds.
+        #[arg(long, conflicts_with_all = ["grace", "name_grace", "stay", "rebuild_index"])]
+        index_only: bool,
+        /// Force a new store-index base after scrub reports index damage.
+        #[arg(long, conflicts_with = "stay")]
+        rebuild_index: bool,
         /// Accepted, with no effect: the engine collector has one mode.
         #[arg(long, hide = true)]
         full: bool,

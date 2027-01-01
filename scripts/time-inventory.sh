@@ -118,7 +118,7 @@
 #                    or a tokio timeout in a file that pauses tokio time
 #                    (start_paused or time::pause())
 #   test-spike       any sleep in a by-hand spike: a fn of SPIKES that has a
-#                    plain #[ignore] or #[ignore = ...] attribute (a sleep in
+#                    plain #[cfg(feature = "extended-tests")] attribute (a sleep in
 #                    a closure of that fn counts; a nested fn does not). Its
 #                    reason comment is not read
 #   test-fixed-wait  "// real time: fixed wait (<tag>): <reason>", for any
@@ -143,12 +143,10 @@
 # wait (a recv_timeout of a hang guard or of a parked hook). Above a timed
 # wait it is the reason (test-watchdog); above a sleep it is no reason, and
 # the sleep is test-unmarked.
-# SPIKES (the by-hand spikes): a spike is a test with #[ignore] that measures
-# real time and that only a person runs. It is exempt from the gate only when
+# SPIKES (the by-hand spikes): a spike is a test with the extended-tests feature that measures
+# real time in its dedicated CI lane. It is exempt from the gate only when
 # its file and fn are in SPIKES and the fn has the attribute. The attribute
-# alone is no exemption, because CI runs some #[ignore] tests as child
-# processes (lease_child, temp_child, gc_hold_child, panic_child).
-# #[cfg_attr(..., ignore)] is not #[ignore].
+# alone is no exemption: the function must be in the reviewed SPIKES list.
 #
 # Output records, separated by a tab, in this order:
 #   hit <kind> <file>:<line> <class> <fn> <text>     (fn is - outside a fn)
@@ -200,10 +198,10 @@ crates/storage-cli/tests@[Crate scope]: not converted in Phase 45
 DEFERRED_END
 
 # The by-hand spikes: tests that measure real time and that only a person
-# runs (cargo test --ignored). One on each line: <file>@<fn>@<reason>. A sleep
-# in the fn is test-spike only when the fn also has an #[ignore] attribute.
+# runs (cargo test --features extended-tests). One on each line: <file>@<fn>@<reason>. A sleep
+# in the fn is test-spike only when the fn also has an #[cfg(feature = "extended-tests")] attribute.
 read -r -d '' SPIKES <<'SPIKES_END'
-crates/slicefs-cli/tests/stress_harness.rs@s5_gate_fairness@spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
+crates/slicefs-cli/tests/stress_harness.rs@s5_gate_fairness@spike S5 (Phase 18), run in the extended-test lane: it measures the real hold and wait times of the commit gate
 SPIKES_END
 
 # The polls with no time limit: a loop that waits for a state and has no
@@ -920,10 +918,10 @@ fn old() {
 }'
   run_case "F4: the old form of the reason is test-unmarked" 0 1 test-unmarked
 
-  # S1: a sleep in a listed spike fn with #[ignore] (here in a closure).
+  # S1: a sleep in a listed spike fn with #[cfg(feature = "extended-tests")] (here in a closure).
   fresh
   fixture crates/slicefs-cli/tests/stress_harness.rs '#[test]
-#[ignore = "spike S5, by hand"]
+#[cfg(feature = "extended-tests")]
 fn s5_gate_fairness() {
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -931,9 +929,9 @@ fn s5_gate_fairness() {
         });
     });
 }'
-  run_case "S1: a sleep in a listed #[ignore] spike is test-spike" 0 0 test-spike
+  run_case "S1: a sleep in a listed extended-test spike is test-spike" 0 0 test-spike
 
-  # S2: the SPIKES row alone does not exempt a fn with no #[ignore].
+  # S2: the SPIKES row alone does not exempt a fn with no #[cfg(feature = "extended-tests")].
   fresh
   fixture crates/slicefs-cli/tests/stress_harness.rs '#[test]
 fn s5_gate_fairness() {
@@ -943,16 +941,16 @@ fn s5_gate_fairness() {
         });
     });
 }'
-  run_case "S2: a listed spike fn with no #[ignore] is not a spike" 0 1 test-unmarked
+  run_case "S2: a listed spike without the extended feature is not a spike" 0 1 test-unmarked
 
-  # S3: #[ignore] alone does not exempt a fn (CI runs child entries).
+  # S3: #[cfg(feature = "extended-tests")] alone does not exempt a fn (only listed spikes are exempt).
   fresh
   fixture crates/slicefs-cli/tests/child.rs '#[test]
-#[ignore = "runs as the child of a test"]
+#[cfg(feature = "extended-tests")]
 fn temp_child() {
     std::thread::sleep(Duration::from_millis(20));
 }'
-  run_case "S3: an #[ignore] test that is not listed is not a spike" 0 1 test-unmarked
+  run_case "S3: an extended test that is not listed is not a spike" 0 1 test-unmarked
 
   # G: a test of a crate that Phase 45 does not convert.
   fresh
@@ -1324,7 +1322,7 @@ END {
     isattr = (!cmt && s ~ /^[ \t]*#\[/)
     if (isattr) {
       if (s ~ /#\[cfg\((all\()?test[,)]/ && !intest) armed = 1
-      if (s ~ /^[ \t]*#\[ignore([ \t]*=.*)?\][ \t]*$/) ignarm = 1
+      if (line ~ /^[ \t]*#\[cfg\(feature[ \t]*=[ \t]*"extended-tests"\)\][ \t]*$/) ignarm = 1
     } else if (!cmt && armed && s !~ /^[ \t]*$/) {
       armed = 0; intest = 1; tstart = depth; sawopen = 0
     }
@@ -1407,7 +1405,7 @@ AWK_END
 
 # The classes. The rules file comes first, then the spikes file, then the
 # unbounded-polls file, then the raw hits. Each prod hit gets the class of the first rule that matches; a test
-# hit in a listed spike fn with the #[ignore] mark is test-spike; each other
+# hit in a listed spike fn with the #[cfg(feature = "extended-tests")] mark is test-spike; each other
 # test hit gets the class of its mark (a fixed-wait mark of any tag is
 # test-fixed-wait). The output is the hit records, the rule, spike and fixed
 # records, then one line "counts <class>=<n> ...".

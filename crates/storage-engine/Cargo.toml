@@ -16,6 +16,7 @@ zstd.workspace = true
 libc.workspace = true
 
 [features]
+extended-tests = []
 # The backend with faults and the tests that every backend must pass.
 conformance = []
 # The index module is public, for benchmarks/index-bench and the tests of this
@@ -33,3 +34,8 @@ loom = "0.7"
 [lints.rust]
 # The model (`loom`) cfg.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[[test]]
+name = "put_bench"
+path = "tests/put_bench.rs"
+required-features = ["extended-tests"]

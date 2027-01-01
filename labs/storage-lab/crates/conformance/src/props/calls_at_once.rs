@@ -135,6 +135,65 @@ fn two_syncs(
     Ok((how, 0))
 }
 
+/// An AckDurable blob store may acknowledge log_append durably and perform
+/// no space operation at all in fsync. Such a call cannot be stopped at a
+/// space boundary. Exercise concurrent invocations instead, and end their
+/// view before dropping the session, so cleanup cannot save an acknowledged
+/// record. Only this real-storage, zero-space-call case uses this path.
+fn concurrent_no_io_fsyncs(lab: &Lab, model: CrashModel, late: bool) -> Check<bool> {
+    let world = lab.new_world(model);
+    if model != CrashModel::AckDurable || world.faults().is_some() || world.blobs().is_none() {
+        return Ok(false);
+    }
+    let view = View::of(&world);
+    let s = writer(lab, &view.world())?;
+    put(&*s, &objects(1, N, LEN))?;
+    s.log_append(&record(90)).say("log_append")?;
+    next_head(&*s, 1)?;
+    prepare(&*s, Call::Fsync, 0)?;
+    if !late {
+        prepare(&*s, Call::Fsync, 1)?;
+    }
+    let start = std::sync::Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            view.watch(None);
+            start.wait();
+            (s.fsync(), view.calls())
+        });
+        let second = scope.spawn(|| -> Check {
+            start.wait();
+            if late {
+                prepare(&*s, Call::Fsync, 1)?;
+            }
+            s.fsync().say("second fsync")
+        });
+        let first = first.join().map_err(|_| "first fsync panicked".to_string())?;
+        let second = second.join().map_err(|_| "second fsync panicked".to_string())?;
+        Ok::<_, String>((first, second))
+    })?;
+    first.0.say("first fsync")?;
+    second?;
+    if !first.1.is_empty() {
+        return Err("the no-space-call fsync unexpectedly accessed storage".into());
+    }
+    view.end();
+    drop(s);
+    let s = restart(lab, &world)?;
+    let (number, _) = head_number(&*s)?;
+    if number != 1 {
+        return Err("the committed head changed across fsyncs".into());
+    }
+    let records = replay(&*s)?;
+    for i in 0..2 {
+        if !records.contains(&record(i)) {
+            return Err(format!("call {i}: the record is lost after its fsync"));
+        }
+    }
+    all_there(&*s, &objects(1, N, LEN), "committed before")?;
+    Ok(true)
+}
+
 fn sync_cases(lab: &Lab, model: CrashModel, cases: &mut Cases) {
     use Call::{Barrier, Commit, Fsync};
     for pair in [
@@ -149,6 +208,9 @@ fn sync_cases(lab: &Lab, model: CrashModel, cases: &mut Cases) {
             let name = format!("{:?} beside {:?}, writes late {late}", pair.1, pair.0);
             let run = || -> Check<bool> {
                 let (_, calls) = two_syncs(lab, model, pair, late, None)?;
+                if calls == 0 && pair == (Fsync, Fsync) {
+                    return concurrent_no_io_fsyncs(lab, model, late);
+                }
                 let mut stopped = 0;
                 for at in stops(calls, STOPS) {
                     let (how, _) = two_syncs(lab, model, pair, late, Some(at))

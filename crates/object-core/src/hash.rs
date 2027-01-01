@@ -261,7 +261,7 @@ mod tests {
     /// check): over 1,000 MB/s means a hardware path, about 250 MB/s the
     /// soft path. Run it in release mode.
     #[test]
-    #[ignore = "by hand: prints the SHA-256 speed of 8 KiB blocks"]
+    #[cfg(feature = "extended-tests")]
     fn sha256_speed() {
         let block: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         let start = std::time::Instant::now();

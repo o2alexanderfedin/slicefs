@@ -36,7 +36,6 @@ fn run(label: &str, n: u64, files_per_dir: u64) {
 }
 
 #[test]
-#[ignore]
 fn create_cost() {
     run("100/dir ", 40_000, 100);
     run("2000/dir", 8_000, 2_000);

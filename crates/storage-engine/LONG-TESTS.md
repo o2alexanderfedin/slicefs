@@ -1,6 +1,6 @@
 # Long tests of the engine
 
-A long test is `#[ignore]` and runs by hand. The peak of memory counts on
+Long tests use the explicitly scheduled `extended-tests` feature. The peak of memory counts on
 Linux only, so run these in Docker (the host, macOS, keeps freed memory).
 
 ## big_objects_memory_1gib
@@ -22,8 +22,8 @@ so the peak of other tests does not count. The gate form,
 
 ```text
 docker run --rm -v "$PWD":/src:ro -v slicefs-target:/target -e CARGO_TARGET_DIR=/target \
-  slicefs-fusetest bash -c 'cd /src && cargo test -q --release -p storage-engine \
-  --test big_objects -- --ignored --nocapture big_objects_memory_1gib'
+  slicefs-fusetest bash -c 'cd /src && cargo test -q --release -p storage-engine --features extended-tests \
+  --test big_objects -- --nocapture big_objects_memory_1gib'
 ```
 
 The test prints `BIGMEM total_mib=<n> grew_mib=<m>`.

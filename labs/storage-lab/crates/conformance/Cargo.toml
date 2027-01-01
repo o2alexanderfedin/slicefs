@@ -11,3 +11,6 @@ lab-world = { path = "../world" }
 [dev-dependencies]
 lab-devices = { path = "../devices" }
 lab-stub = { path = "../stub" }
+
+[features]
+extended-tests = []

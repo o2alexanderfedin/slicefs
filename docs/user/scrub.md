@@ -270,3 +270,31 @@ Metadata:
 - An `unreadable metadata` entry with `(listing incomplete below here)`
   tells you that the files below that path are not listed. They can also be
   damaged. Restore all of them from a backup, with the steps above.
+
+### Advisory store-index integrity
+
+Scrub also checks the format-11 store index: each object referenced by the
+newest supported manifest (base runs and filters) and each listed delta. It
+streams the object's bytes and compares their hash with its content-addressed
+name, so corruption in an unused filter page or location page is found too.
+The delta listing is paginated and a snapshot is streamed, not held whole in
+memory. A newer manifest version is not interpreted by this check. If GC
+retires a key while scrub reads its object, the read failure is not reported
+as damage to an active index.
+
+Index findings appear in the existing `errors` list (and make the exit status
+1); they do not imply that any file or user-data object is damaged. A failure
+to verify because of backend I/O should be investigated and scrub retried.
+For a damaged or missing named index object, run:
+
+```sh
+slicefs gc --rebuild-index STORE
+slicefs scrub STORE
+```
+
+The explicit rebuild requests a new base even if ordinary GC's coverage
+check passes. It uses the normal collector protocol and can rebuild in each
+physical GC round of this repair command; `--for` cannot be combined with it.
+An unsupported newer index, an exhausted build number or a busy collector
+can prevent the requested rebuild. Check the command's report before
+retrying scrub. A rebuild is not a repair of damaged user-data packs.

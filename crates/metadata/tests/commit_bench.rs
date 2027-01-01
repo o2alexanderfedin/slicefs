@@ -1,10 +1,11 @@
 //! Measures DictMetadataStore::commit() time against the number of files
-//! (issue #18). Run: cargo test --release -p metadata --test commit_bench -- --ignored --nocapture
+//! (issue #18). Run: cargo test --release -p metadata --features extended-tests --test commit_bench -- --nocapture
 //!
 //! `one_change_commit_at_scale` is the PMAP-07 commit benchmark: N files, then
 //! K one-change commits, each timed in wall time and thread CPU time. It uses
-//! only API that exists in this tree and in tag `v2.3.0`, so the same file
-//! builds in both; the nodes of a commit come from the per-tree report module
+//! the test-only raw manifest helper to seed synthetic keys without bypassing
+//! production checks. The historical v2.3.0 runner adapts this one fixture
+//! call to the old API; commit nodes come from the per-tree report module
 //! `support/pmap07_report.rs`. Run by `scripts/prolly-bench/pmap07.sh`.
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -41,7 +42,6 @@ fn na<T: std::fmt::Display>(v: Option<T>, prec: usize) -> String {
 }
 
 #[test]
-#[ignore]
 fn commit_time_vs_file_count() {
     for &n in &[1_000u64, 10_000, 78_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -56,7 +56,7 @@ fn commit_time_vs_file_count() {
             let ino = meta.create_inode(&m).unwrap();
             meta.link(dirs[(i % dirs.len() as u64) as usize], &format!("f{i}"), ino).unwrap();
             let d = slicefs_traits::key::ObjectKey::example((i as u32).wrapping_mul(2654435761));
-            meta.set_manifest(ino, &[d]).unwrap();
+            metadata::testkit::set_raw_manifest(&meta, ino, &[d]).unwrap();
         }
         let t = Instant::now();
         meta.commit().unwrap();
@@ -76,7 +76,6 @@ fn commit_time_vs_file_count() {
 /// change each. Env: `PMAP07_N` (default 1,000,000), `PMAP07_SAMPLES` (11),
 /// `PMAP07_LABEL` (`this`). Lines: `seed ...`, `sample ...`, `summary ...`.
 #[test]
-#[ignore]
 fn one_change_commit_at_scale() {
     let n = env_or("PMAP07_N", 1_000_000);
     let samples = env_or("PMAP07_SAMPLES", 11);
@@ -96,7 +95,7 @@ fn one_change_commit_at_scale() {
         let ino = meta.create_inode(&m).unwrap();
         meta.link(dirs[(i % dirs.len() as u64) as usize], &format!("f{i}"), ino).unwrap();
         let d = slicefs_traits::key::ObjectKey::example((i as u32).wrapping_mul(2654435761));
-        meta.set_manifest(ino, &[d]).unwrap();
+        metadata::testkit::set_raw_manifest(&meta, ino, &[d]).unwrap();
     }
     let seed_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();

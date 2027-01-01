@@ -125,6 +125,7 @@ crates/storage-engine/src/reader[.]rs@open@SnapFile::open@not-storage@the open o
 crates/storage-engine/src/dedup[.]rs@open@SnapFile::open_with@not-storage@the open of a base snapshot object of a lean writer (SnapFile, D-9): a backend read, no std::fs call
 crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs@snap_write|upload_snap|send_parts@std::fs::File@host-local@the spool file of a snapshot object that a backend stores, host scratch
 crates/storage-engine/src/store_index[.]rs@write@*@host-local@the spool file of a store index filter object, host scratch, sent to the backend (#709)
+crates/storage-engine/src/store_index[.]rs@compact_deltas@SnapFile::open_with@not-storage@the delta-only index maintenance opens a snapshot through the storage backend (#729)
 crates/storage-engine/src/conformance/counting[.]rs@*@*@host-local@a counting backend wrapper of the conformance feature (tests only); it passes the spool file of a snapshot object to the backend it wraps
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch
 crates/chunk-store/src/engine[.]rs@prepare@create_dir_all[(]&store[.]scratch[)]@host-local@the scratch dir of the chunk store

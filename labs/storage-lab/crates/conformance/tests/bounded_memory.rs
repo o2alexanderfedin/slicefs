@@ -23,7 +23,7 @@ fn bounded_memory_64mib() {
 }
 
 #[test]
-#[ignore = "long: see LONG-TESTS.md"]
+#[cfg(feature = "extended-tests")]
 fn bounded_memory_1gib() {
     run(Scale::Full);
 }

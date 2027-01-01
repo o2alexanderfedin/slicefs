@@ -118,7 +118,7 @@ fn a_tag_is_made_one_time() {
 /// parse of the node and one lookup per link. Run by hand in Docker, release:
 /// `cargo test --release -p chunk-store --test put_kind_tests -- --ignored --nocapture`.
 #[test]
-#[ignore = "a measurement: run by hand in release"]
+#[cfg(feature = "extended-tests")]
 fn the_cost_of_a_node_write_over_a_plain_put() {
     use std::time::Instant;
     for entries in [64usize, 512, 4096] {

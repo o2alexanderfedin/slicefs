@@ -24,3 +24,11 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 tempfile.workspace = true
 # The stub tests run on paused time (`start_paused`, `advance`).
 tokio = { version = "1", default-features = false, features = ["rt", "time", "test-util"] }
+
+[features]
+live-s3-tests = []
+
+[[test]]
+name = "emulator"
+path = "tests/emulator.rs"
+required-features = ["live-s3-tests"]

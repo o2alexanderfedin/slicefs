@@ -30,7 +30,7 @@ fn some_properties_on_a_tiny_server() {
 /// `bounded_memory` moves 64 MiB, and the server of the test holds them in
 /// RAM.
 #[test]
-#[ignore = "6 minutes"]
+#[cfg(feature = "extended-tests")]
 fn all_properties_on_a_tiny_server() {
     run(|name| !["abandoned_uploads", "bounded_memory"].contains(&name));
 }

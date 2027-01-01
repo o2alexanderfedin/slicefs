@@ -17,3 +17,11 @@ tokio = { version = "1", default-features = false, features = ["time"] }
 [dev-dependencies]
 lab-conformance = { path = "../conformance" }
 tempfile = "3"
+
+[features]
+live-s3-tests = []
+
+[[test]]
+name = "emulator"
+path = "tests/emulator.rs"
+required-features = ["live-s3-tests"]

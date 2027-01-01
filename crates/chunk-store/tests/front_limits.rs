@@ -81,7 +81,7 @@ fn build_and_measure(name: &str, gib: u64) {
     let write_peak = resident() >> 20;
     println!("built {gib} GiB in {:.1} s, write peak RSS {write_peak} MiB", started.elapsed().as_secs_f64());
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([TEST, "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, dir.path().join("store"))
         .env("SLICEFS_LIMITS_PROFILE", name)
         .env("SLICEFS_LIMITS_DIR", dir.path())
@@ -120,7 +120,6 @@ fn open_and_report(store: &Path, name: &str) {
 }
 
 #[test]
-#[ignore = "long: see LONG-TESTS.md"]
 fn front_open_of_a_10gb_store() {
     let name = std::env::var("SLICEFS_LIMITS_PROFILE").unwrap_or_else(|_| "default".into());
     if let Some(store) = std::env::var_os(CHILD) {

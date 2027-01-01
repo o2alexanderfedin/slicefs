@@ -36,6 +36,7 @@ mod stall;
 mod snap_file;
 mod store;
 pub mod store_index;
+pub mod index_scrub;
 pub mod tasks;
 mod writer;
 
@@ -49,7 +50,7 @@ pub use busy::{BusyCounters, BusySnapshot};
 pub use stall::{HandBack, OwnStall, Stall, StallVerdict, StopFlag, progress_at};
 pub use reserve::{OwnerScope, SlotReservation};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
-pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until};
+pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until, compact_index};
 pub use dedup::DedupMap;
 pub use error::{Error, Result};
 pub use fetch::Fetched;

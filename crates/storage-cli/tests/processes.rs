@@ -3,7 +3,7 @@
 //! what is not needed is free.
 //!
 //! The normal run is short and on a directory. By hand:
-//! `PROCESS_SECONDS=120 cargo test -p storage-cli --test processes -- --ignored`
+//! `PROCESS_SECONDS=120 cargo test -p storage-cli --features live-s3-tests --test processes -- --exact an_s3_server`
 //! with the variables S3_LANE_ENDPOINT, S3_LANE_ACCESS_KEY and
 //! S3_LANE_SECRET_KEY for an S3 server.
 
@@ -331,13 +331,13 @@ fn a_directory() {
 }
 
 #[test]
-#[ignore = "long: 16 writers"]
+#[cfg(feature = "extended-tests")]
 fn a_directory_with_many_writers() {
     directory(seconds(60), 16);
 }
 
 #[test]
-#[ignore = "needs an S3 server"]
+#[cfg(feature = "live-s3-tests")]
 fn an_s3_server() {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
     let dir = tempfile::tempdir().unwrap();

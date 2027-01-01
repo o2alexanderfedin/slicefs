@@ -867,14 +867,20 @@ fn record(store: &Path) -> Recorded {
     Recorded { dumps }
 }
 
-/// The files are as recorded, and scrub passes.
-fn same_store(before: &Recorded, store: &Path) {
-    let app = common::app(None);
+/// The user-visible files are as recorded, independently of advisory index
+/// diagnostics.
+fn same_files(before: &Recorded, store: &Path) {
     let now = record(store);
     assert_eq!(now.dumps.len(), before.dumps.len());
     for (i, (a, b)) in before.dumps.iter().zip(&now.dumps).enumerate() {
         assert!(a == b, "root {i}: {:#?}", common::first_differences(a, b, 5));
     }
+}
+
+/// The files are as recorded, and scrub passes.
+fn same_store(before: &Recorded, store: &Path) {
+    same_files(before, store);
+    let app = common::app(None);
     slicefs_cli::scrub::run_scrub(&app, store, false).unwrap();
 }
 
@@ -2994,16 +3000,30 @@ fn with_index(store: &Path, state: IndexState) {
 }
 
 /// The rule "rehash always works", on `store` with an index: around the
-/// dry run, `record` and `same_store` (with scrub of the source) and the tree
-/// of the files show no change, and the dry run makes no new store and no
-/// index folder; the real run copies (`copy_and_compare` with no path: every
-/// kept ref keeps its files); the copy has no store index until its first gc.
-fn rehash_with_index(store: &Path) {
+/// dry run, `record` and the tree of the files show no change. The source
+/// scrub separately reports deliberately damaged index metadata, without
+/// reporting bad user objects. The real run copies every kept ref, even
+/// with the damaged index still present; the copy has no index until GC.
+fn rehash_with_index(store: &Path, state: IndexState) {
     let before = record(store);
     let files = tree(store);
     rehash(store, "sha256", true);
-    same_store(&before, store);
+    same_files(&before, store);
     assert_eq!(tree(store), files, "the dry run changes no file");
+    let app = common::app(None);
+    let scrub = slicefs_cli::scrub::run_scrub(&app, store, false);
+    if matches!(state, IndexState::Damaged) {
+        // Scrub now diagnoses index corruption and may publish an advisory
+        // repair request. Do not run GC here: rehash must work while the
+        // damaged index remains, and the dry run itself was read-only.
+        let err = scrub.expect_err("the intentionally damaged index must be diagnosed");
+        let damage = err.downcast_ref::<slicefs_cli::scrub::DamageFound>().expect("scrub found damage, not an I/O error");
+        assert_eq!(damage.bad_objects, 0, "advisory metadata is not user-data damage");
+        assert!(damage.errors > 0);
+    } else {
+        scrub.unwrap();
+        assert_eq!(tree(store), files, "clean scrub changes no file");
+    }
     let dst = copy_and_compare(store, &[]);
     assert!(!dst.join("sindex").exists(), "the copy has no store index until its first gc");
 }
@@ -3057,7 +3077,7 @@ fn rehash_works_with_a_complete_index_on_each_store_state() {
     ];
     each_state(states, &|store| {
         with_index(store, IndexState::Complete);
-        rehash_with_index(store);
+        rehash_with_index(store, IndexState::Complete);
     });
 }
 
@@ -3077,6 +3097,6 @@ fn rehash_works_with_a_partial_or_damaged_index() {
         let name = std::thread::current().name().unwrap_or_default().to_owned();
         let state = if name.ends_with("-partial") { IndexState::Partial } else { IndexState::Damaged };
         with_index(store, state);
-        rehash_with_index(store);
+        rehash_with_index(store, state);
     });
 }

@@ -78,7 +78,7 @@ passes! {
 macro_rules! long {
     ($($name:ident)*) => {
         $(#[test]
-        #[ignore = "long: thousands of requests"]
+        #[cfg(feature = "extended-tests")]
         fn $name() {
             check(stringify!($name));
         })*

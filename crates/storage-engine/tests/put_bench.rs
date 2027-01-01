@@ -53,7 +53,6 @@ fn run(root: &Path, threads: usize) -> f64 {
 }
 
 #[test]
-#[ignore = "bench: run by hand in Docker"]
 fn put_bench_8k_objects() {
     let base = std::env::var_os("PUTBENCH_DIR").map(std::path::PathBuf::from);
     for threads in [1, 4, 8] {

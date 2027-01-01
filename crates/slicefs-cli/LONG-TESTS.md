@@ -1,16 +1,16 @@
 # Long tests of slicefs-cli
 
-A long test is `#[ignore]`. You run it by hand. The peak of memory is valid on
+Long S3 tests run in the explicit live-service CI lane. The peak of memory is valid on
 Linux only, because the host (macOS) keeps freed memory. Run these tests in
 Docker.
 
-The tests need the cargo feature `s3` and an S3 emulator (VersityGW or RustFS).
+The tests need the cargo feature `live-s3-tests` and an S3 emulator (VersityGW or RustFS).
 `scripts/storage-s3/emulator.sh` starts a server and sets the variables that
-the tests read. The script skips the long tests by name.
+the tests read. The script runs the long tests as well.
 
 | Name | Command (the part after `--`) | Time guess | Status |
 | ---- | ----------------------------- | ---------- | ------ |
-| `front_streams_1gib_on_s3_with_bounded_memory` | `--ignored --nocapture --test-threads 1 front_streams_1gib` | 1 min | RUN 2026-12-06 on Linux in Docker (debug build), VersityGW and RustFS: 1024 MiB in, 256 MiB read back. The memory grew by 4 MiB after the warm-up. Peak RSS was 96 and 95 MiB (bound: 160 MiB). |
+| `front_streams_1gib_on_s3_with_bounded_memory` | `--nocapture --test-threads 1 front_streams_1gib` | 1 min | RUN 2026-12-06 on Linux in Docker (debug build), VersityGW and RustFS: 1024 MiB in, 256 MiB read back. The memory grew by 4 MiB after the warm-up. Peak RSS was 96 and 95 MiB (bound: 160 MiB). |
 
 ## The 1 GiB test on S3
 
@@ -37,6 +37,6 @@ docker run --rm --network sl-s3 -v "$PWD":/src:ro -v slicefs-target:/target -e C
   -e S3_LANE_ENDPOINT=http://sl-s3-emu:9000 -e S3_LANE_ACCESS_KEY=storage-access-key \
   -e S3_LANE_SECRET_KEY=storage-secret-key -e AWS_ACCESS_KEY_ID=storage-access-key \
   -e AWS_SECRET_ACCESS_KEY=storage-secret-key -e AWS_REGION=us-east-1 slicefs-fusetest \
-  bash -c 'cd /src && cargo test -q -p slicefs-cli --features s3 --test s3_front_tests -- --ignored --nocapture --test-threads 1 front_streams_1gib'
+  bash -c 'cd /src && cargo test -q -p slicefs-cli --features live-s3-tests --test s3_front_tests -- --nocapture --test-threads 1 front_streams_1gib'
 docker rm -f -v sl-s3-emu; docker network rm sl-s3
 ```
