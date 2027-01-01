@@ -81,7 +81,7 @@ pub fn options(command: Cmd, config: &Config, json: bool) -> MountOptions {
 /// other than `mount` does not change.
 pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
     match command {
-        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, stall_limit, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
+        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, stall_limit, step_fallback, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
             mountpoint,
             store,
             noatime: c.noatime.unwrap_or(noatime),
@@ -102,6 +102,9 @@ pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
             meta_cache_size: c.meta_cache_size.unwrap_or(meta_cache_size),
             workers: c.workers.or(workers),
             stall_limit: c.stall_limit.or(stall_limit),
+            // `write.step_fallback` is not a key of `config.mount`: the flag is
+            // already in the `Config` (`config_file::load`), so it stays as given.
+            step_fallback,
             root,
             commit,
             temp,
@@ -293,6 +296,18 @@ mod tests {
         let stall = dir.path().join("stall.toml");
         std::fs::write(&stall, "[mount]\nstall_limit = 30\n").unwrap();
         assert_eq!(given(&loaded(&["--config", stall.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[])), want);
+        // Phase 72: the step fallback is a value of the whole store (the
+        // policy of the first mount serves every root of the store process),
+        // from a flag, a variable or a key of the file.
+        assert_eq!(value(&none, "--step-fallback"), "3", "the default of the store process");
+        assert_eq!(value(&loaded(&[&base[..], &["--step-fallback", "off"]].concat(), &[]), "--step-fallback"), "off");
+        assert_eq!(given(&loaded(&[&base[..], &["--step-fallback", "off"]].concat(), &[])), vec![("--step-fallback", "off".to_owned())]);
+        let want = vec![("--step-fallback", "5".to_owned())];
+        assert_eq!(given(&loaded(&base, &[("SLICEFS_WRITE_STEP_FALLBACK", "5")])), want);
+        let step = dir.path().join("step.toml");
+        std::fs::write(&step, "[write]\nstep_fallback = 5\n").unwrap();
+        assert_eq!(given(&loaded(&["--config", step.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[])), want);
+        assert_eq!(value(&loaded(&["--config", step.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[]), "--step-fallback"), "5");
     }
 
     /// D3: the options of one root are never values of the whole store.

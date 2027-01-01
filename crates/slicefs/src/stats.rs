@@ -184,19 +184,29 @@ impl From<storage_engine::BusySnapshot> for BusySources {
     }
 }
 
-/// The counters that the live mount of a store answers to `stats`. Later
-/// live counters (for example the Phase 72 step counters) go here, next to
-/// `busy_sources`.
+/// The counters that the live mount of a store answers to `stats`.
+/// `busy_sources` counts the busy errors by source. `steps_dropped` and
+/// `step_fallbacks` are not busy sources and are flat keys next to it (the
+/// place that this doc reserved for them is now used). A dropped step is a
+/// write step, at one of the four write sites, that another request of the
+/// same file changed while it ran; SliceFS tries it again. A fallback is a
+/// step that ran with the file locked, after `write.step_fallback` dropped
+/// steps in a row. `#[serde(default)]`: a `live` object without a key gives
+/// 0, and a client that knows fewer keys parses the new object (no
+/// `deny_unknown_fields`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveStats {
     pub busy_sources: BusySources,
+    pub steps_dropped: u64,
+    pub step_fallbacks: u64,
 }
 
 impl LiveStats {
     /// The values of `c` now.
     pub fn of(c: &storage_engine::BusyCounters) -> LiveStats {
-        LiveStats { busy_sources: c.snapshot().into() }
+        let snap = c.snapshot();
+        LiveStats { busy_sources: snap.into(), steps_dropped: snap.steps_dropped, step_fallbacks: snap.step_fallbacks }
     }
 }
 
@@ -465,7 +475,7 @@ pub fn store_stats_with(
 }
 
 /// The stats in human-readable tabular format, one line each.
-fn human_stats(stats: &StoreStats) -> String {
+pub(crate) fn human_stats(stats: &StoreStats) -> String {
     use std::fmt::Write;
     let mut o = String::new();
     let _ = writeln!(o, "SliceFS Store Statistics");
@@ -508,6 +518,8 @@ fn human_stats(stats: &StoreStats) -> String {
             ("Gate deadline", b.gate_deadline),
             ("Parked-queue space", b.parked_queue_space),
             ("Busy limit", b.busy_limit),
+            ("Steps dropped", live.steps_dropped),
+            ("Step fallbacks", live.step_fallbacks),
         ];
         for (label, n) in rows {
             let _ = writeln!(o, "  {label:<18} : {n}");
@@ -809,12 +821,48 @@ mod tests {
         let mut stats = store_stats(&app, dir.path()).unwrap();
         let plain = human_stats(&stats);
         assert!(!plain.contains("Live mount counters") && !plain.contains("Gate deadline"), "{plain}");
-        stats.live = Some(LiveStats { busy_sources: BusySources { slot_wait: 1, step_wait: 2, step_tries: 3, request_deadline: 4, gate_deadline: 5, parked_queue_space: 6, busy_limit: 7 } });
+        stats.live = Some(LiveStats {
+            busy_sources: BusySources { slot_wait: 1, step_wait: 2, step_tries: 3, request_deadline: 4, gate_deadline: 5, parked_queue_space: 6, busy_limit: 7 },
+            steps_dropped: 8,
+            step_fallbacks: 9,
+        });
         let out = human_stats(&stats);
         assert!(out.contains("Live mount counters\n"), "{out}");
-        for (label, n) in [("Slot wait", 1), ("Step wait", 2), ("Step tries", 3), ("Request deadline", 4), ("Gate deadline", 5), ("Parked-queue space", 6), ("Busy limit", 7)] {
+        let rows = [("Slot wait", 1), ("Step wait", 2), ("Step tries", 3), ("Request deadline", 4), ("Gate deadline", 5), ("Parked-queue space", 6), ("Busy limit", 7), ("Steps dropped", 8), ("Step fallbacks", 9)];
+        for (label, n) in rows {
             assert!(out.lines().any(|l| l.trim_start().starts_with(label) && l.ends_with(&format!(": {n}"))), "{label} {n} in {out}");
         }
+        let section = out.split("Live mount counters\n").nth(1).unwrap();
+        assert_eq!(section.lines().count(), 9, "nine rows: {section}");
+    }
+
+    /// An old `live` object (only `busy_sources`) parses with 0 step counters,
+    /// and so does an empty one.
+    #[test]
+    fn an_old_live_object_gives_zero_step_counters() {
+        let old = r#"{"busy_sources":{"slot_wait":1,"step_wait":0,"step_tries":2,"request_deadline":0,"gate_deadline":0,"parked_queue_space":0,"busy_limit":0}}"#;
+        let live: LiveStats = serde_json::from_str(old).expect("an old live object parses");
+        assert_eq!((live.busy_sources.slot_wait, live.busy_sources.step_tries), (1, 2));
+        assert_eq!((live.steps_dropped, live.step_fallbacks), (0, 0));
+        assert_eq!(serde_json::from_str::<LiveStats>("{}").unwrap(), LiveStats::default());
+    }
+
+    /// An old client knows only `busy_sources` (`#[serde(default)]`, no
+    /// refusal of unknown keys): it parses the new object.
+    #[test]
+    fn an_old_client_parses_the_new_live_object() {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default)]
+        struct OldLive {
+            busy_sources: BusySources,
+        }
+        let new = LiveStats { busy_sources: BusySources { slot_wait: 4, ..Default::default() }, steps_dropped: 3, step_fallbacks: 1 };
+        let json = serde_json::to_string(&new).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["steps_dropped"].as_u64(), v["step_fallbacks"].as_u64()), (Some(3), Some(1)), "flat keys: {json}");
+        let old: OldLive = serde_json::from_str(&json).expect("the old client parses the new object");
+        assert_eq!(old.busy_sources.slot_wait, 4);
+        assert_eq!(serde_json::from_str::<LiveStats>(&json).unwrap(), new, "the new client round-trips");
     }
 
     // ── StoreStats JSON serialization ────────────────────────────────────────

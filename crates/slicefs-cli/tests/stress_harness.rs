@@ -169,8 +169,14 @@ struct Config {
     crash: bool,
     /// Drop every k-th unlocked step (`test_drop_every`; 0: off).
     drop_every: usize,
+    /// The rule for dropped steps of the file system (`write.step_fallback`,
+    /// #655). `None`: the default of the file system (`After(3)`).
+    step_fallback: Option<slicefs::StepFallback>,
     /// Dirty limit of each open file in KiB (`test_set_dirty_limit`; 0: unchanged).
     dirty_limit_kib: usize,
+    /// One-file mode: worker 0 runs only fsyncs of the file, one after the
+    /// other, while the other workers write and read (an fsync loop).
+    fsync_loop: bool,
     /// True: the run is on the system clock (`long_run` and the spikes).
     /// False: on a `ManualClock` that the ops move (the default suite).
     real_time: bool,
@@ -193,8 +199,11 @@ impl Config {
     /// `STRESS_SECS` (1..=3600, default 60), `STRESS_FILE_MIB` (1..=4096,
     /// default 64), `STRESS_SEED`, `STRESS_SERIALIZE` (0 or 1, default 1),
     /// `STRESS_DROP_EVERY` (0..=1000, default 0: drop every k-th unlocked
-    /// step) and `STRESS_DIRTY_LIMIT_KIB` (0..=1048576, default 0: the limit
-    /// is unchanged). `STRESS_MODE` is read by `modes_from_env`.
+    /// step), `STRESS_STEP_FALLBACK` (`off` or a number of 1 or more, default:
+    /// the default of the file system; a test-only variable that sets the
+    /// rule for dropped steps, see `step_fallback_from_env`) and
+    /// `STRESS_DIRTY_LIMIT_KIB` (0..=1048576, default 0: the limit is
+    /// unchanged). `STRESS_MODE` is read by `modes_from_env`.
     fn from_env(defaults: Config) -> Config {
         let secs = env_num("STRESS_SECS", 60, 1, 3600);
         let file_bytes = env_num("STRESS_FILE_MIB", 64, 1, 4096) << 20;
@@ -209,9 +218,27 @@ impl Config {
             serialize: env_num("STRESS_SERIALIZE", 1, 0, 1) == 1,
             watchdog: Duration::from_secs(secs + 60 + verify_secs),
             drop_every: env_num("STRESS_DROP_EVERY", 0, 0, 1000) as usize,
+            step_fallback: step_fallback_from_env(),
             dirty_limit_kib: env_num("STRESS_DIRTY_LIMIT_KIB", 0, 0, 1 << 20) as usize,
             real_time: true,
             ..defaults
+        }
+    }
+}
+
+/// `STRESS_STEP_FALLBACK`: `off` (the old rule: EIO after 16 dropped steps in
+/// a row) or a number K of 1 or more (the next step runs locked after K
+/// dropped steps in a row). Unset: `None`, the default of the file system.
+/// The value is only ever used as this rule, never as a path or a command.
+#[cfg(feature = "extended-tests")]
+fn step_fallback_from_env() -> Option<slicefs::StepFallback> {
+    let s = std::env::var("STRESS_STEP_FALLBACK").ok()?;
+    match s.trim() {
+        "off" => Some(slicefs::StepFallback::Off),
+        n => {
+            let k: u32 = n.parse().unwrap_or_else(|_| panic!("STRESS_STEP_FALLBACK must be `off` or a number of 1 or more"));
+            assert!(k >= 1, "STRESS_STEP_FALLBACK must be `off` or a number of 1 or more, got {k}");
+            Some(slicefs::StepFallback::After(k))
         }
     }
 }
@@ -569,6 +596,8 @@ struct Ctx {
     /// The disk syncs (`FileSync::Full`) that the worker and commit threads
     /// of the run made (`storage::syncs_on_this_thread`).
     syncs: AtomicU64,
+    /// The fsyncs that ran while another handler call ran (inside the gate).
+    fsync_overlaps: AtomicUsize,
 }
 
 /// What `run` returns: the context, the many-files models, the mismatches and
@@ -578,6 +607,10 @@ struct Outcome {
     models: Vec<ThreadModel>,
     mismatches: Vec<Mismatch>,
     report: Report,
+    /// The step counters (#655) when the setup was over and the workers had
+    /// not begun: a case that asserts the steps of the workers takes the
+    /// difference to the counters at the end.
+    setup_steps: storage_engine::BusySnapshot,
 }
 
 /// What a worker returns.
@@ -664,6 +697,9 @@ impl Ctx {
         hs.gate_wait.saturating_record(ns(acquired - w));
         let n = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_inflight.fetch_max(n, Ordering::SeqCst);
+        if kind == Kind::Fsync && n > 1 {
+            self.fsync_overlaps.fetch_add(1, Ordering::SeqCst);
+        }
         let r = f();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let op_ns = ns(acquired.elapsed());
@@ -752,7 +788,11 @@ impl Ctx {
             if !self.keep_going(out.len()) {
                 break;
             }
-            if rng.below(25) == 0 {
+            if self.cfg.fsync_loop && t == 0 {
+                // The fsync loop: only fsyncs of the file, at the same time as
+                // the writes of the other workers.
+                self.fsync_fh(hs, one.ino, fh, &mut out);
+            } else if rng.below(25) == 0 {
                 self.fsync_fh(hs, one.ino, fh, &mut out);
             } else if !owned.is_empty() && rng.below(100) < 60 {
                 let first = owned[rng.below(owned.len())] * STRIPE;
@@ -1358,10 +1398,14 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
     if let Some(m) = &manual {
         let _ = progress.clock.set(Arc::clone(m));
     }
-    let fs = match &manual {
+    let mut fs = match &manual {
         Some(m) => common::new_fs_on(&manual_app_of(m, &rig), dir.path(), cfg.wal.clone()),
         None => new_fs(dir.path(), cfg.wal.clone()),
     };
+    // The rule for dropped steps is set before the file system is shared.
+    if let Some(f) = cfg.step_fallback {
+        fs.set_step_policy(slicefs::step_policy::policy_of(f));
+    }
     let clock = fs.clock();
     if let Some(m) = &manual {
         assert!(std::ptr::addr_eq(Arc::as_ptr(&clock), Arc::as_ptr(m)), "the file system of the run is not on its ManualClock");
@@ -1422,6 +1466,7 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         ops_done: AtomicUsize::new(0),
         progress,
         syncs: AtomicU64::new(0),
+        fsync_overlaps: AtomicUsize::new(0),
     };
     println!(
         "STRESS seed={} mode={} threads={} serialize={} ops_per_thread={} secs={}",
@@ -1432,6 +1477,7 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         if cfg.secs.is_some() { "timed".to_string() } else { cfg.ops_per_thread.to_string() },
         cfg.secs.map_or("-".to_string(), |s| s.to_string()),
     );
+    let setup_steps = ctx.fs.busy_counters().snapshot();
     let mut total = Hists::new();
     let mut mismatches = Vec::new();
     let mut models = Vec::new();
@@ -1561,6 +1607,7 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         models,
         mismatches,
         report: Report { mode: cfg.mode, dirty_total, hists: total, commit, ops, max_inflight, virtual_time },
+        setup_steps,
     }
 }
 
@@ -1644,13 +1691,33 @@ fn short_cfg(mode: Mode) -> Config {
         commit_every: COMMIT_EVERY,
         crash: false,
         drop_every: 0,
+        step_fallback: None,
         dirty_limit_kib: 0,
+        fsync_loop: false,
         real_time: false,
     }
 }
 
+/// The counters of the step fallback of the run (#655), for the report.
+fn steps_line(o: &Outcome) -> String {
+    let b = o.ctx.fs.busy_counters().snapshot();
+    format!(
+        "policy={} drop_every={} steps_dropped={} step_fallbacks={} step_tries={}",
+        cfg_policy(&o.ctx.cfg),
+        o.ctx.cfg.drop_every,
+        b.steps_dropped,
+        b.step_fallbacks,
+        b.step_tries
+    )
+}
+
+fn cfg_policy(cfg: &Config) -> String {
+    cfg.step_fallback.map_or_else(|| "default".to_string(), |f| f.to_string())
+}
+
 fn check_short(cfg: &Config, o: &Outcome) {
     print_report(&o.report);
+    println!("STRESS steps {}", steps_line(o));
     assert_clean(cfg.seed, o);
     assert!(o.report.ops > 0);
     // A counted run on the manual clock: one commit at each `commit_every`
@@ -1697,6 +1764,80 @@ fn short_one_file() {
     let cfg = short_cfg(Mode::OneFile);
     let o = run(cfg.clone());
     check_short(&cfg, &o);
+}
+
+/// What a run with forced drops must show (#655, STEP-03): no EIO and no data
+/// mismatch (`check_short` and `assert_clean`), and no call gave up
+/// (`step_tries` is 0 with the fallback on). With `needs_steps`, the forced
+/// drops did happen and the locked fallback ran.
+fn check_fallback_run(cfg: &Config, o: &Outcome, needs_steps: bool) {
+    check_short(cfg, o);
+    let b = o.ctx.fs.busy_counters().snapshot();
+    assert_eq!(b.step_tries, 0, "seed={}: a call gave up with the fallback on: {b:?}", cfg.seed);
+    if needs_steps {
+        assert!(b.steps_dropped > 0, "seed={}: the run dropped no step: {b:?}", cfg.seed);
+        assert!(b.step_fallbacks > 0, "seed={}: no locked fallback step ran: {b:?}", cfg.seed);
+    }
+}
+
+/// Every unlocked step is dropped (`drop_every` 1) while a writer, fsync and
+/// release ops run on one file (#655, STEP-03). With the old rule, a stream
+/// write met 16 dropped steps in a row and gave EIO (red on the code base,
+/// `72-01-red-stress.log`). With the fallback, the locked step cannot be
+/// dropped, so no op fails and the file stays right. One-file mode shares one
+/// cell between its workers, so a run makes only a few steps (3 dropped and 2
+/// locked in each of 12 runs on different seeds); the case asserts that at
+/// least one step was dropped and one ran locked.
+#[test]
+fn short_one_file_drop_every_1() {
+    let mut cfg = short_cfg(Mode::OneFile);
+    cfg.drop_every = 1;
+    let o = run(cfg.clone());
+    check_fallback_run(&cfg, &o, true);
+}
+
+/// Real dropped and locked steps on ONE file, with a writer, fsync and release
+/// mix, in a debug build (rank checker on) on the manual clock (#655,
+/// STEP-03, T-72-15). Every unlocked step is dropped (`drop_every` 1) and the
+/// fallback runs after one dropped step (`After(1)`). The dirty limit is 1 KiB
+/// and the file the usual 4 MiB, so the writers' own over-limit steps (`rebase_cell`,
+/// which never gives up and is not counted) are all dropped, the overlay
+/// grows to the hard cap, and each write that passes it takes the counted
+/// path: one dropped cap step, then a locked one. The case asserts that the
+/// workers (not only the setup) made both kinds.
+///
+/// Why not `drop_every` 3 as before: there one step in three gets through, and
+/// each such step frees at least 1 MiB, so the overlay never reached the cap
+/// and the run made no counted step on one file (0 dropped, 0 locked in most
+/// runs, `.planning/WINDOWS.md` entry 9). `short_many_files_drop_every_3_after_1`
+/// covers the 1-in-3 mix.
+#[test]
+fn short_one_file_small_limit_drop_every_1_after_1() {
+    let mut cfg = short_cfg(Mode::OneFile);
+    cfg.drop_every = 1;
+    cfg.step_fallback = Some(slicefs::StepFallback::After(1));
+    cfg.dirty_limit_kib = 1;
+    cfg.ops_per_thread = 100;
+    let o = run(cfg.clone());
+    check_fallback_run(&cfg, &o, true);
+    let end = o.ctx.fs.busy_counters().snapshot();
+    let (dropped, locked) = (end.steps_dropped - o.setup_steps.steps_dropped, end.step_fallbacks - o.setup_steps.step_fallbacks);
+    println!("STRESS workers steps_dropped={dropped} step_fallbacks={locked}");
+    assert!(dropped >= 3, "seed={}: the workers dropped {dropped} steps on one file, want 3 or more: {end:?}", cfg.seed);
+    assert!(locked >= 3, "seed={}: the workers ran {locked} locked steps on one file, want 3 or more: {end:?}", cfg.seed);
+}
+
+/// The same drops and policy with many files: each op that creates a file and
+/// writes it makes steps (the content check, the in-order step, the switch), so
+/// a run drops about 10 steps and runs about 20 locked ones, under the rank
+/// checker of a debug build. It asserts that both happened.
+#[test]
+fn short_many_files_drop_every_3_after_1() {
+    let mut cfg = short_cfg(Mode::ManyFiles);
+    cfg.drop_every = 3;
+    cfg.step_fallback = Some(slicefs::StepFallback::After(1));
+    let o = run(cfg.clone());
+    check_fallback_run(&cfg, &o, true);
 }
 
 #[test]
@@ -1876,6 +2017,7 @@ fn long_run() {
         let o = run(cfg.clone());
         print_report(&o.report);
         println!("ops={} dirty_total={}", o.report.ops, o.report.dirty_total);
+        println!("STRESS steps {}", steps_line(&o));
         assert_clean(cfg.seed, &o);
     }
 }
@@ -1919,6 +2061,58 @@ fn serialize_off_target() {
         assert!(o.report.dirty_total < DIRTY_BUDGET, "seed={}: dirty total {}", cfg.seed, o.report.dirty_total);
         assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
     }
+}
+
+/// SC4 of Phase 72 (#655, STEP-03), concurrent: on ONE file, seven workers
+/// write and read while an eighth runs an fsync loop, at the same time
+/// (serialize off), for 4 s of the manual clock (1000 ops), in a debug build
+/// (rank checker on). Every unlocked step is dropped (`drop_every` 1, also the
+/// steps of the fsyncs), the fallback runs after one dropped step (`After(1)`),
+/// and the dirty limit is 64 KiB. No op may fail (no EIO), every block must
+/// read back as the model says, no call may give up (`step_tries` 0), the
+/// workers must drop steps and run locked ones, and fsyncs must run while
+/// other requests run. The fsyncs keep the dirty cost low, so most counted
+/// steps are the content check and the switch of the first writes (3 to 5
+/// dropped and 4 to 5 locked in the runs of Plan 72-09); the fsync loop runs
+/// about 600 fsyncs, nearly all of them while other requests run.
+#[test]
+fn serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops() {
+    let cfg = Config {
+        threads: 8,
+        ops_per_thread: usize::MAX,
+        secs: Some(4),
+        serialize: false,
+        watchdog: Duration::from_secs(30),
+        commit_every: Duration::from_secs(1),
+        drop_every: 1,
+        step_fallback: Some(slicefs::StepFallback::After(1)),
+        dirty_limit_kib: 64,
+        fsync_loop: true,
+        ..short_cfg(Mode::OneFile)
+    };
+    let o = run(cfg.clone());
+    print_report(&o.report);
+    println!("STRESS steps {}", steps_line(&o));
+    assert_clean(cfg.seed, &o);
+    check_timed(&cfg, &o, 5);
+    let end = o.ctx.fs.busy_counters().snapshot();
+    let (dropped, locked, gave_up) = (
+        end.steps_dropped - o.setup_steps.steps_dropped,
+        end.step_fallbacks - o.setup_steps.step_fallbacks,
+        end.step_tries - o.setup_steps.step_tries,
+    );
+    let fsyncs = o.report.hists.ops[Kind::Fsync as usize].len();
+    let overlapped = o.ctx.fsync_overlaps.load(Ordering::SeqCst);
+    println!(
+        "STRESS fsync-loop workers steps_dropped={dropped} step_fallbacks={locked} step_tries={gave_up} fsyncs={fsyncs} fsyncs_with_other_ops={overlapped} max_inflight={}",
+        o.report.max_inflight
+    );
+    assert_eq!(gave_up, 0, "seed={}: a call gave up with the fallback on", cfg.seed);
+    assert!(dropped > 0, "seed={}: the workers dropped no step", cfg.seed);
+    assert!(locked > 0, "seed={}: the workers ran no locked step", cfg.seed);
+    assert!(fsyncs > 0, "seed={}: the fsync loop ran no fsync", cfg.seed);
+    assert!(overlapped > 0, "seed={}: no fsync ran while another request ran", cfg.seed);
+    assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
 }
 
 /// A create, a write and a release at the root, after the run. The run has
@@ -2047,8 +2241,10 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
             commit_every: COMMIT_EVERY,
             crash: false,
             drop_every: 0,
+            step_fallback: None,
             dirty_limit_kib: 0,
-            real_time: true,
+            fsync_loop: false,
+                real_time: true,
         },
         one: None,
         dirs: None,
@@ -2061,6 +2257,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
         ops_done: AtomicUsize::new(0),
         progress: Progress::new(),
         syncs: AtomicU64::new(0),
+        fsync_overlaps: AtomicUsize::new(0),
     }
 }
 
@@ -2794,7 +2991,7 @@ fn s7_budget_baseline() {
     let busy = ctx.fs.busy_counters().snapshot();
     println!(
         "S7 threads={threads} serialize={serialize} flusher={} cap_checked={cap_checked} file_mib={file_mib} write_mib={write_mib} store_wait_ms={store_wait_ms} peak_rss_mib={peak} vmhwm_mib={vmhwm} cap_mib={CAP_MIB} within_cap={} slowest_write_ms={:.1} rebase_steps={} max_dirty_mib={} rss_start_mib={rss_start} rss_after_writes_mib={rss_writes} commit_every_s={commit_secs} commits={} commit_hold_max_ms={:.1} commit_total_max_ms={:.1} commit_gate_wait_max_ms={:.1} flusher_passes={} flusher_steps={} flusher_published={} flusher_drops={} flusher_skips={} flusher_errors={} flusher_busy={} throttled={} throttle_timeouts={} throttle_wait_max_ms={} write_busy_retries={} \
-         mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={} busy_slot_wait={} busy_step_wait={} busy_step_tries={} busy_request_deadline={} busy_gate_deadline={} busy_parked_queue_space={} busy_limit={}",
+         mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={} busy_slot_wait={} busy_step_wait={} busy_step_tries={} busy_request_deadline={} busy_gate_deadline={} busy_parked_queue_space={} busy_limit={} busy_steps_dropped={} busy_step_fallbacks={}",
         u8::from(flusher_on),
         peak <= CAP_MIB,
         ms(slowest),
@@ -2826,7 +3023,9 @@ fn s7_budget_baseline() {
         busy.request_deadline,
         busy.gate_deadline,
         busy.parked_queue_space,
-        busy.busy_limit
+        busy.busy_limit,
+        busy.steps_dropped,
+        busy.step_fallbacks
     );
     println!("S7 peak_rss_mib is the whole test process (getrusage), also the model and the check buffers");
     print_first("S7", seed, &mismatches);

@@ -297,7 +297,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
 - [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
 - [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
-- [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
+- [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
 - [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
 
 ### Phase 67: Evidence, counters and red tests
@@ -459,7 +459,38 @@ Plans:
   2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
   3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
   4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
-**Plans**: TBD
+**Plans**: 10/10 plans executed
+
+Plans:
+**Wave 1**
+- [x] 72-01-PLAN.md — tracer: `StepPolicy` (`Off`, `After`), `Tries`, the two counters, the locked in-order stream step of `write_in_cell` (red first); D-02 spike part (b)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 72-02-PLAN.md — `write.step_fallback` in `Config` -> `App` (`AppBuilder::step_policy`) -> the mount and recovery file systems; D-02 spike part (a) on a slow mount
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 72-03-PLAN.md — flag `--step-fallback`, variable, TOML row, parse, whole-store option, binary checks, `config.md` and `commands.md`
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 72-04-PLAN.md — site A complete: locked `to_overlay`, locked cap step with its accounting, gap fill, append size read, content check; the interim exit goes
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 72-05-PLAN.md — sites B (`drain_lined_up`), C (post-apply loop, probe first) and D (`setattr_size_open`); stress cases `drop_every` 1 and 3
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [x] 72-06-PLAN.md — `slicefs stats` live keys and rows, `steps:` line, store-host end-to-end test, README and release note
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [x] 72-07-PLAN.md — real fsync inside a step (test seams), errno through the locked twins, `AlwaysLocked` broad regression, long stress and deadlock runs
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [x] 72-08-PLAN.md — final gate: every target under `timeout 590`, clippy, loom, inventories, docs, Linux `run.sh all`, coverage 95.00, mutation tally (45 red records)
+
+**Wave 9**
+- [x] 72-09-PLAN.md — gap closure of the review and the verification: CR-01 (a read error is an errno), WR-01 (no stripe held while a cell is awaited), WR-02, WR-04, IN-03, IN-06, the concurrent SC4 case, docs
+
+**Wave 10**
+- [x] 72-10-PLAN.md — after the rebase onto develop (Phase 71 merged): `#[non_exhaustive]` on `StepFallback` and `StepDecision`, a stop ends the slot wait of a locked step, the unmount note in whats-new, gates on the final head
 
 ### Phase 73: Close #170 and docs
 
