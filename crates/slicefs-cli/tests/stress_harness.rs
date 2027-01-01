@@ -2223,8 +2223,8 @@ fn check_fsync_wave_forced_drops(seed: u64) {
     assert_eq!(o.report.ops, 1000, "seed={}: exactly the old global op budget", cfg.seed);
     assert_eq!(o.ctx.ops_done.load(Ordering::SeqCst), 1000, "seed={}: virtual admissions", cfg.seed);
     assert_eq!(o.report.virtual_time, Some(Duration::from_secs(4)), "seed={}: exact virtual deadline", cfg.seed);
-    assert!(o.report.hists.ops[Kind::Write as usize].len() > 0, "seed={}: no writes", cfg.seed);
-    assert!(o.report.hists.ops[Kind::Read as usize].len() > 0, "seed={}: no reads", cfg.seed);
+    assert!(!o.report.hists.ops[Kind::Write as usize].is_empty(), "seed={}: no writes", cfg.seed);
+    assert!(!o.report.hists.ops[Kind::Read as usize].is_empty(), "seed={}: no reads", cfg.seed);
     let mutation_overlaps = o.ctx.fsync_write_overlaps.load(Ordering::SeqCst);
     println!("STRESS fsync-write request overlaps={mutation_overlaps}");
     assert!(mutation_overlaps > 0, "seed={}: no actual fsync/write request overlap", cfg.seed);
@@ -2987,13 +2987,6 @@ fn s7_budget_baseline() {
     // Serialize on is the Phase 18 baseline form. With serialize off the writers
     // run in parallel (Phase 19 removed the cross-file take-out). The flusher
     // form has serialize off.
-    // `S7_STORE_WAIT_MS` made a slow background sync of the old store a busy
-    // store (issue #170). The engine front has no store wait, so the value is
-    // read, printed and ignored.
-    let store_wait_ms = env_num("S7_STORE_WAIT_MS", 0, 0, 60_000);
-    if store_wait_ms > 0 {
-        eprintln!("S7_STORE_WAIT_MS is ignored: the engine front has no store wait");
-    }
     let store_opts = metadata::refs::options();
     let ctx = spike_ctx_with(serialize, seed, threads, WalConfig::PerOp, store_opts);
     let files: Vec<(u64, u64)> = (0..threads).map(|t| create_file(&ctx.fs, ROOT, &format!("s7-{t}"), seed)).collect();
@@ -3156,7 +3149,7 @@ fn s7_budget_baseline() {
     let fl = ctx.fs.test_flusher_stats();
     let busy = ctx.fs.busy_counters().snapshot();
     println!(
-        "S7 threads={threads} serialize={serialize} flusher={} cap_checked={cap_checked} file_mib={file_mib} write_mib={write_mib} store_wait_ms={store_wait_ms} peak_rss_mib={peak} vmhwm_mib={vmhwm} cap_mib={CAP_MIB} within_cap={} slowest_write_ms={:.1} rebase_steps={} max_dirty_mib={} rss_start_mib={rss_start} rss_after_writes_mib={rss_writes} commit_every_s={commit_secs} commits={} commit_hold_max_ms={:.1} commit_total_max_ms={:.1} commit_gate_wait_max_ms={:.1} flusher_passes={} flusher_steps={} flusher_published={} flusher_drops={} flusher_skips={} flusher_errors={} flusher_busy={} throttled={} throttle_timeouts={} throttle_wait_max_ms={} write_busy_retries={} \
+        "S7 threads={threads} serialize={serialize} flusher={} cap_checked={cap_checked} file_mib={file_mib} write_mib={write_mib} peak_rss_mib={peak} vmhwm_mib={vmhwm} cap_mib={CAP_MIB} within_cap={} slowest_write_ms={:.1} rebase_steps={} max_dirty_mib={} rss_start_mib={rss_start} rss_after_writes_mib={rss_writes} commit_every_s={commit_secs} commits={} commit_hold_max_ms={:.1} commit_total_max_ms={:.1} commit_gate_wait_max_ms={:.1} flusher_passes={} flusher_steps={} flusher_published={} flusher_drops={} flusher_skips={} flusher_errors={} flusher_busy={} throttled={} throttle_timeouts={} throttle_wait_max_ms={} write_busy_retries={} \
          mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={} busy_slot_wait={} busy_step_wait={} busy_step_tries={} busy_request_deadline={} busy_gate_deadline={} busy_parked_queue_space={} busy_limit={} busy_steps_dropped={} busy_step_fallbacks={}",
         u8::from(flusher_on),
         peak <= CAP_MIB,
