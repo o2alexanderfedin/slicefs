@@ -685,17 +685,10 @@ fn a_failed_part_aborts_the_upload() {
     assert_eq!(stub.seen(), Vec::<String>::new(), "no request");
 }
 
-// An ordinary deterministic regression and a timed A/B harness. The delay is
-// injected outside the emulator mutex: concurrent requests can overlap it.
-// Actual S3 SDK calls and bytes are used, with an in-process test HTTP server.
-#[test]
-fn s3_multipart_backend_ab() {
-    let delay = std::env::var("SLICEFS_S3_AB_DELAY_MS")
-        .ok().map(|v| v.parse::<u64>().unwrap()).unwrap_or(40);
-    let mib = std::env::var("SLICEFS_S3_AB_MIB")
-        .ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(40);
+// The normal regression checks exactly the same request, byte and cleanup
+// invariants as the dedicated real-time A/B spike, without synthetic latency.
+fn multipart_roundtrip(stub: &Stub, mib: usize) -> (Duration, usize, usize) {
     assert!((17..=128).contains(&mib));
-    let (stub, peak) = Stub::start_with_part_delay(Duration::from_millis(delay));
     let cfg = config(&stub.url, "a", "b");
     let store = S3Store::connect(cfg.clone()).unwrap();
     let (f, name, data) = spool(41, mib * MIB);
@@ -707,23 +700,68 @@ fn s3_multipart_backend_ab() {
     assert_eq!(puts, data.len().div_ceil(16 * MIB));
     assert_eq!(stub.completes(), [Some("*".to_string())]);
     assert_eq!(stub.open_uploads(), 0);
-    // Verify all bytes, rather than just timing a successful status response.
     assert_eq!(stub.object(&format!("{}/snap/{}", cfg.prefix, name.key.path())).unwrap(), data);
-    println!("BACKEND_AB s3 server=stub delay_ms={delay} mib={mib} ns={} requests={} parts={puts} peak={}",
-        elapsed.as_nanos(), requests.len(), peak.load(std::sync::atomic::Ordering::SeqCst));
+    (elapsed, requests.len(), puts)
+}
+
+#[test]
+fn s3_multipart_roundtrip() {
+    let stub = Stub::start();
+    multipart_roundtrip(&stub, 40);
+}
+
+// Explicit real-time benchmark. The synthetic latency is outside the store
+// mutex, so requests can overlap it. Ordinary correctness tests never sleep.
+#[cfg(feature = "extended-tests")]
+#[test]
+fn s3_multipart_backend_ab() {
+    let delay = std::env::var("SLICEFS_S3_AB_DELAY_MS")
+        .ok().map(|v| v.parse::<u64>().unwrap()).unwrap_or(40);
+    let mib = std::env::var("SLICEFS_S3_AB_MIB")
+        .ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(40);
+    let (stub, peak, _) = Stub::start_with_part_hook(move || {
+        std::thread::sleep(Duration::from_millis(delay));
+    });
+    let (elapsed, requests, puts) = multipart_roundtrip(&stub, mib);
+    println!("BACKEND_AB s3 server=stub delay_ms={delay} mib={mib} ns={} requests={requests} parts={puts} peak={}",
+        elapsed.as_nanos(), peak.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]
 fn a_failed_concurrent_part_drains_before_abort() {
-    let (stub, _) = Stub::start_with_part_delay(Duration::from_millis(30));
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Forty MiB makes three parts. Respect the documented serial/limited
+    // worker override while requiring every member of the first batch to
+    // arrive before answering any of them.
+    let expected = std::env::var("SLICEFS_S3_MULTIPART_WORKERS")
+        .ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4).clamp(1, 3);
+    let arrivals = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout = timed_out.clone();
+    let (stub, peak, abort_while_active) = Stub::start_with_part_hook(move || {
+        let (count, ready) = &*arrivals;
+        let mut count = count.lock().unwrap();
+        *count += 1;
+        ready.notify_all();
+        // A state-based wait with a failing guard; never a scheduling sleep.
+        let (_guard, wait) = ready.wait_timeout_while(count, Duration::from_secs(10), |n| *n < expected).unwrap();
+        if wait.timed_out() {
+            timeout.store(true, Ordering::SeqCst);
+        }
+    });
     let cfg = config(&stub.url, "a", "b");
     let store = S3Store::connect(cfg.clone()).unwrap();
     let (f, name, _) = spool(42, 40 * MIB);
     stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
     fails(store.snap_write(name, &f), ErrorKind::Io);
+    assert!(!timed_out.load(Ordering::SeqCst), "first multipart batch did not arrive");
+    assert_eq!(peak.load(Ordering::SeqCst), expected);
+    assert!(!abort_while_active.load(Ordering::SeqCst), "abort raced an active part");
     assert_eq!(stub.open_uploads(), 0);
     assert!(stub.completes().is_empty());
     assert!(!stub.objects_have(&format!("{}/snap/{}", cfg.prefix, name.key.path())));
     let requests = stub.seen();
+    assert_eq!(requests.iter().filter(|r| r.starts_with("PUT ")).count(), expected, "{requests:?}");
     assert!(requests.last().unwrap().starts_with("DELETE "), "{requests:?}");
 }
