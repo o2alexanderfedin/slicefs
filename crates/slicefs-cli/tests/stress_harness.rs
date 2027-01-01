@@ -29,9 +29,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-#[cfg(feature = "extended-tests")]
-use std::sync::Barrier;
+use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
@@ -569,6 +567,32 @@ fn new_fs(store: &Path, config: WalConfig) -> SliceFsFilesystem {
 
 // ---- the run ---------------------------------------------------------------
 
+/// The SC4 fsync loop has a shared virtual deadline. Its fast fsync lane
+/// can otherwise consume the entire 1000-op clock budget before the writers
+/// are even scheduled. Each synchronized wave reserves one op for each
+/// writer and thirteen for the dedicated fsync lane (650/350 over 50 waves).
+/// Both rendezvous are outside the commit gate and all handler locks.
+struct FsyncWave(Barrier);
+
+impl FsyncWave {
+    fn new(threads: usize) -> Self {
+        Self(Barrier::new(threads))
+    }
+
+    fn quota(thread: usize) -> usize {
+        if thread == 0 { 13 } else { 1 }
+    }
+
+    fn begin(&self, may_start: impl FnOnce() -> bool) -> bool {
+        self.0.wait();
+        // Nobody can advance the clock until everybody has observed the
+        // same halt/deadline state. At a wave boundary all prior ops ended.
+        let start = may_start();
+        self.0.wait();
+        start
+    }
+}
+
 /// Everything a run needs and leaves behind: the file system (kept alive so a
 /// test can look at it after the run), the temp dir, and the models.
 struct Ctx {
@@ -598,6 +622,12 @@ struct Ctx {
     syncs: AtomicU64,
     /// The fsyncs that ran while another handler call ran (inside the gate).
     fsync_overlaps: AtomicUsize,
+    /// Explicit write/fsync request overlap, not two unrelated fsyncs.
+    write_inflight: AtomicUsize,
+    fsync_inflight: AtomicUsize,
+    fsync_write_overlaps: AtomicUsize,
+    /// Only the SC4 workload uses mixed-admission waves.
+    fsync_wave: Option<FsyncWave>,
 }
 
 /// What `run` returns: the context, the many-files models, the mismatches and
@@ -673,6 +703,11 @@ impl Ctx {
         if self.halt.load(Ordering::SeqCst) || self.deadline.is_some_and(|d| self.clock.now() >= d) {
             return false;
         }
+        self.admit_op();
+        true
+    }
+
+    fn admit_op(&self) {
         self.ops_done.fetch_add(1, Ordering::Relaxed);
         if let Some(manual) = &self.manual {
             assert_eq!(
@@ -683,7 +718,18 @@ impl Ctx {
             );
             manual.advance(OP_TIME);
         }
-        true
+    }
+
+    /// The fair SC4 wave begins only after every worker reaches the boundary.
+    /// A failed open or the mismatch limit marks halt before rendezvous, so
+    /// every worker exits together without waiting while holding a gate.
+    fn begin_fsync_wave(&self, found: usize) -> bool {
+        if found >= 50 {
+            self.halt.store(true, Ordering::SeqCst);
+        }
+        self.fsync_wave.as_ref().expect("SC4 wave").begin(|| {
+            !self.halt.load(Ordering::SeqCst) && self.deadline.is_some_and(|d| self.clock.now() < d)
+        })
     }
 
     /// One operation: the harness mutex (serialize mode), then the commit gate
@@ -700,7 +746,33 @@ impl Ctx {
         if kind == Kind::Fsync && n > 1 {
             self.fsync_overlaps.fetch_add(1, Ordering::SeqCst);
         }
+        if self.fsync_wave.is_some() {
+            // This is observation only: no synchronization or wait under the
+            // shared commit gate. Count real overlapping request lifetimes.
+            match kind {
+                Kind::Write => {
+                    self.write_inflight.fetch_add(1, Ordering::SeqCst);
+                    if self.fsync_inflight.load(Ordering::SeqCst) > 0 {
+                        self.fsync_write_overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                Kind::Fsync => {
+                    self.fsync_inflight.fetch_add(1, Ordering::SeqCst);
+                    if self.write_inflight.load(Ordering::SeqCst) > 0 {
+                        self.fsync_write_overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                _ => {}
+            }
+        }
         let r = f();
+        if self.fsync_wave.is_some() {
+            match kind {
+                Kind::Write => { self.write_inflight.fetch_sub(1, Ordering::SeqCst); }
+                Kind::Fsync => { self.fsync_inflight.fetch_sub(1, Ordering::SeqCst); }
+                _ => {}
+            }
+        }
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let op_ns = ns(acquired.elapsed());
         drop(g);
@@ -782,10 +854,23 @@ impl Ctx {
         let mut rng = Rng(self.cfg.seed ^ ((t as u64 + 1) << 40));
         let fh = match self.open_fh(hs, one.ino) {
             Ok(fh) => fh,
-            Err(m) => return WorkerOut { mismatches: vec![m], model: None },
+            Err(m) => {
+                if self.fsync_wave.is_some() {
+                    self.halt.store(true, Ordering::SeqCst);
+                    assert!(!self.begin_fsync_wave(0), "failed open must stop all wave workers");
+                }
+                return WorkerOut { mismatches: vec![m], model: None };
+            }
         };
-        for _ in 0..self.cfg.ops_per_thread {
-            if !self.keep_going(out.len()) {
+        for op in 0..self.cfg.ops_per_thread {
+            if self.fsync_wave.is_some() {
+                if op.is_multiple_of(FsyncWave::quota(t)) && !self.begin_fsync_wave(out.len()) {
+                    break;
+                }
+                // The whole wave fits the remaining budget, and each lane
+                // may consume only its quota before the next rendezvous.
+                self.admit_op();
+            } else if !self.keep_going(out.len()) {
                 break;
             }
             if self.cfg.fsync_loop && t == 0 {
@@ -1449,6 +1534,13 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         }
     };
     progress.tick();
+    if cfg.fsync_loop {
+        assert!(cfg.mode == Mode::OneFile && cfg.threads >= 2 && !cfg.serialize && !cfg.real_time && cfg.ops_per_thread == usize::MAX);
+        let wave_ops = cfg.threads - 1 + FsyncWave::quota(0);
+        let total = Duration::from_secs(cfg.secs.expect("SC4 virtual deadline")).as_nanos();
+        assert_eq!(total % OP_TIME.as_nanos(), 0);
+        assert_eq!((total / OP_TIME.as_nanos()) % wave_ops as u128, 0, "whole waves must fit the global virtual deadline");
+    }
     let ctx = Ctx {
         fs,
         _dir: dir,
@@ -1467,6 +1559,10 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         progress,
         syncs: AtomicU64::new(0),
         fsync_overlaps: AtomicUsize::new(0),
+        write_inflight: AtomicUsize::new(0),
+        fsync_inflight: AtomicUsize::new(0),
+        fsync_write_overlaps: AtomicUsize::new(0),
+        fsync_wave: cfg.fsync_loop.then(|| FsyncWave::new(cfg.threads)),
     };
     println!(
         "STRESS seed={} mode={} threads={} serialize={} ops_per_thread={} secs={}",
@@ -2074,10 +2170,21 @@ fn serialize_off_target() {
 /// other requests run. The fsyncs keep the dirty cost low, so most counted
 /// steps are the content check and the switch of the first writes (3 to 5
 /// dropped and 4 to 5 locked in the runs of Plan 72-09); the fsync loop runs
-/// about 600 fsyncs, nearly all of them while other requests run.
+/// about 650 dedicated fsyncs plus the writers' fsyncs. Wave quotas prevent
+/// consuming the whole virtual deadline before another worker can run.
 #[test]
 fn serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops() {
+    check_fsync_wave_forced_drops(seed_from_env());
+}
+
+#[test]
+fn serialize_off_fsync_loop_replays_starvation_seed() {
+    check_fsync_wave_forced_drops(1798800771114884198);
+}
+
+fn check_fsync_wave_forced_drops(seed: u64) {
     let cfg = Config {
+        seed,
         threads: 8,
         ops_per_thread: usize::MAX,
         secs: Some(4),
@@ -2113,6 +2220,61 @@ fn serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops() {
     assert!(fsyncs > 0, "seed={}: the fsync loop ran no fsync", cfg.seed);
     assert!(overlapped > 0, "seed={}: no fsync ran while another request ran", cfg.seed);
     assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
+    assert_eq!(o.report.ops, 1000, "seed={}: exactly the old global op budget", cfg.seed);
+    assert_eq!(o.ctx.ops_done.load(Ordering::SeqCst), 1000, "seed={}: virtual admissions", cfg.seed);
+    assert_eq!(o.report.virtual_time, Some(Duration::from_secs(4)), "seed={}: exact virtual deadline", cfg.seed);
+    assert!(o.report.hists.ops[Kind::Write as usize].len() > 0, "seed={}: no writes", cfg.seed);
+    assert!(o.report.hists.ops[Kind::Read as usize].len() > 0, "seed={}: no reads", cfg.seed);
+    let mutation_overlaps = o.ctx.fsync_write_overlaps.load(Ordering::SeqCst);
+    println!("STRESS fsync-write request overlaps={mutation_overlaps}");
+    assert!(mutation_overlaps > 0, "seed={}: no actual fsync/write request overlap", cfg.seed);
+}
+
+/// A scheduler regression independent of host timing: the old global budget
+/// admits 1000 cheap fsyncs by worker 0 before workers 1..7 start. The new
+/// wave contract forces their reserved admissions even when that same worker
+/// reaches the rendezvous first. No barriers are located inside handlers.
+#[test]
+fn fsync_wave_prevents_virtual_budget_monopoly() {
+    let budget = 1000;
+    // Old admission algorithm permits this sequential schedule.
+    let mut old_used = [0; 8];
+    let mut remaining = budget;
+    for count in &mut old_used {
+        while remaining > 0 {
+            *count += 1;
+            remaining -= 1;
+        }
+    }
+    assert_eq!(old_used, [1000, 0, 0, 0, 0, 0, 0, 0]);
+    let wave = FsyncWave::new(8);
+    let counts: [AtomicUsize; 8] = std::array::from_fn(|_| AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        let (started_tx, started_rx) = mpsc::channel();
+        let wave = &wave;
+        let counts = &counts;
+        s.spawn(move || {
+            started_tx.send(()).unwrap();
+            for _ in 0..50 {
+                assert!(wave.begin(|| true));
+                counts[0].fetch_add(FsyncWave::quota(0), Ordering::SeqCst);
+            }
+        });
+        started_rx.recv().unwrap();
+        // No other lane is even spawned yet; t0 cannot eat the budget.
+        assert_eq!(counts[0].load(Ordering::SeqCst), 0);
+        for (lane, count) in counts.iter().enumerate().skip(1) {
+            s.spawn(move || {
+                for _ in 0..50 {
+                    assert!(wave.begin(|| true));
+                    count.fetch_add(FsyncWave::quota(lane), Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    let counts = counts.map(|c| c.into_inner());
+    assert_eq!(counts, [650, 50, 50, 50, 50, 50, 50, 50]);
+    assert_eq!(counts.iter().sum::<usize>(), budget);
 }
 
 /// A create, a write and a release at the root, after the run. The run has
@@ -2258,6 +2420,10 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
         progress: Progress::new(),
         syncs: AtomicU64::new(0),
         fsync_overlaps: AtomicUsize::new(0),
+        write_inflight: AtomicUsize::new(0),
+        fsync_inflight: AtomicUsize::new(0),
+        fsync_write_overlaps: AtomicUsize::new(0),
+        fsync_wave: None,
     }
 }
 
