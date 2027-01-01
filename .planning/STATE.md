@@ -5,11 +5,11 @@ milestone_name: Writes do not fail under load
 current_phase: 72
 current_phase_name: "Pessimistic step fallback (#655)"
 status: executing
-stopped_at: "Completed 72-10-PLAN.md (rebased onto develop c4c6b90c; pushed, no PR)"
-last_updated: "2026-12-30T20:30:00.000Z"
+stopped_at: Phase 73 context gathered
+last_updated: "2027-01-01T10:25:58.236Z"
 last_activity: 2026-12-30
-last_activity_desc: Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)
-state_head: c4c6b90c
+last_activity_desc: "Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)"
+state_head: 96318a2a7b6ef2ac475285bc291b4081bfc3d645
 progress:
   total_phases: 7
   completed_phases: 5
@@ -471,9 +471,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-30T14:21:34.963Z
-Stopped at: Completed 72-10-PLAN.md
-Resume file: None
+Last session: 2027-01-01T10:25:56.853Z
+Stopped at: Phase 73 context gathered
+Resume file: .planning/phases/73-close-170-and-docs/73-CONTEXT.md
 
 ## Operator Next Steps
 
