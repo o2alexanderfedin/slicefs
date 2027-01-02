@@ -40,3 +40,16 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1022 filtered ou
 #   the commit assertion was changed to that prefix after the first green try; the red run above fails on the new prefix too
 # green: cargo +1.101.0 test -p slicefs --lib -- mount:: commit_timer::
 test result: ok. 148 passed; 0 failed; 0 ignored; 0 measured; 876 filtered out
+
+# Fix 3a: the slicefs mount --help sentence "sets the wait, not the final commit deadline" does not name the bound of the final commit after a stop
+# HEAD 53df9e2f + the new test cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop (help text unchanged)
+# run: cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests::mount_help_names
+test cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop ... FAILED
+thread 'cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop' panicked at crates/slicefs-cli/src/cli.rs:1767:13:
+no "`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets this wait." in:
+(the whole mount help follows; it has "... sets the wait, not the final commit deadline ...")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 100 filtered out; finished in 0.01s
+# semantic assessment: the target test ran and failed on the first planned text assertion. Valid red.
+# change: cli.rs mount doc comment (af:plain final text of plan 09, item 4)
+# green: cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests : 58 passed, 0 failed
+# docs: cargo +1.101.0 build -p slicefs-cli --bin slicefs; docs-check.py commands --write target/debug/slicefs (27 command paths); docs-check.py commands target/debug/slicefs: ok

@@ -121,9 +121,10 @@ SIGTERM, SIGINT or SIGHUP to the store process requests a clean unmount of every
 on this machine. Each mount has 5 s to unmount before SliceFS attempts forced teardown and a final
 commit. A busy macOS FSKit mount may remain mounted after exit (issue #786). Programs using a
 stopped mount get I/O errors. The key `mount.unmount_limit` or the variable
-`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets the wait, not the final commit deadline. A second signal stops
-the process immediately. The mounts that still run get no final commit. Recorded writes replay at
-the next mount. A signal to a later `slicefs mount` ends only the mount of that command.
+`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets this wait. After a stop, the final commit gives up when no pack
+upload ends for that time, if that time is shorter than the stall limit. A second signal stops the
+process immediately. The mounts that still run get no final commit. Recorded writes replay at the
+next mount. A signal to a later `slicefs mount` ends only the mount of that command.
 
 Usage: slicefs mount [OPTIONS] --store <STORE> <MOUNTPOINT>
 
