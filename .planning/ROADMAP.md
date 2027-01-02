@@ -13,7 +13,7 @@
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
 - ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, release `v2.8.0` on 2026-12-23 through v2.9; [archive](milestones/v2.8-ROADMAP.md))
 - ✅ **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (completed 2026-12-23, release `v2.8.0`; [archive](milestones/v2.9-ROADMAP.md))
-- 🚧 **v2.10 Writes do not fail under load** - Phases 67-73 (in progress)
+- 🚧 **v2.10 Writes do not fail under load** - Phases 67-73.1 (in progress)
 
 ## Phases
 
@@ -297,9 +297,9 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
 - [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
 - [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
-- [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
+- [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes (completed 2027-01-01)
 - [x] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store (completed 2027-01-01)
-- [x] **Phase 73.1: A stop bounds every slot wait (INSERTED)** - after the first stop signal, background slot waits end at once; the final commit and unmount upload waits end when no upload finishes for `mount.unmount_limit` (owner decision 2027-01-01, supersedes Phase 70 D-04; STALL-04) (verified 2027-01-02, not merged)
+- [x] **Phase 73.1: A stop bounds every slot wait (INSERTED)** - after the first stop signal, background slot waits end at once; the final commit and unmount upload waits end when no upload finishes for `mount.unmount_limit` (owner decision 2027-01-01, supersedes Phase 70 D-04; STALL-04) (completed 2027-01-02, PR #921)
 
 ### Phase 67: Evidence, counters and red tests
 
@@ -551,4 +551,4 @@ Plans:
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (release v2.8.0, through v2.9) | 2026-12-22 |
 | v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | Complete (release v2.8.0; Phase 66 in the next release) | 2026-12-23 |
-| v2.10 Writes do not fail under load | 67-73.1 | 65 | In progress (Phase 73 executed, not merged; Phase 73.1 verified, not merged) | - |
+| v2.10 Writes do not fail under load | 67-73.1 | 65 | Complete (in develop, no release yet) | 2027-01-02 |

@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "#764: two tests see a count of backend puts that changes from run to run (branch_open_gets root_create_and_branch_open_are_flat_after_gc puts 5 vs 3; store_index_writer first_commit_after_a_lazy_open_is_bounded_by_the_node puts 9 > 8)"
 created: 2026-12-22T00:00:00Z
 updated: 2026-12-22T00:00:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

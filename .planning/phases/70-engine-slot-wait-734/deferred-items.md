@@ -4,6 +4,8 @@
 
 ### D70-04-1: open flake in `e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back` (owner item)
 
+- status: acknowledged
+- Close note (v2.10, 2027-01-02): the flake is fixed in the test rig. The open parts stay with the owner: #843 and D70-04-2.
 - Test: `crates/slicefs/src/patient_wait_tests.rs`, the ENG-03 case-2 e2e test.
 - Seen 2 times in 88 runs of the whole `patient_wait_tests` module (4 module processes in parallel). Seen 0 times in 48 runs of the test alone (8 in parallel).
 - Run 1: the parked write got `Error(5)` (EIO) at 216 s. The park log says "the chunk store stayed busy for 206.0 s (19 new tries)". Each try handed back at 10 s with "the chunk store waited 10 s for a free upload slot of a pack".
@@ -27,13 +29,13 @@
 - E2E experiment (not committed): the big-chunk test with a slow disk from 150 s. Old rig: 7 of 10 runs gave the D70-04-1 failure text (EIO at 216 s, progress 6). Fixed rig: 20 of 20 runs passed.
 - Loops of the whole `patient_wait_tests` module. This test failed 0 times in 328 runs on the fixed rig. The module is not green: `g839_...` (D70-04-2) failed in 24 of the 328 runs. With 6 processes in parallel, this test failed in 6 of 19 rounds before the fix and in 0 of 20 rounds after it. With 4 in parallel, 0 failures in 160 runs is weaker evidence (2 failures in 120 runs before).
 
-| Binary | Parallel | Module runs | Failures of this test | Failures of `g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move` (D70-04-2) |
-|---|---|---|---|---|
-| old rig (HEAD `4c2cb57a`) | 4 | 120 | 2 (both in one round, at the same wall time) | 2 |
-| old rig with instrumentation (the flight state and a sample at a failure) | 6 | 114 | 6 (3 EIO, 3 no reply) | 17 |
-| fixed rig | 4 | 160 | 0 | 3 |
-| fixed rig | 6 | 120 | 0 | 16 |
-| fixed rig, final form of the guard test | 4 | 48 | 0 | 5 |
+| Binary | Parallel | Module runs | Failures of this test | Failures of `g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move` (D70-04-2) | Loop |
+|---|---|---|---|---|---|
+| old rig (HEAD `4c2cb57a`) | 4 | 120 | 2 (both in one round, at the same wall time) | 2 | done |
+| old rig with instrumentation (the flight state and a sample at a failure) | 6 | 114 | 6 (3 EIO, 3 no reply) | 17 | done |
+| fixed rig | 4 | 160 | 0 | 3 | done |
+| fixed rig | 6 | 120 | 0 | 16 | done |
+| fixed rig, final form of the guard test | 4 | 48 | 0 | 5 | done |
 
 - Open (owner decision): one smaller window stays, and only product code can close it. When a put seals a large pack, the job waits in the queue until an upload thread starts its write. In that time the thread has no track, and the clock can move. To fail a test, this wake latency must be about 2 s of real time. A product fix can give the upload threads a track on the store clock, as the retry park does with `has_work`.
 - Open (owner decision): D70-04-2. In the same loops the g839 test failed in 13% to 15% of the module runs with 6 processes in parallel (17 of 114, 16 of 120) (see D70-04-2).
@@ -47,6 +49,7 @@ These tests failed once each at a real-time bound when the machine ran two or fo
 - `patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move`: "no event: the commit waits for the gate (no new reader gets in)" (`rt::EVENT`, 10 s), with 4 module processes in parallel.
   - 2026-12-26 (the D70-04-1 loops, see the table there): this test failed 2 times in 120 module runs with 4 in parallel on the old rig, 3 in 160 with 4 in parallel on the fixed rig, and 17 in 114 and 16 in 120 with 6 in parallel. The texts: "no event: ..." at the 10 s bound (`patient_wait_tests.rs:60`), and "the commit ran: Err(Timeout)" (`rt::within`, 10 s, `patient_wait_tests.rs:1071`). The D70-04-1 fix does not touch this test.
 - `patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back` (69-01): "no event: the helpers fill both upload slots again" (10 s), then "the parked write completed at 60.8s, before the disk was free at 150s". This was in a full `slicefs --lib` run alone. 32 runs of the test alone (8 in parallel) passed. Commit `8f8019ad` adds the held writes and the clock waits to the failure text of that event wait.
+  status: acknowledged
 
 ## From Plan 70-06 (2026-12-26)
 
@@ -57,6 +60,7 @@ These tests failed once each at a real-time bound when the machine ran two or fo
 - The profiles of the owner (1/4/16 MiB, and 1/2/4 MiB in the tests) do not have this case: each chunk of the `WINDOW` path is at least 1 MiB, so each one is a large object.
 - In the same way, a chunk that is already in the store (a dedup hit) waits for a free large slot before its try finds the hit.
 - In both cases the wait ends by the rule of the slot wait (a free large slot, the stall, the hand-back). No data is lost. The rule "at first: large" is not changed (plan rule).
+  status: acknowledged
 
 ### D70-06-2: an error of a background upload goes to the next try of the cut (report only)
 
@@ -65,3 +69,4 @@ These tests failed once each at a real-time bound when the machine ran two or fo
 - The plain `put` of `store_in` does the claim in its wait, after its own check, so there the next put gets the error. The rule "the next put or flush gives the error" is the same.
 - The test of the claim step (`a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends`) thus uploads on the threads of the puts (`background_uploads: false`), where the error goes to the put whose upload failed.
 - Guard on the default tuning (commit `cfbead09`): `with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once`. The cut takes the failed pack and uploads it again with no move of the clock. It then gets the kept error (not the busy result), the pack reads back, and a new cut of the same data stores the file. With no claim step, the test is red (the cut waits until the stall).
+  status: acknowledged

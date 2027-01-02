@@ -457,6 +457,24 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | 71-17-seed-busy-two-stalls | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 764-put-counts | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 836-pack-list-four-objects | diagnosed | 2027-01-02 | v2.10 |
+| debug_sessions | 842-rig-disk-io | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 843-upload-end-count-flake | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 850-flush-test-script-stall | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 853-slot-wait-snapshot | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 907-snapshot-tags-hang | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | 909-gate-test-race | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | destroy-busy-finalize-REVIEW-FIX | all_fixed | 2027-01-02 | v2.10 |
+| debug_sessions | destroy-busy-finalize-REVIEW | issues_found | 2027-01-02 | v2.10 |
+| debug_sessions | gc-cut-hang-s3-boost | awaiting_human_verify | 2027-01-02 | v2.10 |
+| debug_sessions | v292-backport-note | unknown | 2027-01-02 | v2.10 |
+| deferred_items | 70/deferred-items.md: D70-04-1 ENG-03 e2e flake (cause in the test rig, fixed; open parts: #843, D70-04-2; marked by hand) | acknowledged | 2027-01-02 | v2.10 |
+| deferred_items | 70/deferred-items.md: the 5 loop rows of the D70-04-1 table (Loop column: done; marked by hand) | done | 2027-01-02 | v2.10 |
+| deferred_items | 70/deferred-items.md: D70-04-2 real-time event limits under heavy load (report only; #842) | acknowledged | 2027-01-02 | v2.10 |
+| deferred_items | 70/deferred-items.md: D70-06-1 the pre-wait of the big-chunk cut is for the large kind first (report only) | acknowledged | 2027-01-02 | v2.10 |
+| deferred_items | 70/deferred-items.md: D70-06-2 an error of a background upload goes to the next try of the cut (report only) | acknowledged | 2027-01-02 | v2.10 |
 | debug_sessions | 686-rehash-crash-resume: fix merged (PR #692, #686 closed); a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
 | debug_sessions | commit-sync-26s-stall: no product change; the flusher tests wait under the watchdog with no time limit; a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
 | debug_sessions | stress-harness-ab: cause found and fixed (PR #695, median pair ratio 0.976); a check by a person is open | acknowledged | 2026-12-17 | v2.7 |

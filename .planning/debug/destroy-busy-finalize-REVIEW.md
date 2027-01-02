@@ -19,6 +19,10 @@ findings:
   total: 11
   necessity: 1
 status: issues_found
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: issues_found
 ---
 
 # Debug #846 / #847: Code Review Report

@@ -7,6 +7,10 @@ findings_in_scope: 11
 fixed: 9
 skipped: 2
 status: all_fixed
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: all_fixed
 ---
 
 # Debug #846 / #847: Code Review Fix Report

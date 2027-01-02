@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "#842 row 2: patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move fails at the 10 s real-time limit (\"no event: the commit waits for the gate (no new reader gets in)\" or \"the commit ran: Err(Timeout)\") in about 5 of 30 runs of the whole module, 6 processes at once, on a loaded machine, with no fault injection. Row 3 (e2e_a_parked_write...) failed once in 18 runs with injected delays."
 created: 2026-12-27T16:00:00Z
 updated: 2026-12-27T17:45:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

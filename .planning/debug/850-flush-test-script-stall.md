@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "PR #850 CI Linux job (run 52101759555, job 161104146394): slicefs lib patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back failed: ManualClock::advance panicked 'after 60s of real time, at 118.46s: loop the script of the test has not finished its pass'; 833 passed, 1 failed. Does the branch cause it?"
 created: 2026-12-27T12:00:00Z
 updated: 2026-12-27T13:40:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

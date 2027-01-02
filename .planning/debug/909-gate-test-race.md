@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "GitHub issue #909: store_host::tests::the_gate_of_a_is_not_the_gate_of_b failed once (coverage run, under load) with 'the timed commit of a is at its gate: Timeout' after 92 s"
 created: 2026-12-30T22:00:00Z
 updated: 2026-12-30T23:10:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

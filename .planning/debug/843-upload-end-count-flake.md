@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "PR #850 head fe2d408c, safety.yml coverage job (run 52108708672, llvm-cov): chunk-store upload_slots::eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s: writer 4 gave StoreWaitTimeout(\"no pack upload of the store ended for 60 s (the upload slots stay full)\") after 1357s (upload_slots.rs:686). Suspected #843 (upload threads hold no clock track between the queue and the pack write)."
 created: 2026-12-27T14:00:00Z
 updated: 2026-12-27T15:00:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

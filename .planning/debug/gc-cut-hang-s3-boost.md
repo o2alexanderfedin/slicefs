@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "Storage S3 run 51138330057 (main aeee021e): two-machine gc-cut step fails on rustfs and versitygw; gc --grace 0 of the other --local-dir and scrub still run after 60 s / 120 s and are killed (137)"
 created: 2026-12-22T19:30:00Z
 updated: 2026-12-22T21:45:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus
