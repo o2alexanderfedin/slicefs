@@ -2005,6 +2005,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         appear_within: Some(APPEAR_WITHIN),
         serve: serve_step,
         own: wire(store_values(app, opts), false),
+        unmount_limit: unmount_limit(config),
     });
     #[cfg(target_os = "macos")]
     let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink(), unmount_limit(config))?;
@@ -2746,6 +2747,10 @@ struct MountJoiner<A> {
     serve: ServeStep,
     /// The values of the whole store of this process ([`store_options`]).
     own: Vec<crate::ctl::StoreOption>,
+    /// The `mount.unmount_limit` of the store process (a value of the whole
+    /// store): each joined root gets it, as the first root does (Route A of
+    /// Phase 73.1; it bounds the final commit after a stop).
+    unmount_limit: Duration,
 }
 
 impl<A: MountServices> MountJoiner<A> {
@@ -2807,6 +2812,8 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             Ok(s) => s,
             Err(e) => return failed(responder, start_failure(&*e)),
         };
+        // Route A of Phase 73.1: the bound of the final commit after a stop.
+        started.fs.set_unmount_limit(self.unmount_limit);
         let (Some(id), Some(key)) = (started.mount_id().map(str::to_owned), started.host_key()) else {
             started.stop();
             return failed(responder, "the joined root has no entry in the store process".to_owned().into());
@@ -7571,6 +7578,8 @@ mod join_tests {
             appear_within: None,
             serve,
             own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
+            // No bound: the tests of the joins keep the stall limit.
+            unmount_limit: Duration::MAX,
         });
         start_in(app, store, &base, None, HostRole::Own(Some(joiner)), &print_sink()).expect("the first root")
     }
@@ -7840,7 +7849,7 @@ mod join_tests {
         );
         assert_eq!(host.roots(), 1, "the refused join added no root");
         // The joined root runs with the values of the whole store of the host.
-        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() };
+        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new(), unmount_limit: Duration::MAX };
         assert_eq!(joiner.args_of(root()).unwrap().commit_interval_secs, 10);
         destroy(&a);
         a.stop();
@@ -8032,7 +8041,7 @@ mod join_tests {
         let (_dir, store) = seeded(&app);
         let a = host(&app, &store, no_fuse);
         let (sink, kept) = collect_sink();
-        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
+        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new(), unmount_limit: Duration::MAX }) };
         let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
         let lost = start_first(&app, &store, &temp, None, joiner(), &sink, crate::store_host::UNMOUNT_LIMIT).expect("no error");
         assert!(lost.is_none(), "the start gave way to the store process");
@@ -8043,6 +8052,59 @@ mod join_tests {
         assert_eq!(take_lines(&kept), vec![out("Compression of new data: zstd default level (the engine has no setting for none).")]);
         destroy(&won);
         won.stop();
+    }
+
+    /// The unmount limit of the joiner of the stop731 wiring test.
+    const STOP731_JOIN_LIMIT: Duration = Duration::from_secs(4);
+
+    /// A serve step that fails the join when the joined root did not get
+    /// `STOP731_JOIN_LIMIT` as its unmount limit.
+    fn serve_needs_the_join_limit(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        let limit = started.fs.unmount_limit();
+        if limit != Some(STOP731_JOIN_LIMIT) {
+            destroy(started);
+            return Err(std::io::Error::other(format!("the joined root has the unmount limit {limit:?}, not {STOP731_JOIN_LIMIT:?}")));
+        }
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// Route A of Phase 73.1: `mount.unmount_limit` reaches the file system
+    /// of the first mount (through `start_first`, as `run_mount` calls it)
+    /// and of a joined root (through the `MountJoiner`). A mount that
+    /// `start` makes (a program that calls it directly) has no bound.
+    #[test]
+    fn stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let temp = start(&app, &store, &StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() }, None).expect("a temp mount");
+        assert_eq!(temp.fs.unmount_limit(), None, "a mount that start makes has no bound");
+        destroy(&temp);
+        temp.stop();
+        let base = StartArgs { branch: Some("a".into()), ..StartArgs::default() };
+        let joiner: Arc<dyn Joiner> = Arc::new(MountJoiner {
+            app: app.clone(),
+            store: store.clone(),
+            base: base.clone(),
+            n_workers: 1,
+            workers_set: false,
+            #[cfg(target_os = "macos")]
+            backend: crate::fuset_backend::FuseTBackend::Fskit,
+            #[cfg(target_os = "macos")]
+            fuse_t_version: (1, 2, 9),
+            #[cfg(target_os = "macos")]
+            appear_within: None,
+            serve: serve_needs_the_join_limit,
+            own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
+            unmount_limit: STOP731_JOIN_LIMIT,
+        });
+        let first = start_first(&app, &store, &base, None, joiner, &print_sink(), Duration::from_secs(3)).expect("no error").expect("this start is the store process");
+        assert_eq!(first.fs.unmount_limit(), Some(Duration::from_secs(3)), "the first mount gets the limit of start_first");
+        let (_, end) = join(&app, &store, &dir.path().join("m"), MountRoot { branch: Some("b".into()), ..MountRoot::default() });
+        assert_eq!(end.map(|e| e.error), Ok(None), "the joined root gets the limit of the joiner");
+        destroy(&first);
+        first.stop();
     }
 
     /// The commits of the ref `name`, newest first.

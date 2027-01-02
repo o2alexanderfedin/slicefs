@@ -7603,3 +7603,102 @@ fn stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_k
     assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
     assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
 }
+
+/// D-04 of Phase 73.1: the bound of the final commit needs a set stop flag
+/// (own part or process part) and a set unmount limit below the stall limit.
+/// An unset limit, no stop, a limit equal to the stall limit or above it
+/// give no bound, and `final_limit` is then the stall limit.
+#[test]
+fn stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall() {
+    let r = rig();
+    r.fs.test_set_stall_limit(REL03_STALL);
+    assert_eq!(r.fs.unmount_limit(), None, "a new file system has no unmount limit");
+    r.fs.set_unmount_limit(STOP731_BOUND);
+    assert_eq!(r.fs.unmount_limit(), Some(STOP731_BOUND));
+    assert_eq!(r.fs.stop_bound(), None, "no stop: no bound");
+    assert_eq!(r.fs.final_limit(), REL03_STALL, "no stop: the stall limit");
+    r.fs.stop_flag().stop_own();
+    assert_eq!(r.fs.stop_bound(), Some(STOP731_BOUND), "after the own stop: the unmount limit");
+    assert_eq!(r.fs.final_limit(), STOP731_BOUND);
+    r.fs.set_unmount_limit(REL03_STALL);
+    assert_eq!(r.fs.stop_bound(), None, "a limit equal to the stall limit: no bound");
+    assert_eq!(r.fs.final_limit(), REL03_STALL);
+    r.fs.set_unmount_limit(REL03_STALL + STEP);
+    assert_eq!(r.fs.stop_bound(), None, "a limit above the stall limit: no bound");
+    assert_eq!(r.fs.final_limit(), REL03_STALL);
+    let unset = rig();
+    unset.fs.test_set_stall_limit(REL03_STALL);
+    unset.fs.stop_flag().stop_own();
+    assert_eq!(unset.fs.stop_bound(), None, "a stop with no unmount limit: no bound");
+    let process = rig();
+    process.fs.test_set_stall_limit(REL03_STALL);
+    process.fs.set_unmount_limit(STOP731_BOUND);
+    assert_eq!(process.fs.stop_bound(), None);
+    process.fs.stop_flag().stop_process();
+    assert_eq!(process.fs.stop_bound(), Some(STOP731_BOUND), "the process part of the stop (the first signal) gives the bound too");
+}
+
+/// How a stop731 control test ends its mount: the FUSE `destroy` (the own
+/// stop flag first), or `shutdown` with no stop flag.
+#[derive(Clone, Copy)]
+enum Stop731End {
+    Destroy,
+    ShutdownNoStop,
+}
+
+/// The rig of the stop731 tracer test (a released file, a busy store that
+/// is free from the give-up on) with the unmount limit `limit`, ended by
+/// `end`. It gives (committed, took, hand-back exits, busy record, failure
+/// text, the stop flag was set).
+fn stop731_final_on_a_busy_store(limit: Duration, end: Stop731End, seed: u64) -> (bool, Duration, u64, bool, Option<String>, bool) {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.set_unmount_limit(limit);
+    released_file(&fs, "control", &seeded(seed, CHUNK));
+    let slot = busy_store(&m, &fs, seed);
+    let yields = fs.content().slot_yields();
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = match end {
+        Stop731End::Destroy => destroy_on(&m, &fs, 4 * REL03_STALL),
+        Stop731End::ShutdownNoStop => m.manual.drive(STEP, 4 * REL03_STALL, || fs.shutdown()),
+    };
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let out = (committed, took, fs.content().slot_yields() - yields, fs.final_failure_is_busy(), fs.final_failure(), fs.stop_flag().is_set());
+    free_slot(&slot);
+    drop(fs);
+    let _ = started.stop();
+    eprintln!("stop731 control (limit {limit:?}): committed={} took={:?} yields={} busy={} failure={:?} stop={}", out.0, out.1, out.2, out.3, out.4, out.5);
+    out
+}
+
+/// D-04 / Pitfall 2 of Phase 73.1: an unmount limit equal to the stall limit
+/// gives no bound. The final commit after the stop gives up at the stall, as
+/// before the phase: the stall text, no hand-back exit, a busy record.
+#[test]
+fn stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit() {
+    let (committed, took, yields, busy, failure, stopped) = stop731_final_on_a_busy_store(REL03_STALL, Stop731End::Destroy, 733);
+    assert!(stopped, "the destroy sets the own stop flag");
+    assert!(!committed, "no final commit on a store with no progress");
+    assert!(took >= REL03_STALL, "an unmount limit equal to the stall limit must keep the give-up at the stall, not at {took:?}");
+    assert_eq!(yields, 0, "no hand-back exit with no bound");
+    assert!(busy, "the record stays busy: {failure:?}");
+    let text = failure.expect("a busy give-up keeps a failure text");
+    let reason = format!("made no progress for {} (no pack upload ended)", crate::filesystem::limit_words(REL03_STALL));
+    assert!(text.contains(&reason), "the text names the stall limit ({reason}): {text}");
+}
+
+/// D-04 of Phase 73.1: `shutdown` with no stop flag (as `SlowMount::unmount`)
+/// keeps the stall limit, also with an unmount limit below it.
+#[test]
+fn stop731_a_shutdown_with_no_stop_keeps_the_stall_limit() {
+    let (committed, took, yields, busy, failure, stopped) = stop731_final_on_a_busy_store(STOP731_BOUND, Stop731End::ShutdownNoStop, 734);
+    assert!(!stopped, "the test did not run the case: the stop flag is set");
+    assert!(!committed, "no final commit on a store with no progress");
+    assert!(took >= REL03_STALL, "with no stop the final commit must keep the stall limit, not give up at {took:?}");
+    assert_eq!(yields, 0, "no hand-back exit with no stop");
+    assert!(busy, "the record stays busy: {failure:?}");
+}
