@@ -306,6 +306,9 @@ pub struct SlotWait {
 struct FlushWait<'s> {
     stall: Option<Stall>,
     scope: Option<SliceScope<'s>>,
+    /// The start of the hand-back: the time of the first wait turn of the
+    /// call (as [`SlotWait`]). It is read only after a stop.
+    yield_from: Option<Duration>,
 }
 
 /// The result of [`Writer::try_put`], a put that never waits for a free
@@ -2596,6 +2599,7 @@ impl Writer {
         let (progress, now) = self.progress_at();
         let limit = self.store.t.slot_stall;
         let stall = w.stall.get_or_insert_with(|| self.first_stall(progress, now));
+        let from = *w.yield_from.get_or_insert(now);
         if let Some(want) = want
             && let Some(job) = Self::claim(&mut fl, want)
         {
@@ -2617,7 +2621,22 @@ impl Writer {
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
             return Err(Error::Busy(limit));
         }
-        let left = stall.left(now);
+        let mut left = stall.left(now);
+        // After a stop, a caller that tries again by itself gets the busy
+        // result at the end of its hand-back (D-01 of Phase 73.1: the final
+        // commit of an unmount). Before the stop it is not read, so the park
+        // path does not change.
+        if self.store.stop.is_set()
+            && let Some(y) = HandBack::current()
+        {
+            let end = from.saturating_add(y);
+            if now >= end {
+                self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+                self.slot_yields.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Busy(y));
+            }
+            left = left.min(end - now);
+        }
         // `fl` is held from the checks above to this wait (see the doc).
         drop(self.core.slot.wait_timeout(fl, w.scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
         Ok(())
@@ -2793,7 +2812,7 @@ impl Writer {
     /// either.
     pub fn flush(&self) -> Result<()> {
         // The stall and the wait scope of the whole call (see `flush_turn`).
-        let mut w = FlushWait { stall: None, scope: None };
+        let mut w = FlushWait { stall: None, scope: None, yield_from: None };
         let mut upto = 0;
         for class in [Class::Small, Class::Ordinary] {
             upto = loop {
