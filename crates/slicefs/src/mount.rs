@@ -7360,6 +7360,7 @@ mod tests {
     /// The time left of the clock wait of the thread `name` (its sleep or
     /// slice wait with the latest deadline), in one read of
     /// `ManualClock::describe`; `None` when it does not wait on the clock.
+    #[cfg(not(loom))]
     fn stop731_wait_left(clock: &storage_engine::ManualClock, name: &str) -> Option<Duration> {
         let d = clock.describe();
         let now = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration)?;
@@ -7377,6 +7378,7 @@ mod tests {
     /// a slot wait of the replay (a file of the log), or of the commit after
     /// the replay (the log holds one small xattr of the root: its replay puts
     /// nothing, and the commit's puts meet the full slots).
+    #[cfg(not(loom))]
     #[derive(Clone, Copy, Debug)]
     enum Stop731Recovery {
         Replay,
@@ -7397,6 +7399,7 @@ mod tests {
     /// replays the log and sees the change. Before, the slot wait went on up
     /// to the stall limit, and the store process waited for it
     /// (`StoreHost::wait_end`).
+    #[cfg(not(loom))]
     fn stop731_joined_recovery_at_the_signal(case: Stop731Recovery, seed: u64) {
         const STALL: Duration = Duration::from_secs(7);
         const JOIN: &str = "slicefs-join-1";
@@ -7495,6 +7498,7 @@ mod tests {
 
     /// [`stop731_joined_recovery_at_the_signal`] with the stop in a slot
     /// wait of the replay of a file.
+    #[cfg(not(loom))]
     #[test]
     fn stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log() {
         stop731_joined_recovery_at_the_signal(Stop731Recovery::Replay, 731);
@@ -7502,6 +7506,7 @@ mod tests {
 
     /// [`stop731_joined_recovery_at_the_signal`] with the stop in a slot
     /// wait of the commit after the replay.
+    #[cfg(not(loom))]
     #[test]
     fn stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log() {
         stop731_joined_recovery_at_the_signal(Stop731Recovery::CommitAfterReplay, 732);
