@@ -1,0 +1,19 @@
+# 73.1-04 red runs. Each block: the new tests run on the code before the change (the tests are in the tree, the change is not).
+
+# Task 1 (tracer, rule 1 / D-02 / D-07): a flusher step in a slot wait ends at the stop, counts nothing, and the final commit stores its file
+# A first red run (HEAD e866ecf9, first draft of the test) was not valid: the file was written in order, so its dirty cost was 0 and the pass
+# had no candidate; the draft took the pass wait of the flusher for a slot wait. The test now writes out of order (pending bytes in RAM)
+# and tells the slot wait from the pass wait by the time left (pass interval 3600 s). The valid red run:
+# Red run (the revert method): HEAD e866ecf9250ca0ccabce0ec1075404850abfb896 + the new test and the helper stop731_free_in_the_first_try (uncommitted),
+# with the changes of filesystem.rs and flusher.rs saved as a patch, reverted with git checkout -- <both files>, and applied again after the run
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_flusher_step --nocapture
+panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the flusher step ends at the stop with no move of the clock: clock at 1s; not settled: []; loops: [lease-renew (thread lease-renew) waits for 2s; slicefs-flusher (thread slicefs-flusher) runs its pass]; sleeps: []; slice waits: [lease-renew until 2s; slicefs-flusher until 8s]
+test patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1007 filtered out; finished in 10.08s
+(the flusher step was in its slot wait (slice wait "slicefs-flusher until 8s": the slot stall of 7 s from 1 s); after stop_process, with no move
+of the clock, it kept waiting by its stall rule; the rt::until bound of 10 s real time ended the test)
+# Green (FlushStep::Stopped; StopEnds in spawn_flusher and run_flusher):
+stop731 flusher step at the stop: slot wait left Some(7s); stats before FlusherStats { passes: 0, steps: 0, published: 0, drops: 0, skips: 0, errors: 0, busy: 0, .. }; after FlusherStats { passes: 1, steps: 1, published: 0, drops: 0, skips: 0, errors: 0, busy: 0, .. }; backed off Some(false); cell Some(CellView { write_handles: 1, dirty: true }); clock moved 0ns; committed=true failure=None; next mount: 131072 bytes, equal=true replayed=[]
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 1002 filtered out (with flusher::tests)
+# slicefs-cli --test flusher_tests: 28 passed

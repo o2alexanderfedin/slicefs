@@ -1379,6 +1379,12 @@ pub(crate) enum FlushStep {
     /// #170): nothing was published, nothing failed; the cell goes in a
     /// back-off and is tried again later.
     Busy,
+    /// The step met the stop of the store in a wait of the stop rule
+    /// (`storage_engine::StopEnds`, Phase 73.1 D-07): after a stop signal an
+    /// upload wait of the flusher thread ends at its next turn. Nothing was
+    /// published and nothing failed: the data stays dirty for the final
+    /// commit. It starts no back-off, adds to no count and prints no line.
+    Stopped,
     /// Failed with this errno (nothing was published).
     Failed(i32),
 }
@@ -4902,13 +4908,17 @@ impl SliceFsFilesystem {
     /// under the gate can wait for ever behind a queued commit.
     ///
     /// The join waits for at most one flusher step: the flusher checks the
-    /// stop flag before each gate hold and each step, and its sleep wakes
-    /// on the stop. One step is bounded by its own timed waits: the engine
-    /// waits for a free upload slot end when no pack upload of the store ends
-    /// for `Tuning::slot_stall` (the flusher has no hand-back, and these waits
-    /// do not read the stop flag); the step-token waits end after
-    /// `stall_limit` with no progress of the store or of the step, or at once
-    /// at a stop of the store.
+    /// stop flag of the loop before each gate hold and each step, and its
+    /// sleep wakes on the stop. One step is bounded by its own timed waits.
+    /// The flusher thread runs in the stop rule (`storage_engine::StopEnds`,
+    /// Phase 73.1): after a stop signal of the store, an engine wait for a
+    /// free upload slot ends at its next turn (at most one wait slice), and
+    /// the step ends as `FlushStep::Stopped` with the data still dirty for
+    /// the final commit. With no stop, such a wait ends when no pack upload of
+    /// the store ends for `Tuning::slot_stall` (the flusher has no
+    /// hand-back). The step-token waits end after `stall_limit` with no
+    /// progress of the store or of the step, or at once at a stop of the
+    /// store.
     pub fn stop_flusher(&self) {
         debug_assert!(
             sync::rank::held().is_empty(),
@@ -5148,6 +5158,12 @@ impl SliceFsFilesystem {
             // A busy store (a slow seal or sync) is no failure: the file
             // keeps its dirty data and the step is tried again later.
             Err(_) if take_store_busy() => FlushStep::Busy,
+            // A wait of the stop rule that ended at the stop (D-07 of Phase
+            // 73.1). The engine gives no own error type for it here
+            // (chunk-store maps `Stopped` to a plain I/O error), so the step
+            // reads the stop flag and the scope of the thread. A real error
+            // at the same time is seen again by the final commit.
+            Err(_) if self.stop_flag().is_set() && storage_engine::StopEnds::current() => FlushStep::Stopped,
             Err(e) => FlushStep::Failed(e),
             Ok(()) if after < before => FlushStep::Freed(before - after),
             Ok(()) => FlushStep::Nothing,

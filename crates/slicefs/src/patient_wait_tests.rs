@@ -8343,3 +8343,98 @@ fn stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy() {
     assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
     assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
 }
+
+// ── Phase 73.1, Plan 04: the background threads whose data the final commit covers ──
+
+/// The clock track of the flusher thread (`flusher::spawn_flusher`).
+const STOP731_FLUSHER: &str = "slicefs-flusher";
+
+/// A script that frees the helpers of `slot` one step after now: one second
+/// into the first try of a final commit that starts now (the bound is
+/// `STOP731_BOUND`, two seconds). See the earlier-dirty-data test of Plan
+/// 73.1-03: a free at the first retry does not come when the first try made
+/// no progress.
+fn stop731_free_in_the_first_try(m: &SlowMount, slot: &HelperSlot) -> Script {
+    let slot = Arc::clone(slot);
+    script_on(&m.manual, vec![(m.manual.now() + STEP, Box::new(move || free_slot(&slot)) as Box<dyn FnOnce() + Send>)])
+}
+
+/// Rule 1 / D-02 / D-07 of Phase 73.1 (the tracer of Plan 73.1-04): a step of
+/// the flusher thread that waits for an upload slot when the stop flag is set
+/// ends at its next wait turn, with no move of the clock. The step is
+/// `FlushStep::Stopped`: it counts no error and no busy step, it starts no
+/// back-off, and the file keeps its dirty data. `stop_flusher` then returns
+/// with no move of the clock (it joins the flusher thread). The destroy of
+/// the mount (unmount limit `STOP731_BOUND`) runs its final commit; the
+/// helpers free the slots one second into its first try, so the final commit
+/// is made and a new mount reads the file. Before the plan the step waited
+/// for its stall limit on the clock, so `stop_flusher` waited too.
+#[test]
+fn stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    // A quiet file is a candidate at once (idle 0, no hot window); the pass
+    // interval is long, so only the kick below starts a pass.
+    fs.test_set_dirty_idle(0);
+    fs.test_set_hot_window(0);
+    fs.test_set_flush_pass(3_600_000);
+    // An out-of-order write: its bytes wait in RAM (the dirty cost of a
+    // stream is its pending writes), so the flusher step makes the file an
+    // overlay and stores its extent (a put).
+    let data = seeded(7361, CHUNK);
+    let (ino, fh) = create_logged(&fs, "flushed");
+    write_logged(&fs, fh, CHUNK as u64, &data);
+    let expect = [vec![0u8; CHUNK], data.clone()].concat();
+    let slot = busy_store(&m, &fs, 736);
+    let before = fs.test_flusher_stats();
+    // The resume kicks a pass with no move of the clock.
+    fs.test_pause_flusher(false);
+    let stepped = || fs.test_flusher_stats().steps > before.steps;
+    // In a step: a pass began, no step is counted yet, and the clock wait of
+    // the thread is not its pass wait (the pass interval is 3600 s).
+    let in_step = || fs.test_flusher_stats().passes > before.passes && !stepped() && clock_wait_left(&m, STOP731_FLUSHER).is_some_and(|l| l < Duration::from_secs(3600));
+    rt::until_with("the flusher step waits for a slot on the clock", || m.manual.describe(), || in_step() || stepped());
+    assert!(in_step(), "the flusher step ended with no wait for a slot: the test did not run the case ({:?})", fs.test_flusher_stats());
+    let left = clock_wait_left(&m, STOP731_FLUSHER);
+    let t0 = m.manual.now();
+    // The first stop signal of the process, while the step waits. The clock
+    // does not move from here to the destroy.
+    fs.stop_flag().stop_process();
+    rt::until_with("the flusher step ends at the stop with no move of the clock", || m.manual.describe(), stepped);
+    let stats = fs.test_flusher_stats();
+    let backed_off = fs.flush_targets().iter().find(|t| t.ino() == ino).map(|t| t.backed_off(0));
+    let cell = {
+        let _op = fs.gate_shared();
+        fs.test_cell_of(ino)
+    };
+    let stopper = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || fs.stop_flusher())
+    };
+    rt::until("stop_flusher returns with no move of the clock", || stopper.is_finished());
+    stopper.join().expect("the stop_flusher thread");
+    let moved = m.manual.now() - t0;
+    fs.set_unmount_limit(STOP731_BOUND);
+    let free = stop731_free_in_the_first_try(&m, &slot);
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || free.ended());
+    free.join();
+    let failure = fs.final_failure();
+    free_slot(&slot);
+    drop(fs);
+    let _ = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "flushed");
+    eprintln!(
+        "stop731 flusher step at the stop: slot wait left {left:?}; stats before {before:?}; after {stats:?}; backed off {backed_off:?}; cell {cell:?}; clock moved {moved:?}; committed={committed} failure={failure:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == expect), Err(e) => e.clone() }
+    );
+    assert_eq!((stats.errors, stats.busy), (before.errors, before.busy), "a stopped flusher step counts no error and no busy step (errors, busy)");
+    assert_eq!(stats.published, before.published, "a stopped flusher step publishes nothing");
+    assert_eq!(backed_off, Some(false), "a stopped flusher step starts no back-off, and the cell stays a flush target");
+    assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), "the file keeps its dirty data after the stopped step");
+    assert_eq!(moved, Duration::ZERO, "the step and stop_flusher ended after a move of the clock");
+    assert!(committed, "the final commit must be made once the store makes progress: {failure:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == expect), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+}
