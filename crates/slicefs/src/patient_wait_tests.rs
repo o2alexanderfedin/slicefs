@@ -7718,8 +7718,11 @@ struct Stop731OverlayRun {
     /// The rebase steps of the destroy before the store was busy (`None`:
     /// the store was not made busy).
     before_busy: Option<u64>,
-    /// The slot waits that ended busy in the destroy (App-wide count).
+    /// The slot waits that ended busy after the busy hook (App-wide count).
     waits: u64,
+    /// The hand-back exits of the main writer from the busy hook to the
+    /// first busy retry (`None`: no busy hook or no retry).
+    yields: Option<u64>,
     /// The clock time from the start of the destroy to the first busy retry
     /// (`None`: no busy retry).
     first_retry: Option<Duration>,
@@ -7766,8 +7769,11 @@ fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
     fs.test_set_final_step(4 << 10);
     let slot: HelperSlot = Arc::new(Mutex::new(None));
     let armed_at: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    // The slot waits and the hand-backs of the main writer when the hook made
+    // the store busy (after its own fill of the open pack).
+    let armed_counts: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
     if busy {
-        let (h, at, slow, weak) = (Arc::clone(&slot), Arc::clone(&armed_at), Arc::clone(&m.slow), Arc::downgrade(&fs));
+        let (h, at, counts, slow, weak) = (Arc::clone(&slot), Arc::clone(&armed_at), Arc::clone(&armed_counts), Arc::clone(&m.slow), Arc::downgrade(&fs));
         fs.test_set_rebase_hook(Some(Arc::new(move || {
             let Some(fs) = weak.upgrade() else { return };
             let mut at = at.lock().unwrap();
@@ -7778,15 +7784,25 @@ fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
             fs.content().sync().expect("the sync of the store before it is busy");
             let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
             fill_open_pack(&fs, 745);
+            *counts.lock().unwrap() = Some((fs.busy_counters().snapshot().slot_wait, fs.content().slot_yields()));
             *h.lock().unwrap() = Some(helpers);
         })));
     }
-    let (retries, rebases, slot_waits) = (fs.store_busy_retries(), fs.test_rebase_count(), fs.busy_counters().snapshot().slot_wait);
+    let (retries, rebases) = (fs.store_busy_retries(), fs.test_rebase_count());
     let t0 = m.manual.now();
-    let retry_at: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+    // At the first busy retry (before the next try): the time, the slot
+    // waits and the hand-backs of the main writer.
+    let at_retry: Arc<Mutex<Option<(Duration, u64, u64)>>> = Arc::new(Mutex::new(None));
     let script = busy.then(|| {
-        let (at, manual, f) = (Arc::clone(&retry_at), Arc::clone(&m.manual), Arc::clone(&fs));
-        free_at_first_retry(&m, &fs, &slot, Box::new(move || *at.lock().unwrap() = (f.store_busy_retries() != retries).then(|| manual.now() - t0)))
+        let (at, manual, f) = (Arc::clone(&at_retry), Arc::clone(&m.manual), Arc::clone(&fs));
+        free_at_first_retry(
+            &m,
+            &fs,
+            &slot,
+            Box::new(move || {
+                *at.lock().unwrap() = (f.store_busy_retries() != retries).then(|| (manual.now() - t0, f.busy_counters().snapshot().slot_wait, f.content().slot_yields()));
+            }),
+        )
     });
     let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
     let took = m.manual.now() - t0;
@@ -7796,22 +7812,26 @@ fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
     }
     fs.test_set_rebase_hook(None);
     let before_busy = armed_at.lock().unwrap().map(|n| n - rebases);
-    let (rebases, waits, tries) = (fs.test_rebase_count() - rebases, fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries);
-    let first_retry = *retry_at.lock().unwrap();
+    let (rebases, tries) = (fs.test_rebase_count() - rebases, fs.store_busy_retries() - retries);
+    let (armed, retried) = (*armed_counts.lock().unwrap(), *at_retry.lock().unwrap());
+    let first_retry = retried.map(|r| r.0);
+    let waits = armed.zip(retried).map_or(0, |(a, r)| r.1 - a.0);
+    let yields = armed.zip(retried).map(|(a, r)| r.2 - a.1);
     let failure = fs.final_failure();
     free_slot(&slot);
     drop(fs);
     let _ = started.stop();
     let lease = lease_of_the_branch(&m);
     let (content, replayed) = read_back_replayed(&m, "overlay.bin");
-    let run = Stop731OverlayRun { committed, took, rebases, before_busy, waits, first_retry, tries, failure, lease, content, replayed, model };
+    let run = Stop731OverlayRun { committed, took, rebases, before_busy, waits, yields, first_retry, tries, failure, lease, content, replayed, model };
     eprintln!(
-        "stop731 overlay destroy (busy={busy}): committed={} took={:?} rebases={} before_busy={:?} slot_waits={} first_retry={:?} busy_tries={} failure={:?} lease={:?} replayed={:?}; next mount: {}",
+        "stop731 overlay destroy (busy={busy}): committed={} took={:?} rebases={} before_busy={:?} slot_waits={} yields={:?} first_retry={:?} busy_tries={} failure={:?} lease={:?} replayed={:?}; next mount: {}",
         run.committed,
         run.took,
         run.rebases,
         run.before_busy,
         run.waits,
+        run.yields,
         run.first_retry,
         run.tries,
         run.failure,
@@ -7825,9 +7845,10 @@ fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
 /// D-01 of Phase 73.1 with progress: after the stop the final commit ends
 /// only when no upload ends for the unmount limit. In the first try an
 /// upload ends (the sync of the busy hook), then a put waits for a slot and
-/// hands back at the bound (the hand-back exit: the first busy retry comes
-/// at the bound, far below the engine stall of 7 s; the put is on a writer of
-/// the splice, so `slot_yields` of the main writer does not see it). The retry saw progress, so
+/// hands back at the bound (the hand-back exit: one hand-back of the main
+/// writer, read before the next try, because the front is closed after a
+/// commit; and the first busy retry comes at the bound, far below the engine
+/// stall of 7 s). The retry saw progress, so
 /// it pauses and tries again; the store is free at its first retry, and the
 /// next try finalizes the cell and commits. No failure text, the lease is
 /// given back, and a new mount reads the file with nothing to replay.
@@ -7835,7 +7856,8 @@ fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
 fn stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress() {
     let run = stop731_overlay_destroy(true);
     assert!(run.before_busy.is_some(), "the busy hook did not run: the test did not run the case");
-    assert!(run.waits >= 1, "no slot wait of the final commit ended busy: the test did not run the case ({} slot waits)", run.waits);
+    assert!(run.waits >= 1, "no slot wait of the final commit ended busy after the store got busy: the test did not run the case ({} slot waits)", run.waits);
+    assert!(run.yields.is_some_and(|y| y >= 1), "the busy try must end at the hand-back exit ({:?} hand-backs)", run.yields);
     assert!(run.tries >= 1, "the final commit made no second try after the hand-back: a busy try after progress must be tried again ({} busy tries)", run.tries);
     let first_retry = run.first_retry.expect("no busy retry");
     assert!(first_retry >= STOP731_BOUND && first_retry <= STOP731_BOUND + STEP, "the busy try must end at the hand-back exit at the bound {STOP731_BOUND:?} (the engine stall is {REL03_STALL:?}), not at {first_retry:?}");
