@@ -7485,6 +7485,9 @@ impl SliceFsFilesystem {
         if not_stored.is_empty() {
             log = self.meta.sync_for_replay();
         }
+        // The words of the commit error, one time for both lost ends below
+        // (plan 73.1-09: a busy error names the time with no pack upload).
+        let commit_error = final_commit_error(e, self.final_limit());
         let failure = match &log {
             // The log stays for the next mount (the default text of the
             // stop report says so), and so does the lease.
@@ -7493,13 +7496,9 @@ impl SliceFsFilesystem {
                 return Ok(FinalStep::Ended(FinalEnd::LogKept));
             }
             Err(why) if not_stored.is_empty() => {
-                format!("the final commit at the unmount failed ({}); the changes since the last commit are lost: {why}", final_commit_error(e, self.final_limit()))
+                format!("the final commit at the unmount failed ({commit_error}); the changes since the last commit are lost: {why}")
             }
-            Err(why) => format!(
-                "{}: {why}; the final commit failed too ({}), so all changes since the last commit are lost",
-                lost_text(&not_stored),
-                final_commit_error(e, self.final_limit())
-            ),
+            Err(why) => format!("{}: {why}; the final commit failed too ({commit_error}), so all changes since the last commit are lost", lost_text(&not_stored)),
         };
         eprintln!("[{}][FUSE] destroy: {failure}", ts());
         self.set_final_failure(failure);
