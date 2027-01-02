@@ -262,10 +262,13 @@ thread_local! {
 /// - the request jobs and the parked attempts of a mount;
 /// - the flusher thread;
 /// - the commit timer thread;
-/// - the `root commit` request.
+/// - the `root commit` request;
+/// - the recovery of a joined root (the replay of its write log and the
+///   commit after it).
 ///
 /// After a stop, each of them ends at once, gives back its lock and keeps
-/// its data for the final commit. The final commit thread of an unmount
+/// its data for the final commit. A stopped recovery fails as a failed
+/// recovery does: its data stays in the write log for the next mount. The final commit thread of an unmount
 /// never enters this scope. The stop exit counts no `slot_wait` and marks no
 /// give-up, so the later waits of the unmount keep their own limit: the
 /// stall limit, or on the final commit thread the hand-back of the unmount
