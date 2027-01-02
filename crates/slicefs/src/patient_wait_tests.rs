@@ -9070,6 +9070,11 @@ fn stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit() {
 
 // ── Phase 73.1 D-01: the commit path of the bounded final commit with progress ──
 
+/// What the commit-path test sees at the first busy retry: the time from the
+/// start of the destroy, the slot waits, the hand-backs of the main writer,
+/// the cell of the file and whether the head moved (`None`: no busy retry).
+type Stop731AtRetry = Option<(Duration, u64, u64, Option<crate::filesystem::CellView>, bool)>;
+
 /// D-01 of Phase 73.1 on the commit path, with progress under the bound: the
 /// store gets busy after the finalize of the last open file stored its step,
 /// so the first busy put of the final unit is a put of the metadata commit.
@@ -9122,7 +9127,7 @@ fn stop731_the_final_commit_meets_full_slots_retries_at_the_unmount_limit_and_co
     // At the first busy retry (before the next try): the time, the slot
     // waits, the hand-backs of the main writer, the cell of the file and
     // whether the head moved (a made commit).
-    let at_retry: Arc<Mutex<Option<(Duration, u64, u64, Option<crate::filesystem::CellView>, bool)>>> = Arc::new(Mutex::new(None));
+    let at_retry: Arc<Mutex<Stop731AtRetry>> = Arc::new(Mutex::new(None));
     let script = {
         let (at, manual, f) = (Arc::clone(&at_retry), Arc::clone(&m.manual), Arc::clone(&fs));
         free_at_first_retry(
@@ -9140,7 +9145,7 @@ fn stop731_the_final_commit_meets_full_slots_retries_at_the_unmount_limit_and_co
     script.join();
     fs.test_set_rebase_hook(None);
     let tries = fs.store_busy_retries() - retries;
-    let (armed, retried) = (*armed_counts.lock().unwrap(), at_retry.lock().unwrap().clone());
+    let (armed, retried) = (*armed_counts.lock().unwrap(), *at_retry.lock().unwrap());
     let failure = fs.final_failure();
     free_slot(&slot);
     drop(fs);
