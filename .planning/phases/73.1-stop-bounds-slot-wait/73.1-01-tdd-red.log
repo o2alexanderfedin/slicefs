@@ -1,0 +1,14 @@
+# 73.1-01 red runs. Each block: the new tests run on the code before the change (the tests are in the tree, the change is not).
+
+# Task 1 (D-03): a flush in a scope of the stop rule ends at the stop
+# HEAD cb233029c28eaac9d584930d501f620c3a88eeb4 (+ the new tests, uncommitted)
+# run: cargo +1.101.0 test -p storage-engine --test upload_slots stop731_
+test stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop ... ok
+test stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop ... FAILED
+test stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop ... FAILED
+panicked at crates/storage-engine/tests/upload_slots.rs:2576:9: the flush in the scope of the stop rule did not end at the stop
+panicked at crates/storage-engine/tests/upload_slots.rs:2617:9: the flush in the scope of the stop rule did not end at its first turn
+(the put part of stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop passed before its flush part failed: slot_turn already has the rule)
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 58 filtered out; finished in 20.01s
+GUARD stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop: passes at HEAD by design; mutant M72 of plan 73.1-07 proves it (note: M72 as written in the 73.1-07 table removes the StopEnds check and cannot turn this guard red; a mutant that drops the StopEnds::current() condition in flush_turn does)
+GUARD stop731_a_stopped_call_in_a_scope_of_the_stop_rule_is_not_busy (chunk-store store_busy_tests): passes at HEAD by design; it guards D-07 (map_err of Stopped sets no busy mark, also in a StopEnds scope)

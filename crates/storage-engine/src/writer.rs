@@ -2606,6 +2606,12 @@ impl Writer {
         if self.core.lost.load(Ordering::SeqCst) {
             return Err(Error::LeaseLost);
         }
+        // Only in a scope of the stop rule (D-03 of Phase 73.1), as in
+        // `slot_turn`: no `slot_wait`, no give-up mark. The close flag is
+        // not read (see the doc).
+        if crate::StopEnds::current() && self.store.stop.is_set() {
+            return Err(Error::Stopped);
+        }
         if stall.observe(progress, now) {
             self.store.note_give_up(progress);
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);

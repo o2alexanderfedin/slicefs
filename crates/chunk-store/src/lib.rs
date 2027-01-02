@@ -346,6 +346,23 @@ mod store_busy_tests {
         clear_store_busy();
     }
 
+    /// D-07 of Phase 73.1: a call that the stop rule ended
+    /// (`storage_engine::Error::Stopped`) maps to a plain I/O error that is
+    /// not busy and sets no busy mark, also on a thread in a scope of the stop
+    /// rule (`storage_engine::StopEnds`).
+    #[test]
+    fn stop731_a_stopped_call_in_a_scope_of_the_stop_rule_is_not_busy() {
+        clear_store_busy();
+        let e = {
+            let _stop_ends = storage_engine::StopEnds::enter();
+            crate::engine::map_err(storage_engine::Error::Stopped)
+        };
+        assert!(!take_store_busy(), "a stopped call set the busy mark: {e}");
+        assert!(!is_store_busy(&e), "a stopped call is busy: {e}");
+        assert_eq!(store_busy_limit(&e), None, "a stopped call has a busy limit: {e}");
+        assert!(matches!(&e, Error::Io(_)), "a stopped call is not a plain I/O error: {e:?}");
+    }
+
     #[test]
     fn the_busy_mark_is_per_thread_and_take_clears_it() {
         clear_store_busy();
