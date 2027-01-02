@@ -482,7 +482,12 @@ rules of the uploads of large chunks and the measured facts.
   for a free slot. This wait has the same rule as the wait for the other
   slots. The put gives `Busy` only in two cases:
   - no pack upload of the store ends for `Tuning::slot_stall` (default 60 s);
-  - a caller with a park gets to its hand-back (10 s on a mount).
+  - a caller with a park gets to its hand-back (10 s on a mount), or the
+    final commit thread of an unmount gets to its hand-back after a stop
+    (the bound `min(stall_limit, unmount_limit)`).
+
+  In a `StopEnds` scope, a set stop flag ends the wait with `Stopped`, not
+  with `Busy`.
 
   This is true with background uploads on and off. One slot holds one
   buffer of at most `max_object + 102` bytes.
@@ -517,7 +522,8 @@ rules of the uploads of large chunks and the measured facts.
   these slots. Each upload ends with success or with an error. After an
   error, the put uploads the failed pack again itself. The wait gives `Busy`
   only when no pack upload of the store ends for `Tuning::slot_stall`, or at
-  the hand-back of a caller with a park. Thus, a thread that puts objects
+  the hand-back of a caller with a park (or of the final commit thread after
+  a stop). Thus, a thread that puts objects
   does not get `Busy` while uploads end. This is also true when many threads
   put objects, for example the file writers of one chunk store. A sealed
   large pack holds its slot until it is durable, so the RAM bound above does not change. With the switch
@@ -551,8 +557,8 @@ upload one large chunk at a time in the whole process. With the switch on,
 the put ends when the pack is sealed, and the lock is free before the
 upload. Thus, with the switch on, up to `large_slots()` uploads of different
 streams run at the same time. The next stream waits for a slot outside the
-lock, by the rule of the slot wait (a free slot, the stall limit or the
-hand-back).
+lock, by the rule of the slot wait (a free slot, the stall limit, the
+hand-back, or a stop in a `StopEnds` scope).
 
 ### Method
 

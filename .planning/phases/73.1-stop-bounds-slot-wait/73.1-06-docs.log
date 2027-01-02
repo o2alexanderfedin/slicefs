@@ -34,3 +34,63 @@ Checks:
 - `python3 -I scripts/docs-check.py pages docs/user/config.md`: pages: ok
 - `grep -c "does not limit the final commit" docs/user/config.md`: 0
 - `grep -c "unmount_limit" docs/user/config.md`: 3
+
+## limits.md
+
+Lines: the `EIO` row (272), the slow-link floor paragraph (280), way out 2 (285).
+1. Old lines saved as limits-old.md; draft limits-draft.md: the `EIO` row names the slot wait at the stop (data of that request not confirmed, earlier data stays); the floor paragraph gets the second floor after a stop (`mount.unmount_limit`, 5 s, 32 MiB / 5 s = about 6.4 MiB/s, give-up exit 75 with a write log, no-wal loss and exit 1); way out 2 removes "The wait for a free upload slot does not end at the signal. There is one exception: ..." and gives the three rules (request and background slot waits end within one second; the locked step is one case; the final commit and unmount store waits end at `mount.unmount_limit`), the two-wait stop (limit plus 2 s, then the final commit) and the wait the key does not limit (the close waits for backend calls, 120 s on S3).
+2. af:plain skill invoked on limits-draft.md; output limits-final.md.
+3. same-facts limits-draft.md limits-final.md: same-facts: ok
+4. same-facts limits-old.md limits-final.md: same-facts: ok
+5. Final text put into docs/user/limits.md.
+Numbers: 5 s `UNMOUNT_LIMIT`, 2 s `FORCE_LIMIT` (store_host.rs); 32 MiB `pack_bytes` (store.rs); 120 s `CALL_LIMIT` (storage-s3 lib.rs); 6.4 = 32 / 5.
+
+## request-handling.md
+
+Blocks (one draft/final pair, blocks split by ===== in the scratch files): the D-04 block (old lines 90-102), the commit retry give-up (113-115), the final unit (138-142), the `OwnStall` sentence of the give-up paragraph (144), the timer cut known effect (146-149), the caller list with no hand-back (266-271: the final commit is removed from the list, it hands back after a stop), the Unmount item of the retry park (306-311), two new rows of the Constants table (`UNMOUNT_LIMIT` 5 s, `FORCE_LIMIT` 2 s).
+1. Old blocks saved as rh-old.md; draft rh-draft.md (the opt-in rule: engine default unchanged, `StopEnds` users, the final thread in `HandBack` with `min(stall_limit, unmount_limit)` and never `StopEnds`; Route A for `mount::start`; the two-wait stop; the waits the key does not bound; no-wal (N + 2) x bound, D-09).
+2. af:plain skill invoked on rh-draft.md; output rh-final.md.
+3. same-facts rh-draft.md rh-final.md: same-facts: ok
+4. same-facts rh-old.md rh-final.md: first FAILED (the link #the-retry-park and one "10" of the old D-04 block); fixed by keeping the sentence "Before a stop, a write, a flush, an fsync or a release in the slot wait hands back within 10 s (see The retry park)" in both draft and final; then same-facts: ok.
+5. Final blocks put into docs/design/request-handling.md (each old block matched once).
+Numbers: 2 s `FORCE_LIMIT`, 5 s `UNMOUNT_LIMIT` (store_host.rs); 120 s `CALL_LIMIT` (storage-s3 lib.rs); 10 s `SLOT_YIELD` (retry.rs); (N + 2): RESEARCH section H.
+
+## chunk-store.md
+
+Blocks: the two Busy cases of the large slots (483-485), the Busy rule of background uploads (519-521), the rule of the slot wait in the Method of the switch (553-555). Each now names the hand-back of the final commit thread after a stop and the stop exit in a `StopEnds` scope (`Stopped`, not `Busy`).
+1. Old blocks cs-old.md; draft cs-draft.md.
+2. af:plain skill invoked on cs-draft.md; the draft already met the rules, so cs-final.md is the same text.
+3. same-facts cs-draft.md cs-final.md: same-facts: ok
+4. same-facts cs-old.md cs-final.md: same-facts: ok
+
+## install.md
+
+Lines 118 (`docker stop` paragraph) and 122 (the first Known limit).
+- Stale: "If the last commit gives up on a busy store (no pack upload ends for `mount.stall_limit`)" (after the signal the bound is `mount.unmount_limit` when less) and "The limit does not include the last commit." (the key now bounds the waits of the last commit). This is the T-73.1-14 case (a container stop timeout set from the docs).
+1. Old lines install-old.md; draft install-draft.md.
+2. af:plain skill invoked; output install-final.md.
+3. same-facts install-draft.md install-final.md: same-facts: ok
+4. same-facts install-old.md install-final.md: same-facts: ok
+
+## Pages re-read, no change
+
+- docs/user/troubleshooting.md:219 (and `troubleshooting.facts` F55): names the unmount limit and "its final commit follows"; it does not say that the final commit has no limit. No change; F55 unchanged.
+- docs/user/commands.md:123: the block is the `--help` text of `slicefs mount` (crates/slicefs-cli/src/cli.rs:283, checked by `docs-check.py commands`). "sets the wait, not the final commit deadline" stays true: the key is a no-progress bound of the final commit waits, not a deadline of the commit. No change (owner item: a wording change needs the help string and a regenerated block).
+- docs/user/README.md:154: "this is not a deadline for the commit itself" stays true for the same reason. No change.
+- docs/design/clocks.md:82 and :93: they name the clocks of the slot wait (stall limit, hand-back, `SLOT_WAKE`), not the stop rule. No change.
+- grep of docs/design for D-04 and "does not end at the stop": the only hit that stated the old rule as current was request-handling.md:90-102 (rewritten). docs/research/prolly-trees.md:119 is another D-04 (not this rule).
+
+Note (not changed, out of scope): config.md:109, limits.md:280 and request-handling.md (caller list) still name "the collector" as a caller that waits for a free upload slot. Plan 73.1-05 item C found that a collector round has no slot wait (its delay is a backend call in flight). Listed for the owner notes of 73.1-08.
+
+## Task 2 checks
+
+- `python3 -I scripts/docs-check.py pages docs/user/*.md README.md`: pages: ok
+- `python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/design/clocks.md docs/design/chunk-store.md`: pages: ok
+- `python3 -I scripts/docs-check.py index`: index: ok
+- `python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`: facts: ok (52 rows; line NOTEs only)
+- `python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md`: facts: ok (18 rows; line NOTEs only)
+- `python3 -I scripts/docs-check.py inbound docs/user/limits.md docs/user/config.md`: inbound: ok
+- `grep -c "does not end at the signal" docs/user/limits.md`: 0
+- `grep -c "does not apply to this wait" docs/design/request-handling.md`: 0
+- `grep -c "unmount_limit" docs/design/request-handling.md`: 5
+- `grep -c "unmount_limit" docs/user/limits.md`: 2
