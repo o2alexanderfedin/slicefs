@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 73
-current_phase_name: "Close #170 and docs"
-status: executed, awaiting verify and ship
+current_phase: 73.1
+current_phase_name: "A stop bounds every slot wait"
+status: inserted, not planned
 stopped_at: Completed 73-06-PLAN.md
-last_updated: "2027-01-01T14:21:04.248Z"
+last_updated: "2027-01-02T01:08:32.539Z"
 last_activity: 2027-01-01
 last_activity_desc: "73-06 complete: one comment on #170 (issue stays open), phase 73 executed, branch pushed, no PR"
-state_head: 6277085ecb2949e6b5b0498daac175801e8b2d16
+state_head: 666497eb9a01f5446d703f57af74beb0ee4785e7
 progress:
-  total_phases: 7
+  total_phases: 8
   completed_phases: 7
   total_plans: 55
   completed_plans: 55
-  percent: 100
+  percent: 88
 ---
 
 # Project State
@@ -25,9 +25,11 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-23)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 68 — Stall primitive and progress sources
+**Current focus:** Phase 73.1 — A stop bounds every slot wait
 
 ## Current Position
+
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
@@ -428,6 +430,7 @@ None.
 - v2.6 roadmap: 8 phases (44-51) is above the standard band of 4-6. The owner order is serial and fixed, and each step is a different kind of work: engine fixes, test clock, new test suite, GC and index, remote layout, release. The remote layout (8 requirements) is two phases, split at the OBJ-08 decision gate (the owner allowed one or two). If fewer phases are wanted, the folds are 45+46 (virtual time and the in-process suite), 48+49 (remote layout) and 50+51 (release); the fold of 50+51 puts the owner inputs of REL-06 on the whole release. DOCF-01 (#398) sits in Phase 50, before the release and next to the README and man page that the archives carry.
 - v2.8 roadmap: 6 phases (57-62), the top of the standard band of 4-6. The owner order is fixed: #709, then #160 and #164, then #92, then #110. #160 and #164 are two phases because GUIDE-04 documents `slicefs report` (RPT-01) and the check of `commands.md` needs the command to exist; the possible fold is 58+59 (8 requirements). #92 is split in two as the owner allowed: Phase 60 (sessions, gate, log, lock) ends with a guard (no GC while more than one root is mounted) so that it is a safe stop, and Phase 61 holds the GC cut, crash replay, unmount and signals, and `root list`. #110 is a phase of 2 requirements because it touches only a benchmark and a design doc; it is independent and can run in parallel with any phase. Research is likely needed for Phases 57, 60 and 61.
 - v2.10 roadmap: 7 phases (67-73), above the standard band of 4-6. The research build order is kept: evidence (67), `Stall` primitive (68), patient waiters (69), engine slot wait #734 (70), release, replay and commit #422 (71), step fallback #655 (72), close #170 and docs (73). Each requirement category (EVID, STALL, WAIT, ENG, REL, STEP, DOC) is one phase, so each phase has one kind of change and its own virtual-time tests. Possible fold: 68+69 (the primitive has no user-visible effect until the waiters use it; the fold gives 6 phases and 7 requirements in one phase). Phase 72 depends on 67 and 69 only and can run in parallel with 70 and 71. STEP-02 is in 72 because the fallback counter has nothing to count before the fallback exists. STALL-01 ("the only time rule") is built in 68 and checked as a whole in 73. The fix for a ZERO manifest digest, if EVID-04 proves it, has no requirement ID; it is a conditional item of 71. COND-01 (`CreditGate`) is a conditional item of 73 and is not counted in the 23. Research flags: Phase 67 (the S7 run and the split of `finish_inner`; the cause of the 45.6 s commit is unknown), Phase 70 (check `storage/shared.rs` and `storage-s3/shared.rs` for a hidden wait that the stall rule would hide; progress is a whole pack), Phase 71 (release retry shape, park or loop; whole-commit retry after a made cut needs proof in the crash suite), Phase 72 (spike first: a locked step against a single-publisher token; if the locked step blocks a reader of the same file or a queued commit beyond the stall limit, use the token plus a flush exclusion), Phase 73 (a design review of `CreditGate` only if it is built). Phases 68 and 69 need no research.
+- Phase 73.1 inserted after Phase 73: A stop bounds every slot wait (owner decision 2027-01-01, supersedes Phase 70 D-04; STALL-04) (URGENT)
 
 ## Deferred Items
 
