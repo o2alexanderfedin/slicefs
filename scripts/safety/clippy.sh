@@ -1,9 +1,9 @@
 #!/bin/bash
 # The clippy gate (Phase 21.2, TSAFE-01): the command of job `clippy` in
-# .github/workflows/safety.yml (rows linux and macos), and the same run for a
-# developer. Three checks:
+# .github/workflows/safety.yml and ci.yml (rows linux and macos), and the same
+# run for a developer. Three checks:
 #   1. clippy on the pinned stable toolchain, every workspace crate and every
-#      target, with warnings as errors (vendor/fuser is outside the workspace,
+#      target, without and with feature `extended-tests`, with warnings as errors (vendor/fuser is outside the workspace,
 #      so its findings stay warnings);
 #   2. every lint allow/expect attribute in crates/ and benchmarks/ has a
 #      `reason = "..."` on the same line;
@@ -20,6 +20,10 @@ rustup component add --toolchain "$RUST_STABLE" clippy </dev/null
 cd "$REPO"
 
 cargo +"$RUST_STABLE" clippy --locked --workspace --all-targets -- -D warnings \
+  -D clippy::allow_attributes_without_reason </dev/null
+# The same with the long tests of feature `extended-tests`, which the run
+# above does not compile (CI job `Extended` runs them, but does not lint them).
+cargo +"$RUST_STABLE" clippy --locked --workspace --all-targets --features extended-tests -- -D warnings \
   -D clippy::allow_attributes_without_reason </dev/null
 
 # A lint allow without a written reason (D-09). grep exits 1 when it finds
