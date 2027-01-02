@@ -10,7 +10,8 @@
 //! advance of the clock (STALL-04).
 //!
 //! [`HandBack`] is the third part: the time after which a put that waits for
-//! a free upload slot gives the busy result to a caller that has a park. It
+//! a free upload slot gives the busy result to a caller that tries again by
+//! itself: a park, or the final commit retry of an unmount after a stop. It
 //! is a scope of the calling thread: it holds no lock and reads no clock.
 
 use std::cell::Cell;
@@ -247,18 +248,32 @@ thread_local! {
     static STOP_ENDS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A thread scope in which the wait of a put for a free upload slot ends at
-/// its next turn when the stop flag of the store is set: the put gives
-/// [`crate::Error::Stopped`]. Outside such a scope the slot wait does not
-/// read the stop flag (D-04 of Phase 70): it waits for uploads that end by
-/// themselves.
+/// A thread scope in which a wait for a free upload slot ends at its next
+/// turn when the stop flag of the store is set: the call gives
+/// [`crate::Error::Stopped`]. Both waits read it: the wait of a put
+/// (`Writer::slot_turn`) and the upload waits of [`crate::Writer::flush`]
+/// (`Writer::flush_turn`). Outside such a scope a slot wait does not read
+/// the stop flag (D-04 of Phase 70, kept by D-02 of Phase 73.1): it waits
+/// for uploads that end by themselves.
 ///
-/// For a step that holds a lock that other requests wait for: the locked
-/// fallback step of a write in `slicefs` (#655) holds the lock of its file
-/// across its store I/O. After a stop, the step ends at once and gives its
-/// lock back, so the other requests of the file do not wait for the whole
-/// stall limit. The stop exit counts no `slot_wait` and marks no give-up, so
-/// the later waits of the unmount keep their whole stall limit.
+/// The users in `slicefs`:
+///
+/// - the locked fallback step of a write (#655), which holds the lock of its
+///   file across its store I/O;
+/// - the request jobs and the parked attempts of a mount;
+/// - the flusher thread;
+/// - the commit timer thread;
+/// - the `root commit` request;
+/// - the recovery of a joined root (the replay of its write log and the
+///   commit after it).
+///
+/// After a stop, each of them ends at once, gives back its lock and keeps
+/// its data for the final commit. A stopped recovery fails as a failed
+/// recovery does: its data stays in the write log for the next mount. The final commit thread of an unmount
+/// never enters this scope. The stop exit counts no `slot_wait` and marks no
+/// give-up, so the later waits of the unmount keep their own limit: the
+/// stall limit, or on the final commit thread the hand-back of the unmount
+/// bound (see [`HandBack`]).
 ///
 /// The scope is RAII: its drop gives back the value before it, also at a
 /// panic. Scopes nest. A scope stays on its thread.
@@ -325,12 +340,16 @@ impl Drop for OwnStall {
     }
 }
 
-/// The hand-back of a put that waits for a free upload slot: after this
-/// time, counted from the first wait turn of the put, the put gives the busy
-/// result, and the caller parks the request.
+/// The hand-back of a wait for a free upload slot: after this time, counted
+/// from the first wait turn of the call, the call gives the busy result, and
+/// the caller tries again by itself.
 ///
-/// - Only a caller that has a park sets it: a write, a flush or an fsync of
-///   a mount, through `retry_or_park` of `slicefs`.
+/// - A caller that tries again by itself sets it: a park (a write, a flush
+///   or an fsync of a mount, through `retry_or_park` of `slicefs`, with the
+///   hand-back `SLOT_YIELD`), or the final commit retry of an unmount (after
+///   a stop, the bound min(stall limit, `mount.unmount_limit`)).
+/// - A put reads it at each wait turn. [`crate::Writer::flush`] reads it
+///   only when the stop flag of the store is set.
 /// - A thread with no scope has no hand-back. It waits by the rule of the
 ///   engine.
 /// - The value comes from the caller (DI). It is not a setting of the store.

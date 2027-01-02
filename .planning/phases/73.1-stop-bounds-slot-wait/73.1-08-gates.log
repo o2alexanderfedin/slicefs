@@ -1,0 +1,587 @@
+# ===== run 1 (candidate head b27f3e64; one FAIL: docs-check summary, commands.md had no af:plain row; fixed in 176764c7, so all gates ran again) =====
+# HEAD b27f3e64ef254fc86eafa8d1a4ba13ca794551ce
+# TREE the worktree of gsd/phase-73.1-stop-bounds-slot-wait
+# date 2027-01-02T08:50:46Z
+# git status --short: []
+# host load averages: 141.86 123.67 149.83
+$ timeout 3000 cargo +1.101.0 check --workspace --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 56.79s
+exit=0 secs=57
+PASS timeout 3000 cargo +1.101.0 check --workspace --all-targets
+$ timeout 3000 scripts/safety/clippy.sh
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 52.15s
+CLIPPY os=Darwin toolchain=1.101.0 result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit=0 secs=61
+PASS timeout 3000 scripts/safety/clippy.sh
+$ timeout 590 scripts/time-inventory.sh --self-test
+ok    A: a real sleep in a prod fn is unclassified
+ok    B: a condvar wait with .slice( on its line is clock
+ok    B2: a wait whose time comes from an earlier line is unclassified
+ok    H: a wall-clock read in a fn with no wall rule is unclassified
+ok    H: a wall-clock read in a fn with a wall rule is wall
+ok    C: a sleep in a cfg(test) fn before the test module is a test hit
+ok    C2: a sleep after a cfg(test) impl block is prod
+ok    E: an event poll in a loop is test-event-poll
+ok    E2: an event poll with no loop is test-unmarked
+ok    E3: an event poll whose loop line is far above is test-event-poll
+ok    E4: a sleep after a closed loop is test-unmarked
+ok    E5: the for of an impl line is no loop
+ok    E6: a sleep in a fixed-count for with no exit is test-unmarked
+ok    E7: a sleep in a loop whose only break is unconditional is test-unmarked
+ok    E8: a for with a conditional break is test-event-poll
+ok    W1: a while on the time only is test-unmarked
+ok    W2: a break that ends an inner loop is no exit
+ok    W3: a ? is no exit
+ok    W4: a return in a closure is no exit
+ok    W5: a poll with no time limit is test-unmarked
+ok    W6: a break under a time guard only is test-unmarked
+ok    E9: a while on the time with a return on the state is test-event-poll
+ok    E10: a match arm that returns on the state is test-event-poll
+ok    I1: a while header of more lines is test-event-poll
+ok    I2: a poll on one line is test-event-poll
+ok    U1: a poll with no time limit in a fn of UNBOUNDED is test-event-poll
+ok    U2: a loop with no state exit in a fn of UNBOUNDED is test-unmarked
+ok    R1: a recv_timeout that must time out is test-unmarked
+ok    R1: the gate names the file and line of the wait
+ok    R2: a recv_timeout compared with Timeout is test-unmarked
+ok    R3: a recv_deadline that must time out is test-unmarked
+ok    R4: a recv wait that fails the test at its limit is test-event-wait
+ok    R5: a recv wait whose later check fails at the limit is test-event-wait
+ok    R6: a match whose Err arm panics is test-event-wait
+ok    R7: a match whose Err arm goes on is test-unmarked
+ok    R8: a parked hook is test-watchdog with the mark and test-unmarked with none
+ok    R9: a recv wait as the pause of an event poll is test-event-poll
+ok    C1: a condvar wait_timeout and a park_timeout with no loop are test-unmarked
+ok    C2: a condvar wait or a park in an event poll is test-event-poll
+ok    C3: a wait_timeout_while has a state predicate: test-event-wait
+exit=0 secs=33
+PASS timeout 590 scripts/time-inventory.sh --self-test
+$ timeout 590 scripts/time-inventory.sh --gate
+total	prod=55	test=276	out-of-scope=88	bench=25	clock=15	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=55	event-wait=151	watchdog=60	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit=0 secs=11
+PASS timeout 590 scripts/time-inventory.sh --gate
+$ timeout 590 bash scripts/storage-inventory.sh --self-test
+ok    a classed prod hit passes both modes
+ok    an unclassified prod hit fails both modes
+ok    a store-path hit passes the default mode and fails the gate
+ok    a hit in a cfg(test) mod is test and passes both modes
+ok    the fn of a line ends with the fn (a struct after a fn is not in it)
+ok    a new fn in a file with rules is unclassified
+exit=0 secs=3
+PASS timeout 590 bash scripts/storage-inventory.sh --self-test
+$ timeout 590 bash scripts/storage-inventory.sh --gate
+total	prod=413	test=2312	bench=68	local-backend=109	host-local=196	not-storage=108	store-path=0	unclassified=0	switches=18	sites=253
+exit=0 secs=21
+PASS timeout 590 bash scripts/storage-inventory.sh --gate
+$ timeout 590 scripts/fault-ledger.sh --strict
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+exit=0 secs=1
+PASS timeout 590 scripts/fault-ledger.sh --strict
+$ timeout 590 bash scripts/no-ignored-tests.sh
+
+exit=0 secs=0
+PASS timeout 590 bash scripts/no-ignored-tests.sh
+$ timeout 3000 cargo +1.101.0 build -q -p slicefs-cli
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+exit=0 secs=13
+PASS timeout 3000 cargo +1.101.0 build -q -p slicefs-cli
+$ timeout 590 python3 -I scripts/docs-check.py commands target/debug/slicefs
+commands: ok
+exit=0 secs=4
+PASS timeout 590 python3 -I scripts/docs-check.py commands target/debug/slicefs
+$ timeout 590 python3 -I scripts/docs-check.py selftest
+SELFTEST ok
+exit=0 secs=2
+PASS timeout 590 python3 -I scripts/docs-check.py selftest
+$ timeout 590 python3 -I scripts/docs-check.py pages docs/user/*.md README.md
+pages: ok
+exit=0 secs=4
+PASS timeout 590 python3 -I scripts/docs-check.py pages docs/user/*.md README.md
+$ timeout 590 python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/releases/whats-new.md
+pages: ok
+exit=0 secs=1
+PASS timeout 590 python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/releases/whats-new.md
+$ timeout 590 python3 -I scripts/docs-check.py index
+index: ok
+exit=0 secs=1
+PASS timeout 590 python3 -I scripts/docs-check.py index
+$ timeout 590 python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+facts: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+$ timeout 590 python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+facts: ok
+exit=0 secs=1
+PASS timeout 590 python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+$ timeout 590 python3 -I scripts/docs-check.py inbound docs/user/limits.md docs/user/config.md
+inbound: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py inbound docs/user/limits.md docs/user/config.md
+$ timeout 590 python3 -I scripts/docs-check.py summary .planning/phases/73.1-stop-bounds-slot-wait/73.1-06-SUMMARY.md 108677dc HEAD
+summary: FAILED (1)
+exit=1 secs=1
+FAIL timeout 590 python3 -I scripts/docs-check.py summary .planning/phases/73.1-stop-bounds-slot-wait/73.1-06-SUMMARY.md 108677dc HEAD
+$ timeout 590 bash scripts/release/make-notes.sh --self-test
+SELFTEST make-notes.sh ok cases=108
+exit=0 secs=5
+PASS timeout 590 bash scripts/release/make-notes.sh --self-test
+$ timeout 3000 cargo +1.101.0 test -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --no-run
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 04s
+exit=0 secs=125
+PASS timeout 3000 cargo +1.101.0 test -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --no-run
+$ timeout 590 cargo +1.101.0 test -p storage-engine --test upload_slots
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.37s
+test eng02_a_panicked_upload_moves_the_event_count ... ok
+test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+exit=0 secs=3
+PASS timeout 590 cargo +1.101.0 test -p storage-engine --test upload_slots
+$ timeout 590 cargo +1.101.0 test -p storage-engine --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 35.99s
+test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
+exit=0 secs=39
+PASS timeout 590 cargo +1.101.0 test -p storage-engine --lib
+$ timeout 590 cargo +1.101.0 test -p chunk-store --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.50s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.05s
+exit=0 secs=19
+PASS timeout 590 cargo +1.101.0 test -p chunk-store --lib
+$ timeout 590 cargo +1.101.0 test -p slicefs --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.87s
+ok
+ok
+ok
+ok
+test result: ok. 1023 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 203.52s
+exit=0 secs=211
+PASS timeout 590 cargo +1.101.0 test -p slicefs --lib
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.36s
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.75s
+exit=0 secs=15
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --lib
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test store_busy_tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.58s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+exit=0 secs=12
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test store_busy_tests
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test patient_waits
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.88s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+exit=0 secs=6
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test patient_waits
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test flusher_tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.18s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.10s
+exit=0 secs=16
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test flusher_tests
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test busy_exit_codes
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.25s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s
+exit=0 secs=4
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test busy_exit_codes
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test lock_free_io
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.04s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.80s
+exit=0 secs=11
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test lock_free_io
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test stress_harness
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.51s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.28s
+exit=0 secs=15
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test stress_harness
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+\s*pub (fn|struct|enum|trait|type|const|static|mod|use) |^\+\s*pub [a-z_][a-z0-9_]*\s*:')" && echo 'no added pub item or pub field'
+no added pub item or pub field
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+\s*pub (fn|struct|enum|trait|type|const|static|mod|use) |^\+\s*pub [a-z_][a-z0-9_]*\s*:')" && echo 'no added pub item or pub field'
+$ timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs/src/config.rs && echo 'config.rs unchanged: no config key'
+config.rs unchanged: no config key
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs/src/config.rs && echo 'config.rs unchanged: no config key'
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+.*"SLICEFS_[A-Z_]+"')" && echo 'no added SLICEFS_ env name'
+no added SLICEFS_ env name
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+.*"SLICEFS_[A-Z_]+"')" && echo 'no added SLICEFS_ env name'
+$ timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs-cli/src/config_file.rs && echo 'config_file.rs unchanged: no key of the config file'
+config_file.rs unchanged: no key of the config file
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs-cli/src/config_file.rs && echo 'config_file.rs unchanged: no key of the config file'
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src | grep -E '^\+.*(#\[arg\(|long =)')" && echo 'no added #[arg( or long = line'
+no added #[arg( or long = line
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src | grep -E '^\+.*(#\[arg\(|long =)')" && echo 'no added #[arg( or long = line'
+$ git diff -U0 108677dc HEAD -- crates/slicefs-cli/src/cli.rs (review: help text only)
+@@ -74,3 +74,4 @@ Exit status:
+-       stall limit. Nothing is lost; run the command again later. A
+-       mount that exits 75 keeps its write log, and the next mount
+-       replays it";
++       stall limit. After a stop, the final commit of a mount uses
++       mount.unmount_limit when it is less. Nothing is lost; run the
++       command again later. A mount that exits 75 keeps its write
++       log, and the next mount replays it";
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src/cli.rs | grep -E '^[-+][^-+]' | grep -vE '^[-+] {7}[A-Za-z0-9]')" && echo 'cli.rs: only lines of the exit-status help string changed'
+cli.rs: only lines of the exit-status help string changed
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src/cli.rs | grep -E '^[-+][^-+]' | grep -vE '^[-+] {7}[A-Za-z0-9]')" && echo 'cli.rs: only lines of the exit-status help string changed'
+$ timeout 60 git diff --quiet 108677dc HEAD -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt && echo 'Cargo.lock, Cargo.toml files and the coverage floor unchanged'
+Cargo.lock, Cargo.toml files and the coverage floor unchanged
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt && echo 'Cargo.lock, Cargo.toml files and the coverage floor unchanged'
+$ timeout 60 test "$(git diff --name-only 108677dc HEAD -- crates/storage-engine/src | xargs -n1 basename | sort | tr '\n' ' ')" = 'busy.rs error.rs stall.rs writer.rs ' && git diff --name-only 108677dc HEAD -- crates/storage-engine/src
+crates/storage-engine/src/busy.rs
+crates/storage-engine/src/error.rs
+crates/storage-engine/src/stall.rs
+crates/storage-engine/src/writer.rs
+exit=0 secs=0
+PASS timeout 60 test "$(git diff --name-only 108677dc HEAD -- crates/storage-engine/src | xargs -n1 basename | sort | tr '\n' ' ')" = 'busy.rs error.rs stall.rs writer.rs ' && git diff --name-only 108677dc HEAD -- crates/storage-engine/src
+$ timeout 60 a=$(grep -E 'const STALL_LIMIT_DEFAULT: ' crates/slicefs/src/config.rs); b=$(git show 108677dc:crates/slicefs/src/config.rs | grep -E 'const STALL_LIMIT_DEFAULT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+base: pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+exit=0 secs=1
+PASS timeout 60 a=$(grep -E 'const STALL_LIMIT_DEFAULT: ' crates/slicefs/src/config.rs); b=$(git show 108677dc:crates/slicefs/src/config.rs | grep -E 'const STALL_LIMIT_DEFAULT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const UNMOUNT_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const UNMOUNT_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
+base: pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const UNMOUNT_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const UNMOUNT_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const FORCE_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const FORCE_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub(crate) const FORCE_LIMIT: Duration = Duration::from_secs(2);
+base: pub(crate) const FORCE_LIMIT: Duration = Duration::from_secs(2);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const FORCE_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const FORCE_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const SLOT_YIELD: ' crates/slicefs/src/retry.rs); b=$(git show 108677dc:crates/slicefs/src/retry.rs | grep -E 'const SLOT_YIELD: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+base: pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const SLOT_YIELD: ' crates/slicefs/src/retry.rs); b=$(git show 108677dc:crates/slicefs/src/retry.rs | grep -E 'const SLOT_YIELD: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const SLOT_WAKE: ' crates/storage-engine/src/writer.rs); b=$(git show 108677dc:crates/storage-engine/src/writer.rs | grep -E 'const SLOT_WAKE: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
+base: pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const SLOT_WAKE: ' crates/storage-engine/src/writer.rs); b=$(git show 108677dc:crates/storage-engine/src/writer.rs | grep -E 'const SLOT_WAKE: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 n=$(grep -rn 'fn stop731_' crates | wc -l | tr -d ' '); echo "fn stop731_: $n"; test $n -ge 25
+fn stop731_: 47
+exit=0 secs=1
+PASS timeout 60 n=$(grep -rn 'fn stop731_' crates | wc -l | tr -d ' '); echo "fn stop731_: $n"; test $n -ge 25
+$ timeout 60 grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-07-mutations.log && grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-08-mutations.log
+# tally: 27 mutants, 27 red, 0 survived
+# tally: 29 first-order mutants M72-M100, 29 red, 0 survived
+exit=0 secs=0
+PASS timeout 60 grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-07-mutations.log && grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-08-mutations.log
+$ timeout 60 ls .planning/phases/73.1-stop-bounds-slot-wait/73.1-01-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-02-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-03-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-04-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-05-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-01-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-02-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-03-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-04-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-05-tdd-red.log
+exit=0 secs=0
+PASS timeout 60 ls .planning/phases/73.1-stop-bounds-slot-wait/73.1-01-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-02-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-03-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-04-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-05-tdd-red.log
+$ timeout 60 git diff --quiet 108677dc HEAD -- .planning/phases/73-close-170-and-docs/73-WAITS.md && echo '73-WAITS.md unchanged'
+73-WAITS.md unchanged
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- .planning/phases/73-close-170-and-docs/73-WAITS.md && echo '73-WAITS.md unchanged'
+$ timeout 60 test -z "$(git diff --name-only 108677dc HEAD | xargs grep -l "$HOME" 2>/dev/null)" && echo 'no home path in the changed files'
+no home path in the changed files
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff --name-only 108677dc HEAD | xargs grep -l "$HOME" 2>/dev/null)" && echo 'no home path in the changed files'
+# git status --short at end: []
+# HEAD at end b27f3e64ef254fc86eafa8d1a4ba13ca794551ce
+# end 2027-01-02T09:02:25Z PASS=48 FAIL=1
+
+# ===== run 2 (final head) =====
+# HEAD 176764c707d1ccffe2d2ec30001e694c49643037
+# TREE the worktree of gsd/phase-73.1-stop-bounds-slot-wait
+# date 2027-01-02T09:03:26Z
+# git status --short: []
+# host load averages: 63.73 105.40 129.32
+$ timeout 3000 cargo +1.101.0 check --workspace --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.84s
+exit=0 secs=9
+PASS timeout 3000 cargo +1.101.0 check --workspace --all-targets
+$ timeout 3000 scripts/safety/clippy.sh
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.03s
+CLIPPY os=Darwin toolchain=1.101.0 result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit=0 secs=18
+PASS timeout 3000 scripts/safety/clippy.sh
+$ timeout 590 scripts/time-inventory.sh --self-test
+ok    A: a real sleep in a prod fn is unclassified
+ok    B: a condvar wait with .slice( on its line is clock
+ok    B2: a wait whose time comes from an earlier line is unclassified
+ok    H: a wall-clock read in a fn with no wall rule is unclassified
+ok    H: a wall-clock read in a fn with a wall rule is wall
+ok    C: a sleep in a cfg(test) fn before the test module is a test hit
+ok    C2: a sleep after a cfg(test) impl block is prod
+ok    E: an event poll in a loop is test-event-poll
+ok    E2: an event poll with no loop is test-unmarked
+ok    E3: an event poll whose loop line is far above is test-event-poll
+ok    E4: a sleep after a closed loop is test-unmarked
+ok    E5: the for of an impl line is no loop
+ok    E6: a sleep in a fixed-count for with no exit is test-unmarked
+ok    E7: a sleep in a loop whose only break is unconditional is test-unmarked
+ok    E8: a for with a conditional break is test-event-poll
+ok    W1: a while on the time only is test-unmarked
+ok    W2: a break that ends an inner loop is no exit
+ok    W3: a ? is no exit
+ok    W4: a return in a closure is no exit
+ok    W5: a poll with no time limit is test-unmarked
+ok    W6: a break under a time guard only is test-unmarked
+ok    E9: a while on the time with a return on the state is test-event-poll
+ok    E10: a match arm that returns on the state is test-event-poll
+ok    I1: a while header of more lines is test-event-poll
+ok    I2: a poll on one line is test-event-poll
+ok    U1: a poll with no time limit in a fn of UNBOUNDED is test-event-poll
+ok    U2: a loop with no state exit in a fn of UNBOUNDED is test-unmarked
+ok    R1: a recv_timeout that must time out is test-unmarked
+ok    R1: the gate names the file and line of the wait
+ok    R2: a recv_timeout compared with Timeout is test-unmarked
+ok    R3: a recv_deadline that must time out is test-unmarked
+ok    R4: a recv wait that fails the test at its limit is test-event-wait
+ok    R5: a recv wait whose later check fails at the limit is test-event-wait
+ok    R6: a match whose Err arm panics is test-event-wait
+ok    R7: a match whose Err arm goes on is test-unmarked
+ok    R8: a parked hook is test-watchdog with the mark and test-unmarked with none
+ok    R9: a recv wait as the pause of an event poll is test-event-poll
+ok    C1: a condvar wait_timeout and a park_timeout with no loop are test-unmarked
+ok    C2: a condvar wait or a park in an event poll is test-event-poll
+ok    C3: a wait_timeout_while has a state predicate: test-event-wait
+exit=0 secs=33
+PASS timeout 590 scripts/time-inventory.sh --self-test
+$ timeout 590 scripts/time-inventory.sh --gate
+total	prod=55	test=276	out-of-scope=88	bench=25	clock=15	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=55	event-wait=151	watchdog=60	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit=0 secs=10
+PASS timeout 590 scripts/time-inventory.sh --gate
+$ timeout 590 bash scripts/storage-inventory.sh --self-test
+ok    a classed prod hit passes both modes
+ok    an unclassified prod hit fails both modes
+ok    a store-path hit passes the default mode and fails the gate
+ok    a hit in a cfg(test) mod is test and passes both modes
+ok    the fn of a line ends with the fn (a struct after a fn is not in it)
+ok    a new fn in a file with rules is unclassified
+exit=0 secs=3
+PASS timeout 590 bash scripts/storage-inventory.sh --self-test
+$ timeout 590 bash scripts/storage-inventory.sh --gate
+total	prod=413	test=2312	bench=68	local-backend=109	host-local=196	not-storage=108	store-path=0	unclassified=0	switches=18	sites=253
+exit=0 secs=20
+PASS timeout 590 bash scripts/storage-inventory.sh --gate
+$ timeout 590 scripts/fault-ledger.sh --strict
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+exit=0 secs=0
+PASS timeout 590 scripts/fault-ledger.sh --strict
+$ timeout 590 bash scripts/no-ignored-tests.sh
+
+exit=0 secs=1
+PASS timeout 590 bash scripts/no-ignored-tests.sh
+$ timeout 3000 cargo +1.101.0 build -q -p slicefs-cli
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+exit=0 secs=8
+PASS timeout 3000 cargo +1.101.0 build -q -p slicefs-cli
+$ timeout 590 python3 -I scripts/docs-check.py commands target/debug/slicefs
+commands: ok
+exit=0 secs=4
+PASS timeout 590 python3 -I scripts/docs-check.py commands target/debug/slicefs
+$ timeout 590 python3 -I scripts/docs-check.py selftest
+SELFTEST ok
+exit=0 secs=2
+PASS timeout 590 python3 -I scripts/docs-check.py selftest
+$ timeout 590 python3 -I scripts/docs-check.py pages docs/user/*.md README.md
+pages: ok
+exit=0 secs=4
+PASS timeout 590 python3 -I scripts/docs-check.py pages docs/user/*.md README.md
+$ timeout 590 python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/releases/whats-new.md
+pages: ok
+exit=0 secs=1
+PASS timeout 590 python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/releases/whats-new.md
+$ timeout 590 python3 -I scripts/docs-check.py index
+index: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py index
+$ timeout 590 python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+facts: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+$ timeout 590 python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+facts: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+$ timeout 590 python3 -I scripts/docs-check.py inbound docs/user/limits.md docs/user/config.md
+inbound: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py inbound docs/user/limits.md docs/user/config.md
+$ timeout 590 python3 -I scripts/docs-check.py summary .planning/phases/73.1-stop-bounds-slot-wait/73.1-06-SUMMARY.md 108677dc HEAD
+summary: ok
+exit=0 secs=0
+PASS timeout 590 python3 -I scripts/docs-check.py summary .planning/phases/73.1-stop-bounds-slot-wait/73.1-06-SUMMARY.md 108677dc HEAD
+$ timeout 590 bash scripts/release/make-notes.sh --self-test
+SELFTEST make-notes.sh ok cases=108
+exit=0 secs=5
+PASS timeout 590 bash scripts/release/make-notes.sh --self-test
+$ timeout 3000 cargo +1.101.0 test -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --no-run
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.17s
+exit=0 secs=25
+PASS timeout 3000 cargo +1.101.0 test -p storage-engine -p chunk-store -p slicefs -p slicefs-cli --no-run
+$ timeout 590 cargo +1.101.0 test -p storage-engine --test upload_slots
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+test eng02_a_panicked_upload_moves_the_event_count ... ok
+test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+exit=0 secs=0
+PASS timeout 590 cargo +1.101.0 test -p storage-engine --test upload_slots
+$ timeout 590 cargo +1.101.0 test -p storage-engine --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+test result: ok. 171 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.26s
+exit=0 secs=3
+PASS timeout 590 cargo +1.101.0 test -p storage-engine --lib
+$ timeout 590 cargo +1.101.0 test -p chunk-store --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.77s
+exit=0 secs=17
+PASS timeout 590 cargo +1.101.0 test -p chunk-store --lib
+$ timeout 590 cargo +1.101.0 test -p slicefs --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.23s
+ok
+ok
+ok
+ok
+ok
+test result: ok. 1023 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 204.08s
+exit=0 secs=205
+PASS timeout 590 cargo +1.101.0 test -p slicefs --lib
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --lib
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.13s
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.78s
+exit=0 secs=11
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --lib
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test store_busy_tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.18s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+exit=0 secs=12
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test store_busy_tests
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test patient_waits
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.98s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.04s
+exit=0 secs=7
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test patient_waits
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test flusher_tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.00s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.86s
+exit=0 secs=16
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test flusher_tests
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test busy_exit_codes
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.45s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.58s
+exit=0 secs=5
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test busy_exit_codes
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test lock_free_io
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.78s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.05s
+exit=0 secs=9
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test lock_free_io
+$ timeout 590 cargo +1.101.0 test -p slicefs-cli --test stress_harness
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.18s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.56s
+exit=0 secs=13
+PASS timeout 590 cargo +1.101.0 test -p slicefs-cli --test stress_harness
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+\s*pub (fn|struct|enum|trait|type|const|static|mod|use) |^\+\s*pub [a-z_][a-z0-9_]*\s*:')" && echo 'no added pub item or pub field'
+no added pub item or pub field
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+\s*pub (fn|struct|enum|trait|type|const|static|mod|use) |^\+\s*pub [a-z_][a-z0-9_]*\s*:')" && echo 'no added pub item or pub field'
+$ timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs/src/config.rs && echo 'config.rs unchanged: no config key'
+config.rs unchanged: no config key
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs/src/config.rs && echo 'config.rs unchanged: no config key'
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+.*"SLICEFS_[A-Z_]+"')" && echo 'no added SLICEFS_ env name'
+no added SLICEFS_ env name
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates | grep -E '^\+.*"SLICEFS_[A-Z_]+"')" && echo 'no added SLICEFS_ env name'
+$ timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs-cli/src/config_file.rs && echo 'config_file.rs unchanged: no key of the config file'
+config_file.rs unchanged: no key of the config file
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- crates/slicefs-cli/src/config_file.rs && echo 'config_file.rs unchanged: no key of the config file'
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src | grep -E '^\+.*(#\[arg\(|long =)')" && echo 'no added #[arg( or long = line'
+no added #[arg( or long = line
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src | grep -E '^\+.*(#\[arg\(|long =)')" && echo 'no added #[arg( or long = line'
+$ git diff -U0 108677dc HEAD -- crates/slicefs-cli/src/cli.rs (review: help text only)
+@@ -74,3 +74,4 @@ Exit status:
+-       stall limit. Nothing is lost; run the command again later. A
+-       mount that exits 75 keeps its write log, and the next mount
+-       replays it";
++       stall limit. After a stop, the final commit of a mount uses
++       mount.unmount_limit if that limit is shorter. Nothing is lost;
++       run the command again later. A mount that exits 75 keeps its
++       write log, and the next mount replays it";
+$ timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src/cli.rs | grep -E '^[-+][^-+]' | grep -vE '^[-+] {7}[A-Za-z0-9]')" && echo 'cli.rs: only lines of the exit-status help string changed'
+cli.rs: only lines of the exit-status help string changed
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff -U0 108677dc HEAD -- crates/slicefs-cli/src/cli.rs | grep -E '^[-+][^-+]' | grep -vE '^[-+] {7}[A-Za-z0-9]')" && echo 'cli.rs: only lines of the exit-status help string changed'
+$ timeout 60 git diff --quiet 108677dc HEAD -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt && echo 'Cargo.lock, Cargo.toml files and the coverage floor unchanged'
+Cargo.lock, Cargo.toml files and the coverage floor unchanged
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- Cargo.lock crates/*/Cargo.toml scripts/safety/coverage-floor.txt && echo 'Cargo.lock, Cargo.toml files and the coverage floor unchanged'
+$ timeout 60 test "$(git diff --name-only 108677dc HEAD -- crates/storage-engine/src | xargs -n1 basename | sort | tr '\n' ' ')" = 'busy.rs error.rs stall.rs writer.rs ' && git diff --name-only 108677dc HEAD -- crates/storage-engine/src
+crates/storage-engine/src/busy.rs
+crates/storage-engine/src/error.rs
+crates/storage-engine/src/stall.rs
+crates/storage-engine/src/writer.rs
+exit=0 secs=0
+PASS timeout 60 test "$(git diff --name-only 108677dc HEAD -- crates/storage-engine/src | xargs -n1 basename | sort | tr '\n' ' ')" = 'busy.rs error.rs stall.rs writer.rs ' && git diff --name-only 108677dc HEAD -- crates/storage-engine/src
+$ timeout 60 a=$(grep -E 'const STALL_LIMIT_DEFAULT: ' crates/slicefs/src/config.rs); b=$(git show 108677dc:crates/slicefs/src/config.rs | grep -E 'const STALL_LIMIT_DEFAULT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+base: pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const STALL_LIMIT_DEFAULT: ' crates/slicefs/src/config.rs); b=$(git show 108677dc:crates/slicefs/src/config.rs | grep -E 'const STALL_LIMIT_DEFAULT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const UNMOUNT_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const UNMOUNT_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
+base: pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
+exit=0 secs=1
+PASS timeout 60 a=$(grep -E 'const UNMOUNT_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const UNMOUNT_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const FORCE_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const FORCE_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub(crate) const FORCE_LIMIT: Duration = Duration::from_secs(2);
+base: pub(crate) const FORCE_LIMIT: Duration = Duration::from_secs(2);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const FORCE_LIMIT: ' crates/slicefs/src/store_host.rs); b=$(git show 108677dc:crates/slicefs/src/store_host.rs | grep -E 'const FORCE_LIMIT: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const SLOT_YIELD: ' crates/slicefs/src/retry.rs); b=$(git show 108677dc:crates/slicefs/src/retry.rs | grep -E 'const SLOT_YIELD: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+base: pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const SLOT_YIELD: ' crates/slicefs/src/retry.rs); b=$(git show 108677dc:crates/slicefs/src/retry.rs | grep -E 'const SLOT_YIELD: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 a=$(grep -E 'const SLOT_WAKE: ' crates/storage-engine/src/writer.rs); b=$(git show 108677dc:crates/storage-engine/src/writer.rs | grep -E 'const SLOT_WAKE: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+now: pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
+base: pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
+exit=0 secs=0
+PASS timeout 60 a=$(grep -E 'const SLOT_WAKE: ' crates/storage-engine/src/writer.rs); b=$(git show 108677dc:crates/storage-engine/src/writer.rs | grep -E 'const SLOT_WAKE: '); echo "now: $a"; echo "base: $b"; test -n "$a" && test "$a" = "$b"
+$ timeout 60 n=$(grep -rn 'fn stop731_' crates | wc -l | tr -d ' '); echo "fn stop731_: $n"; test $n -ge 25
+fn stop731_: 47
+exit=0 secs=0
+PASS timeout 60 n=$(grep -rn 'fn stop731_' crates | wc -l | tr -d ' '); echo "fn stop731_: $n"; test $n -ge 25
+$ timeout 60 grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-07-mutations.log && grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-08-mutations.log
+# tally: 27 mutants, 27 red, 0 survived
+# tally: 29 first-order mutants M72-M100, 29 red, 0 survived
+exit=0 secs=0
+PASS timeout 60 grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-07-mutations.log && grep -E '^# tally: .* 0 survived$' .planning/phases/73.1-stop-bounds-slot-wait/73.1-08-mutations.log
+$ timeout 60 ls .planning/phases/73.1-stop-bounds-slot-wait/73.1-01-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-02-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-03-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-04-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-05-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-01-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-02-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-03-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-04-tdd-red.log
+.planning/phases/73.1-stop-bounds-slot-wait/73.1-05-tdd-red.log
+exit=0 secs=0
+PASS timeout 60 ls .planning/phases/73.1-stop-bounds-slot-wait/73.1-01-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-02-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-03-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-04-tdd-red.log .planning/phases/73.1-stop-bounds-slot-wait/73.1-05-tdd-red.log
+$ timeout 60 git diff --quiet 108677dc HEAD -- .planning/phases/73-close-170-and-docs/73-WAITS.md && echo '73-WAITS.md unchanged'
+73-WAITS.md unchanged
+exit=0 secs=0
+PASS timeout 60 git diff --quiet 108677dc HEAD -- .planning/phases/73-close-170-and-docs/73-WAITS.md && echo '73-WAITS.md unchanged'
+$ timeout 60 test -z "$(git diff --name-only 108677dc HEAD | xargs grep -l "$HOME" 2>/dev/null)" && echo 'no home path in the changed files'
+no home path in the changed files
+exit=0 secs=0
+PASS timeout 60 test -z "$(git diff --name-only 108677dc HEAD | xargs grep -l "$HOME" 2>/dev/null)" && echo 'no home path in the changed files'
+# git status --short at end: []
+# HEAD at end 176764c707d1ccffe2d2ec30001e694c49643037
+# end 2027-01-02T09:10:54Z PASS=49 FAIL=0
+# H 176764c707d1ccffe2d2ec30001e694c49643037

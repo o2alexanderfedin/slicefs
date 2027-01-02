@@ -633,9 +633,13 @@ pub(crate) fn signal_stop(
 
 /// The default of `mount.unmount_limit`: the time that a mount has at the
 /// first stop signal to unmount before its FUSE session is stopped (D-03 of
-/// Phase 64). The final commit comes after this limit and has no limit of
-/// its own: a stop fits in the 10 s stop grace of Docker only when the commit
-/// is fast, as on a directory store (an S3 store can need more, #760).
+/// Phase 64). The same key also bounds the upload waits of the final commit
+/// after the stop: the final commit ends when no upload ends for this time,
+/// if it is below the stall limit (D-01 of Phase 73.1). The whole stop is the
+/// unmount wait (this limit plus `FORCE_LIMIT`) and then the final commit
+/// wait, so it does not fit in one limit: a stop fits in the 10 s stop grace
+/// of Docker only when the commit is fast, as on a directory store (an S3
+/// store can need more, #760).
 pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
 
 /// How often the stop tries the unmount of a busy mount again within the
@@ -1597,6 +1601,38 @@ mod tests {
         assert!(a.fs.stop_flag().is_set() && b.fs.stop_flag().is_set() && c.fs.stop_flag().is_set(), "the signal sets the process flag of each root");
         assert!(stop_a.is_stopped() && stop_b.is_stopped() && stop_c.is_stopped(), "each session is stopped, also the busy one");
         end(c);
+        end(b);
+        end(a);
+    }
+
+    /// D-08 of Phase 73.1: two mounts of one store process. Each root opens
+    /// its own store with its own stop part and the shared process part. The
+    /// own stop of root `a` (its unmount) gives `a` the stop bound
+    /// (`mount.unmount_limit`) and leaves root `b` with none: the final limit
+    /// of `b` stays the stall limit, so its waits are not shortened. The
+    /// first signal (the process part) then gives both the bound.
+    #[test]
+    fn stop731_a_stop_of_one_mount_leaves_the_stop_bound_of_another_mount() {
+        const BOUND: Duration = Duration::from_secs(2);
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().expect("a host");
+        let b = joined(&app, &store, &host, "b");
+        for s in [&a, &b] {
+            s.fs.set_unmount_limit(BOUND);
+            assert!(BOUND < s.fs.stall_limit(), "the bound is below the stall limit of the rig");
+            assert_eq!(s.fs.stop_bound(), None, "no stop: no bound");
+        }
+        a.fs.stop_flag().stop_own();
+        assert_eq!(a.fs.stop_bound(), Some(BOUND), "the own stop of a gives a the unmount limit");
+        assert_eq!(b.fs.stop_bound(), None, "the own stop of a must not give b a stop bound");
+        assert_eq!(b.fs.final_limit(), b.fs.stall_limit(), "the final limit of b stays the stall limit after the stop of a");
+        assert!(!b.fs.stop_flag().is_set(), "the own stop of a must not set the stop flag of b");
+        b.fs.stop_flag().stop_process();
+        assert_eq!(a.fs.stop_bound(), Some(BOUND), "the first signal keeps the bound of a");
+        assert_eq!(b.fs.stop_bound(), Some(BOUND), "the first signal (the process part) gives b the bound");
+        assert_eq!(b.fs.final_limit(), BOUND);
         end(b);
         end(a);
     }

@@ -87,19 +87,44 @@ stop is the stop flag of the mount: the first `SIGTERM`, `SIGINT` or
 `SIGHUP`, or the unmount of this mount. A blocked wait reads the flag at
 least one time each second.
 
-The stop flag does not end the engine wait for a free upload slot. Thus
-the rule STALL-04 (each wait ends at a stop) does not apply to this wait.
-The reasons:
+After a stop, the engine wait for a free upload slot (`Writer::slot_turn`)
+and the upload waits of `Writer::flush` (`Writer::flush_turn`) follow
+three rules (Phase 73.1, in place of D-04 of Phase 70, where the stop flag
+did not end this wait):
 
-- The final commit after `destroy` runs with the stop flag set. A slot
-  wait that ended at the flag would fail that commit when the slots are
-  full.
-- The slot wait waits for uploads of its own writer, as `Writer::flush`
-  does. Each such upload ends by itself, with success or with an error.
-- On a mount, a write, a flush, an fsync or a release in the slot wait
-  hands back within 10 s (see [The retry park](#the-retry-park)). Then the park and
-  the request waits see the stop. The other callers wait until an upload
-  ends. With no store progress, they wait at most for `Tuning::slot_stall`.
+- The default of the engine does not change: a wait in no scope does not
+  read the stop flag. The slot wait waits for uploads of its own writer,
+  as `Writer::flush` does. Each such upload ends by itself, with success
+  or with an error. Thus a caller that is not in a scope waits too long,
+  but it never loses data.
+- A caller whose data the final commit covers enters the thread scope
+  `storage_engine::StopEnds`: the request jobs and the parked attempts of
+  a mount (a write, a flush, an fsync and a release), the flusher thread,
+  the commit timer thread, the `root commit` request, the locked fallback
+  step of a write, and the recovery of a joined root (the replay of its
+  write log and the commit after it). In this scope, a set stop flag ends
+  the wait at its next turn with `Error::Stopped`. The stop exit counts no
+  `slot_wait` and marks no give-up. A request then gets `EIO`, and its
+  data is not confirmed. The dirty data of earlier writes stays for the
+  final commit. A background step keeps its data dirty and counts no
+  error. A stopped recovery keeps the write log and the lease.
+  Before a stop, a write, a flush, an fsync or a release in the slot wait
+  hands back within 10 s (see [The retry park](#the-retry-park)).
+- The final commit after `destroy` runs with the stop flag set. Its thread
+  never enters `StopEnds`. The reason: a stopped call is not busy
+  (`Error::Stopped` becomes a plain I/O error), so the final try would
+  fail at once while uploads still end. The thread enters
+  `storage_engine::HandBack` with the bound `min(stall_limit, unmount_limit)`
+  (`SliceFsFilesystem::stop_bound`). After a stop, a put or a flush of this
+  thread that finds no free slot gives `Busy` at the bound after its first
+  wait turn, and the outer final retry decides. Before the stop,
+  `Writer::flush` reads no hand-back.
+
+The bound applies only after a stop, and only when `mount.unmount_limit`
+is below the stall limit. A program that embeds SliceFS and starts a mount
+with `mount::start` sets no unmount limit, so its final commit keeps the
+stall limit. `slicefs mount` and the joined mounts of a store process get
+the bound.
 
 The commit retry (Phase 71, REL-03). Three commits run on the busy retry
 `handlers::retry_busy_with`, on the thread of the caller: `root commit` on a mount
@@ -112,7 +137,9 @@ commit holds no gate between two tries. A dropped `PreparedCommit` gives
 its trees back to the next try. The retry goes on while the store makes
 progress. When no pack upload of the store ends for `Tuning::slot_stall`,
 the commit gives up with `MetaError::Busy`, and the error names the stall
-limit. The CLI then exits with code 75.
+limit. The CLI then exits with code 75. After a stop, the retry of the
+final commit uses the bound of the unmount (`SliceFsFilesystem::final_limit`)
+in place of `Tuning::slot_stall`, and its error names that limit.
 
 The cut of each try of `root commit` hands back at once when the upload
 slots are full (D-15: the hand-back is zero, `Some(Duration::ZERO)` in
@@ -137,16 +164,26 @@ This choice is reversible.
 
 The final commit at the unmount is one unit: the store of the open files,
 the final commit and the close. The unit does not stop at the stop flag or
-at the shut-down flag. It tries again while the store makes progress, and
-it gives up only after `Tuning::slot_stall` with no progress. A give-up
-keeps the write log and the lease of the branch.
+at the shut-down flag. It tries again while the store makes progress. It
+gives up when no pack upload ends for its bound. After a stop, the bound
+is `mount.unmount_limit` when that is below the stall limit. Else the
+bound is `Tuning::slot_stall` with no progress. A give-up keeps the write log and
+the lease of the branch. The signal path of a stop is two waits, not one
+limit: the unmount wait (`mount.unmount_limit` plus `FORCE_LIMIT`, 2 s),
+then the final commit wait. The key does not bound two waits. The close of
+the store waits for its upload threads, also for a backend call that never
+returns. One backend call has its own bound (`CALL_LIMIT`, 120 s on
+S3).
 
-The give-up state (plan 71-18). A wait for uploads gives up when the store makes no progress for the stall limit. Then the store records the activity count of that give-up (`Store::note_give_up`). The activity count (`Store::activity`) is the number of pack writes that returned plus the number of upload ends that the engine counted. A write is progress when it returns, before the engine counts the end of its upload under the slot lock (the gap of #851). Thus a wait that starts in this gap does not end busy, and a write that returns shortly before the stall limit keeps the wait. An engine wait (`Writer::slot_turn`, `Writer::flush_turn`) that starts with that same count ends busy at once, at its stall check. This check comes after three steps: the upload again of a failed pack, the check for a lost lease, and the check for a closing front. A busy retry (`handlers::retry_busy_with`) that starts with that count gives up after its first try. A busy retry that gives up at its stall limit also records the count, because its tries met a busy store. Thus a retry whose tries hand back also puts the store in this state. The first write that returns changes the count, and the state ends. A wait that started before the give-up keeps its own stall. The other waits of a request (the park, a step wait, a gate wait) do not record a give-up, because their stall can come on a store with no upload in flight. They keep their own stall, but their engine waits end at once. At the unmount, when no write log can give the changes back (`no-wal`, or a failed append; `DictMetadataStore::log_can_replay`), the whole final step runs in a scope of `storage_engine::OwnStall`: the finalize of each open file and the final commit wait their own stall limit. This step is the last chance to keep the changes. With a write log that can replay, the final step follows the rule above, and the log keeps the changes for the next mount. The record is in the own part of the stop flag of the store. Thus the clones of one `Store` share it, and `Store` keeps its fields. The record also holds the identity of the progress counter. Thus it never matches the count of another store. This choice is reversible.
+The give-up state (plan 71-18). A wait for uploads gives up when the store makes no progress for the stall limit. Then the store records the activity count of that give-up (`Store::note_give_up`). The activity count (`Store::activity`) is the number of pack writes that returned plus the number of upload ends that the engine counted. A write is progress when it returns, before the engine counts the end of its upload under the slot lock (the gap of #851). Thus a wait that starts in this gap does not end busy, and a write that returns shortly before the stall limit keeps the wait. An engine wait (`Writer::slot_turn`, `Writer::flush_turn`) that starts with that same count ends busy at once, at its stall check. This check comes after three steps: the upload again of a failed pack, the check for a lost lease, and the check for a closing front. A busy retry (`handlers::retry_busy_with`) that starts with that count gives up after its first try. A busy retry that gives up at its stall limit also records the count, because its tries met a busy store. Thus a retry whose tries hand back also puts the store in this state. The first write that returns changes the count, and the state ends. A wait that started before the give-up keeps its own stall. The other waits of a request (the park, a step wait, a gate wait) do not record a give-up, because their stall can come on a store with no upload in flight. They keep their own stall, but their engine waits end at once. At the unmount, when no write log can give the changes back (`no-wal`, or a failed append; `DictMetadataStore::log_can_replay`), the whole final step runs in a scope of `storage_engine::OwnStall`: the finalize of each open file and the final commit wait their own stall limit, or after a stop their own bound of the unmount. Thus, after a stop, the worst case is about (N + 2) times the bound. N is the number of open files that cannot be stored: each of them can use one bound. The commit can use one more bound, and the close one more (D-09 of Phase 73.1). This step is the last chance to keep the changes. With a write log that can replay, the final step follows the rule above, and the log keeps the changes for the next mount. The record is in the own part of the stop flag of the store. Thus the clones of one `Store` share it, and `Store` keeps its fields. The record also holds the identity of the progress counter. Thus it never matches the count of another store. This choice is reversible.
 
 A known effect: the commit of the timer has no retry. Its interval is its
 retry. Its cut under the exclusive gate (`commit_cut_begin_with`) has no
 hand-back. When the cut needs a free upload slot, it waits until an upload
 ends. With no store progress, it waits at most for `Tuning::slot_stall`.
+After a stop, the commit timer thread is in `StopEnds`, so this wait ends
+at its next turn. The commit gives the stop error, the gate is free, and
+the edits stay for the final commit.
 
 Each request gets one deadline, at its start. A second wait in the same
 request does not make a new deadline: it moves the same deadline, and
@@ -261,14 +298,18 @@ error at the hand-back. The hand-back comes after 10 s
 (`storage_engine::HandBack`). `retry_or_park` enters this scope around the
 first attempt and around each parked attempt. A release also has a park
 (see below). Only these four requests have a park. They and the cut of
-`root commit` hand back. The cut of the first try of `root commit` hands
-back at once, and the cut of each later try waits longer (D-15, see
-[the commit retry](#the-deadline-of-a-request)). These other callers
-have no hand-back: the flusher, a commit of the timer, the
-commit after the replay, the final commit, a `setattr` with a truncate,
-the replay of the write log, the seed and the collector. Their slot wait ends when a slot is free.
+`root commit` hand back. The cut of each try of `root commit` hands back
+at once (D-15, see [the commit retry](#the-deadline-of-a-request)). These
+other callers have no hand-back: the flusher, a commit of the timer, the
+commit after the replay, a `setattr` with a truncate,
+the replay of the write log and the seed. Their slot wait ends when a slot is free.
+A collector round has no slot wait: its writer has one thread, and that
+thread uploads each pack of the round itself.
 It ends with a busy error when no pack upload of the store ends for
 `Tuning::slot_stall` (60 s; on a mount, the value of `stall_limit`).
+After a stop, the flusher, the commit timer and the recovery of a joined
+root end this wait at their next turn (`StopEnds`, see above). The final
+commit hands back only after a stop, at the bound of the unmount.
 A request that hands back is not an error yet, and it is tried again. The
 retry does not run on the request thread. With `--workers 1` (the default on
 macOS) the request thread is the FUSE reader, and a retry there would stop
@@ -307,8 +348,9 @@ Rules of the park:
   pool, `close_and_drain` runs each item until it is done or gives up, then
   joins the retry thread. Because of the stop, each item gets one last
   attempt: an attempt that succeeds sends its reply, and an item on a busy
-  store ends with `EIO`. The daemon aborts only after 200 s with no
-  progress (`DRAIN_WAIT`).
+  store ends with `EIO`. A parked attempt runs in `StopEnds`, so its slot
+  wait ends at the stop, and the dirty data stays for the final commit. The
+  daemon aborts only after 200 s with no progress (`DRAIN_WAIT`).
 - **Release.** A release on a busy store frees its handle once and replies
   `Ok` at once. The kernel does not give the reply of a release to the
   program, so `close(2)` sees no change. The rest of the work (the finalize
@@ -352,3 +394,5 @@ See [write-log.md](write-log.md#overlays).
 | `THROTTLE_WAIT` | 200 ms | `crates/slicefs/src/filesystem.rs` |
 | `retry::SLOT_YIELD` (the hand-back of a write, a flush, an fsync and a release) | 10 s | `crates/slicefs/src/retry.rs` |
 | `Tuning::slot_stall` (the stall limit of the slot wait; a mount sets it from `mount.stall_limit`) | 60 s (default) | `crates/storage-engine/src/store.rs` |
+| `UNMOUNT_LIMIT` (`mount.unmount_limit`; after a stop also the bound of the waits of the final commit, when below the stall limit) | 5 s (default) | `crates/slicefs/src/store_host.rs` |
+| `FORCE_LIMIT` (the step after the unmount limit) | 2 s | `crates/slicefs/src/store_host.rs` |

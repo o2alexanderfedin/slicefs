@@ -343,7 +343,12 @@ pub(crate) fn recover_pending(
         Ok(stats) => stats,
         Err(e) => {
             keep(&fs);
-            let text = format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS);
+            // Plan 73.1-09: a replay that a stop ended in an upload wait (a
+            // joined root runs in `StopEnds`) names the stop with the words
+            // of the stop error of a commit, not the errno of the stopped
+            // store call. A busy give-up keeps its text.
+            let why = if crate::commit_timer::stopped_not_busy(&fs, &e) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+            let text = format!("write log replay failed: {why}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS);
             return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }
     };
@@ -363,6 +368,9 @@ pub(crate) fn recover_pending(
         Ok(outcome) => outcome,
         Err(e) => {
             keep(&fs);
+            // Plan 73.1-09: a commit that a stop ended in an upload wait
+            // gives the stop error of the unit, as its retry does at a stop.
+            let e = crate::commit_timer::stop_or_unit(&fs, "commit after replay", e);
             let text = format!("commit after replay failed: {e}; {}", crate::filesystem::LEASE_STAYS);
             return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }
@@ -1458,7 +1466,19 @@ pub(crate) fn start_in<A: MountServices>(
                         zstd_level: args.zstd_level,
                         ..crate::mount_target::RecoverOpts::of_app(app, &args.dirty, opened.header.as_ref(), None)
                     };
-                    let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
+                    // W17 of Phase 73.1: the replay of a joined root (a later
+                    // mount in a store process that runs, on its
+                    // `slicefs-join-N` thread) and its commit run in the stop
+                    // rule. After the first signal an upload wait of the
+                    // replay ends at once, and the replay fails as a failed
+                    // replay does (the write log and the lease stay), so the
+                    // store process does not wait up to the slot stall for it
+                    // (`StoreHost::wait_end`). The first root replays before
+                    // its signal handler is installed: its rule stays.
+                    let recovered = {
+                        let _stop_ends = matches!(host, HostRole::Joined(_)).then(storage_engine::StopEnds::enter);
+                        recover_pending(store_path, &io, &log, &state, &opts)?
+                    };
                     out(Stream::Out, &recovered.line);
                     state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 }
@@ -2005,11 +2025,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         appear_within: Some(APPEAR_WITHIN),
         serve: serve_step,
         own: wire(store_values(app, opts), false),
+        unmount_limit: unmount_limit(config),
     });
     #[cfg(target_os = "macos")]
-    let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink())?;
+    let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink(), unmount_limit(config))?;
     #[cfg(not(target_os = "macos"))]
-    let first = start_first(app, store_path, args, None, joiner, &print_sink())?;
+    let first = start_first(app, store_path, args, None, joiner, &print_sink(), unmount_limit(config))?;
     // PD-13 (a): another first mount of the store took the `ctl/` locks
     // while this one started: join it, or say that it ends.
     let Some(mut started) = first else {
@@ -2457,10 +2478,13 @@ fn start_first<A: MountServices>(
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
     joiner: Arc<dyn Joiner>,
     out: &LineSink,
+    unmount_limit: Duration,
 ) -> Result<Option<Started>, Box<dyn std::error::Error>> {
     let (sink, held) = Held::new(out);
     match start_in(app, store, args, backend, HostRole::Own(Some(joiner)), &sink) {
         Ok(s) => {
+            // Route A of Phase 73.1: the bound of the final commit after a stop.
+            s.fs.set_unmount_limit(unmount_limit);
             held.release();
             Ok(Some(s))
         }
@@ -2743,6 +2767,10 @@ struct MountJoiner<A> {
     serve: ServeStep,
     /// The values of the whole store of this process ([`store_options`]).
     own: Vec<crate::ctl::StoreOption>,
+    /// The `mount.unmount_limit` of the store process (a value of the whole
+    /// store): each joined root gets it, as the first root does (Route A of
+    /// Phase 73.1; it bounds the final commit after a stop).
+    unmount_limit: Duration,
 }
 
 impl<A: MountServices> MountJoiner<A> {
@@ -2804,6 +2832,8 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             Ok(s) => s,
             Err(e) => return failed(responder, start_failure(&*e)),
         };
+        // Route A of Phase 73.1: the bound of the final commit after a stop.
+        started.fs.set_unmount_limit(self.unmount_limit);
         let (Some(id), Some(key)) = (started.mount_id().map(str::to_owned), started.host_key()) else {
             started.stop();
             return failed(responder, "the joined root has no entry in the store process".to_owned().into());
@@ -7327,6 +7357,161 @@ mod tests {
         assert_eq!(pending, Ok(2), "the stopped recovery must keep the whole log");
     }
 
+    /// The time left of the clock wait of the thread `name` (its sleep or
+    /// slice wait with the latest deadline), in one read of
+    /// `ManualClock::describe`; `None` when it does not wait on the clock.
+    #[cfg(not(loom))]
+    fn stop731_wait_left(clock: &storage_engine::ManualClock, name: &str) -> Option<Duration> {
+        let d = clock.describe();
+        let now = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration)?;
+        let key = format!("{name} until ");
+        d.match_indices(&key)
+            .filter_map(|(i, _)| {
+                let rest = &d[i + key.len()..];
+                let end = rest.find([';', ']']).unwrap_or(rest.len());
+                debug_duration(&rest[..end]).filter(|deadline| *deadline > now).map(|deadline| deadline - now)
+            })
+            .max()
+    }
+
+    /// Where the stop comes in [`stop731_joined_recovery_at_the_signal`]: in
+    /// a slot wait of the replay (a file of the log), or of the commit after
+    /// the replay (the log holds one small xattr of the root: its replay puts
+    /// nothing, and the commit's puts meet the full slots).
+    #[cfg(not(loom))]
+    #[derive(Clone, Copy, Debug)]
+    enum Stop731Recovery {
+        Replay,
+        CommitAfterReplay,
+    }
+
+    /// W17 of plan 73.1-04, option (a) of the orchestrator of plan 73.1-05:
+    /// the replay of a joined root and its commit run in a `StopEnds` scope.
+    /// A store process runs root `a`; root `b` joins it (`HostRole::Joined`,
+    /// as the `slicefs-join-N` thread of `MountJoiner::join` does) and
+    /// replays the write log of branch `b`. The recovery hook makes the own
+    /// writer of that recovery busy (both upload slots wait in the held disk,
+    /// the open packs are at their cap), so the step of `case` waits for a
+    /// slot by the stall rule (7 s, no hand-back). The first signal (the
+    /// process part of the stop flag) comes in that wait. The join start ends
+    /// at once, with no move of the clock; its error is not busy and keeps
+    /// the write log and the lease, as a failed recovery does. A later start
+    /// replays the log and sees the change. Before, the slot wait went on up
+    /// to the stall limit, and the store process waited for it
+    /// (`StoreHost::wait_end`).
+    #[cfg(not(loom))]
+    fn stop731_joined_recovery_at_the_signal(case: Stop731Recovery, seed: u64) {
+        const STALL: Duration = Duration::from_secs(7);
+        const JOIN: &str = "slicefs-join-1";
+        use storage_engine::Clock as _;
+        struct NoJoin;
+        impl crate::store_host::Joiner for NoJoin {
+            fn join(&self, _host: &StoreHost, _req: crate::store_host::JoinRequest, responder: crate::ctl::Responder) {
+                responder.answer(Err("no join in this test".into()), Vec::new());
+            }
+        }
+        let dog = rel02_watchdog("stop731_joined_recovery_at_the_signal");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let helpers = Arc::new(HookHelpers::default());
+        let app = hook_app(&clock, &hook, STALL, busy_recovery(&hook, crate::RecoveryPoint::BeforeReplay, &helpers));
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(3000, seed);
+        match case {
+            Stop731Recovery::Replay => crash_with_an_open_file(&app, &store, &bytes),
+            Stop731Recovery::CommitAfterReplay => crash_with_a_root_xattr_in_the_log(&app, &store),
+        }
+        let a = start_in(&app, &store, &StartArgs { branch: Some("a".into()), ..StartArgs::default() }, None, HostRole::Own(Some(Arc::new(NoJoin))), &print_sink()).expect("the first root");
+        let host = a.host().cloned().expect("a host");
+        let join = {
+            let (app, store, clock) = (app.clone(), store.clone(), Arc::clone(&clock));
+            std::thread::Builder::new()
+                .name(JOIN.to_string())
+                .spawn(move || {
+                    let _track = clock.track(JOIN);
+                    let r = start_in(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &print_sink());
+                    let at = clock.now();
+                    let r = match r {
+                        Ok(s) => {
+                            s.stop();
+                            Ok(())
+                        }
+                        Err(e) => Err((e.to_string(), typed_of(&*e))),
+                    };
+                    (r, at)
+                })
+                .unwrap()
+        };
+        // The clock moves through the fill of the hook (hand-backs of
+        // `REL02_HAND_BACK`) and stops when the recovery waits for a slot by
+        // the stall rule.
+        let in_slot_wait = || stop731_wait_left(&clock, JOIN).is_some_and(|left| left > Duration::from_secs(1));
+        clock.advance_until(REL02_STEP, Duration::from_secs(60), || in_slot_wait() || join.is_finished());
+        assert!(in_slot_wait(), "{case:?}: the recovery of the joined root did not wait for a slot: the test did not run the case ({})", clock.describe());
+        let left = stop731_wait_left(&clock, JOIN);
+        let t0 = clock.now();
+        app.stop_flag().stop_process();
+        crate::patient_wait_tests::rt::until_with("the join start ends at the first signal with no move of the clock", || clock.describe(), || join.is_finished());
+        let (r, at) = join.join().expect("the join thread");
+        helpers.free(&hook);
+        let rig = helpers.rig.lock().unwrap().clone();
+        let lease = lease_writer(&app, &store, "b");
+        let a_ended = r4_end(&clock, a);
+        let (seen, ended) = match case {
+            Stop731Recovery::Replay => {
+                let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
+                (content.map(|c| c == bytes).map_err(|e| e.clone()), ended)
+            }
+            Stop731Recovery::CommitAfterReplay => {
+                let (seen, ended) = rel03_read_back(&app, &clock, &store);
+                (seen.map(|s| s == Some(vec![1])), ended)
+            }
+        };
+        drop(dog);
+        eprintln!("stop731 joined recovery at the first signal ({case:?}): {r:?} at +{:?} (slot wait left {left:?}); lease {lease:?}; rig {rig:?}; a ended {a_ended}; next start sees the change: {seen:?}, ended {ended}", at - t0);
+        assert_eq!(rig, None, "the rig failed");
+        let Err((text, typed)) = r else { panic!("{case:?}: the join start whose recovery the stop ended must fail") };
+        assert_eq!(at, t0, "{case:?}: the join start ended after a move of the clock: its slot wait did not end at the first signal");
+        let kept = match case {
+            Stop731Recovery::Replay => "the write log stays as it was, and the next mount replays it again",
+            Stop731Recovery::CommitAfterReplay => "commit after replay failed",
+        };
+        assert!(text.contains(kept), "{case:?}: the error must keep the write log ({kept}): {text}");
+        assert!(text.ends_with(crate::filesystem::LEASE_STAYS), "{case:?}: the error keeps the lease: {text}");
+        // Plan 73.1-09: the text names the stop with the words of the other
+        // stopped paths (the stop error of a commit), not "errno 5" or "the
+        // call was stopped".
+        let stop = match case {
+            Stop731Recovery::Replay => "write log replay failed: a stop signal came while the store was busy; the write log stays as it was",
+            // The stop error is `MetaError::Io` (kind `Interrupted`), as the
+            // stop error of `root commit` and of the retry at a stop.
+            Stop731Recovery::CommitAfterReplay => "commit after replay failed: I/O error: the commit after replay was not made: a stop signal came while the store was busy; ",
+        };
+        assert!(text.starts_with(stop), "{case:?}: the error must name the stop ({stop}): {text}");
+        assert!(!text.contains("errno 5") && !text.contains("the call was stopped"), "{case:?}: the error must not give the stopped store call as the cause: {text}");
+        assert!(!typed.busy, "{case:?}: a stop is not busy (exit 1, not 75): {typed:?}: {text}");
+        assert!(lease.is_some(), "{case:?}: the stopped recovery keeps the lease of the branch, as a failed recovery does");
+        assert!(a_ended, "the first root ends clean");
+        assert_eq!(seen, Ok(true), "{case:?}: a later start replays the kept log and sees the change");
+        assert!(ended, "the final commit of the later start works");
+    }
+
+    /// [`stop731_joined_recovery_at_the_signal`] with the stop in a slot
+    /// wait of the replay of a file.
+    #[cfg(not(loom))]
+    #[test]
+    fn stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log() {
+        stop731_joined_recovery_at_the_signal(Stop731Recovery::Replay, 731);
+    }
+
+    /// [`stop731_joined_recovery_at_the_signal`] with the stop in a slot
+    /// wait of the commit after the replay.
+    #[cfg(not(loom))]
+    #[test]
+    fn stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log() {
+        stop731_joined_recovery_at_the_signal(Stop731Recovery::CommitAfterReplay, 732);
+    }
+
     // ── The lease after an unmount that left a write log (#846 review IN-05) ──
 
     /// The writer of the lease of the branch `name` now (`None`: no lease).
@@ -7568,6 +7753,8 @@ mod join_tests {
             appear_within: None,
             serve,
             own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
+            // No bound: the tests of the joins keep the stall limit.
+            unmount_limit: Duration::MAX,
         });
         start_in(app, store, &base, None, HostRole::Own(Some(joiner)), &print_sink()).expect("the first root")
     }
@@ -7837,7 +8024,7 @@ mod join_tests {
         );
         assert_eq!(host.roots(), 1, "the refused join added no root");
         // The joined root runs with the values of the whole store of the host.
-        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() };
+        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new(), unmount_limit: Duration::MAX };
         assert_eq!(joiner.args_of(root()).unwrap().commit_interval_secs, 10);
         destroy(&a);
         a.stop();
@@ -8029,17 +8216,70 @@ mod join_tests {
         let (_dir, store) = seeded(&app);
         let a = host(&app, &store, no_fuse);
         let (sink, kept) = collect_sink();
-        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
+        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new(), unmount_limit: Duration::MAX }) };
         let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
-        let lost = start_first(&app, &store, &temp, None, joiner(), &sink).expect("no error");
+        let lost = start_first(&app, &store, &temp, None, joiner(), &sink, crate::store_host::UNMOUNT_LIMIT).expect("no error");
         assert!(lost.is_none(), "the start gave way to the store process");
         assert_eq!(take_lines(&kept), Vec::new(), "no line of the start that gave way");
         destroy(&a);
         a.stop();
-        let won = start_first(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, joiner(), &sink).expect("no error").expect("this start is the store process");
+        let won = start_first(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, joiner(), &sink, crate::store_host::UNMOUNT_LIMIT).expect("no error").expect("this start is the store process");
         assert_eq!(take_lines(&kept), vec![out("Compression of new data: zstd default level (the engine has no setting for none).")]);
         destroy(&won);
         won.stop();
+    }
+
+    /// The unmount limit of the joiner of the stop731 wiring test.
+    const STOP731_JOIN_LIMIT: Duration = Duration::from_secs(4);
+
+    /// A serve step that fails the join when the joined root did not get
+    /// `STOP731_JOIN_LIMIT` as its unmount limit.
+    fn serve_needs_the_join_limit(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        let limit = started.fs.unmount_limit();
+        if limit != Some(STOP731_JOIN_LIMIT) {
+            destroy(started);
+            return Err(std::io::Error::other(format!("the joined root has the unmount limit {limit:?}, not {STOP731_JOIN_LIMIT:?}")));
+        }
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// Route A of Phase 73.1: `mount.unmount_limit` reaches the file system
+    /// of the first mount (through `start_first`, as `run_mount` calls it)
+    /// and of a joined root (through the `MountJoiner`). A mount that
+    /// `start` makes (a program that calls it directly) has no bound.
+    #[test]
+    fn stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let temp = start(&app, &store, &StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() }, None).expect("a temp mount");
+        assert_eq!(temp.fs.unmount_limit(), None, "a mount that start makes has no bound");
+        destroy(&temp);
+        temp.stop();
+        let base = StartArgs { branch: Some("a".into()), ..StartArgs::default() };
+        let joiner: Arc<dyn Joiner> = Arc::new(MountJoiner {
+            app: app.clone(),
+            store: store.clone(),
+            base: base.clone(),
+            n_workers: 1,
+            workers_set: false,
+            #[cfg(target_os = "macos")]
+            backend: crate::fuset_backend::FuseTBackend::Fskit,
+            #[cfg(target_os = "macos")]
+            fuse_t_version: (1, 2, 9),
+            #[cfg(target_os = "macos")]
+            appear_within: None,
+            serve: serve_needs_the_join_limit,
+            own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
+            unmount_limit: STOP731_JOIN_LIMIT,
+        });
+        let first = start_first(&app, &store, &base, None, joiner, &print_sink(), Duration::from_secs(3)).expect("no error").expect("this start is the store process");
+        assert_eq!(first.fs.unmount_limit(), Some(Duration::from_secs(3)), "the first mount gets the limit of start_first");
+        let (_, end) = join(&app, &store, &dir.path().join("m"), MountRoot { branch: Some("b".into()), ..MountRoot::default() });
+        assert_eq!(end.map(|e| e.error), Ok(None), "the joined root gets the limit of the joiner");
+        destroy(&first);
+        first.stop();
     }
 
     /// The commits of the ref `name`, newest first.

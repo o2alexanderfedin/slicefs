@@ -1,0 +1,50 @@
+# 73.1-02 red runs. Each block: the new tests run on the code before the change (the tests are in the tree, the change is not).
+# Baseline before any edit: cargo +1.101.0 test -p slicefs --lib at HEAD 5a36cd518d2b2f903ef71b825f6eb02425d2d827: 995 passed, 0 failed (no slicefs regression from plan 73.1-01).
+
+# Task 1 (tracer, D-01 / D-05): the final commit after a stop ends at mount.unmount_limit with no progress
+# Red run 1: HEAD 5a36cd518d2b2f903ef71b825f6eb02425d2d827 (+ the new test, uncommitted; no setter)
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_
+error[E0599]: no method named `set_unmount_limit` found for struct `std::sync::Arc<filesystem::SliceFsFilesystem>` in the current scope
+    --> crates/slicefs/src/patient_wait_tests.rs:7559:8
+error: could not compile `slicefs` (lib test) due to 1 previous error
+
+# Red run 2: HEAD 5a36cd518d2b2f903ef71b825f6eb02425d2d827 (+ the new test, + only the field unmount_limit_ms and the setter/getter; no scope, no final_limit)
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... FAILED
+bounded final unit with no progress: committed=false took=8s slot_waits=1 yields=0 busy_tries=0 busy=true head_moved=false failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); ...")
+panicked at crates/slicefs/src/patient_wait_tests.rs:7589:5: the text names the unmount limit that applied (made no progress for 2 s (no pack upload ended)): the store is busy: it made no progress for 7 s (no pack upload ended); ...
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 995 filtered out; finished in 0.12s
+(the final commit gave up at the stall limit: took 8 s >= 7 s, no hand-back exit)
+
+# Task 2 (Route A, D-04): the joined mount gets mount.unmount_limit; D-04 controls
+# HEAD 9954e4b3 (+ the new tests, + the MountJoiner field, with the set_unmount_limit call in MountJoiner::join commented out)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_
+test patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall ... ok
+test patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit ... ok
+test patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit ... ok
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... ok
+test mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount ... FAILED
+panicked at crates/slicefs/src/mount.rs:8105:9: assertion `left == right` failed: the joined root gets the limit of the joiner
+  left: Err("the joined root has the unmount limit None, not 4s")
+ right: Ok(None)
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 995 filtered out; finished in 3.66s
+GUARD stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall: passes at HEAD by design (stop_bound came with Task 1); mutants M77, M78 of plan 73.1-07 prove it
+GUARD stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit: passes at HEAD by design; mutant M77 of plan 73.1-07 proves it (took 8 s, yields 0, text "7 s")
+GUARD stop731_a_shutdown_with_no_stop_keeps_the_stall_limit: passes at HEAD by design; mutant M78 of plan 73.1-07 proves it (took 7 s, yields 0)
+
+# Task 3 (D-01 with progress; research C): the bounded final commit with progress; a second try does not store the stored steps again
+# The first version of both tests (commit 7042903e: engine stall 2 s, bound 3 s; store busy before the destroy) passed but did not take the hand-back exit
+# (the try ended at the older engine stall) and the busy try stored no step (it failed at its first put). Replaced by the rig below (overlay cell, engine
+# stall 7 s, bound 2 s, the store gets busy in the first rebase step after a sync of the store: progress in the first try, then the hand-back exit).
+# Red run (mutant M76 of plan 73.1-07, applied by hand and reverted): HEAD 7042903e + c1dfcbf3 + c9e09bde (+ the new rig, uncommitted), with the HandBack scope of final_unit removed
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_the_final_commit_retries stop731_a_second
+test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... FAILED
+test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... FAILED
+panicked at crates/slicefs/src/patient_wait_tests.rs:7839:5: the final commit made no second try after the hand-back: a busy try after progress must be tried again (0 busy tries)
+panicked at crates/slicefs/src/patient_wait_tests.rs:7868:5: the next try after the busy one must finalize and commit (0 busy tries, committed=true)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1000 filtered out; finished in 0.15s
+# Green (the scope back), 3 runs in a row, each:
+stop731 overlay destroy (busy=false): committed=true took=1s rebases=4 before_busy=None slot_waits=0 first_retry=None busy_tries=0 failure=None lease=None replayed=[]; next mount: 262144 bytes, equal=true
+stop731 overlay destroy (busy=true): committed=true took=3s rebases=4 before_busy=Some(1) slot_waits=2 first_retry=Some(2.17s) busy_tries=1 failure=None lease=None replayed=[]; next mount: 262144 bytes, equal=true
+GUARD stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress: passes at HEAD by design (the bound came with Task 1); mutant M76 of plan 73.1-07 (no HandBack scope in final_unit) kills it (run above); the 73.1-07 table names only the tracer test for M76, add this test there
+GUARD stop731_a_second_final_try_does_not_store_the_stored_steps_again: passes at HEAD by design (research C: the finalize works on clones and installs a step only after success); M76 kills it too (run above); no mutant of the 73.1-07 table makes a retry store a step again

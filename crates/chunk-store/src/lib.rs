@@ -50,19 +50,20 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The error of a put whose wait for a free upload slot of a pack ended
-/// after `limit` (`storage_engine::Error::Busy`). The wait of the engine
+/// The error of a put or a flush whose wait for a free upload slot of a
+/// pack ended after `limit` (`storage_engine::Error::Busy`). The wait of the engine
 /// ends in one of two ways, and the text tells which:
 ///
 /// - No pack upload of the store ended for the stall limit
 ///   (`Tuning::slot_stall`): "no pack upload of the store ended for 60 s
 ///   (the upload slots stay full)". The put may have waited longer: each
 ///   upload end starts the stall limit again.
-/// - The caller has a park, and its hand-back (`storage_engine::HandBack`)
-///   ended the wait: "the chunk store waited 10 s for a free upload slot of
-///   a pack". The caller then parks the request. The error is mapped on the
-///   thread of the put, so the hand-back scope of that thread tells this
-///   exit. When the two limits are equal, the text is the one of the
+/// - The caller tries again by itself (a park, or the final commit retry of
+///   an unmount), and its hand-back (`storage_engine::HandBack`) ended the
+///   wait: "the chunk store waited 10 s for a free upload slot of a pack".
+///   The caller then parks the request or tries again. The error is mapped
+///   on the thread of the call, so the hand-back scope of that thread tells
+///   this exit. When the two limits are equal, the text is the one of the
 ///   hand-back: both start at the first wait turn, so the put waited that
 ///   long with no upload end.
 ///
@@ -197,7 +198,8 @@ pub fn take_store_busy() -> bool {
 /// one. A store wait does not always end within a fixed time. The wait of a
 /// put for a free upload slot ends when a slot is free, when no upload of
 /// the store ends for the stall limit (`Tuning::slot_stall`), or at the
-/// hand-back of a caller with a park.
+/// hand-back of a caller that tries again by itself (a park, or the final
+/// commit of an unmount).
 ///
 /// Calls nest, and an outer count stays: a put or read in the inner call adds
 /// 1 to each count of the thread. So the count of one write step and the
@@ -344,6 +346,23 @@ mod store_busy_tests {
         assert_eq!(store_busy_limit(&made), None);
         assert!(made.to_string().contains("the chunk store waited 10 s for a free upload slot of a pack"), "{made}");
         clear_store_busy();
+    }
+
+    /// D-07 of Phase 73.1: a call that the stop rule ended
+    /// (`storage_engine::Error::Stopped`) maps to a plain I/O error that is
+    /// not busy and sets no busy mark, also on a thread in a scope of the stop
+    /// rule (`storage_engine::StopEnds`).
+    #[test]
+    fn stop731_a_stopped_call_in_a_scope_of_the_stop_rule_is_not_busy() {
+        clear_store_busy();
+        let e = {
+            let _stop_ends = storage_engine::StopEnds::enter();
+            crate::engine::map_err(storage_engine::Error::Stopped)
+        };
+        assert!(!take_store_busy(), "a stopped call set the busy mark: {e}");
+        assert!(!is_store_busy(&e), "a stopped call is busy: {e}");
+        assert_eq!(store_busy_limit(&e), None, "a stopped call has a busy limit: {e}");
+        assert!(matches!(&e, Error::Io(_)), "a stopped call is not a plain I/O error: {e:?}");
     }
 
     #[test]

@@ -1,0 +1,574 @@
+# 73.1-07 mutations on code head 104812cc
+# date 2027-01-02T07:36Z, host load averages at start: 214.01 167.31 236.28
+# each mutant is applied to a committed file, the named tests run, the file restored with git checkout
+# engine tests: cargo +1.101.0 test -p storage-engine --test upload_slots; slicefs tests: cargo +1.101.0 test -p slicefs --lib (timeout 590 each)
+# RESULT red: a named test FAILED in the runs of the mutant; a build error is not a kill
+
+## BASE (no mutation; every named test, one run each)
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop stop731_a_flush_after_the_stop_hands_back_at_the_bound stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall
+test stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop ... ok
+test stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall ... ok
+test stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop ... ok
+test stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop ... ok
+test stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop ... ok
+test stop731_a_flush_after_the_stop_hands_back_at_the_bound ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 0.02s
+rc=0 secs=87
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy
+test patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall ... ok
+test patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit ... ok
+test patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits ... ok
+test patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy ... ok
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... ok
+test patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio ... ok
+test patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot ... ok
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... ok
+test patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit ... ok
+test patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits ... ok
+test patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it ... ok
+test patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error ... ok
+test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... ok
+test patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop ... ok
+test patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit ... ok
+test patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio ... ok
+test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... ok
+test patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop ... ok
+test patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 1003 filtered out; finished in 2.34s
+rc=0 secs=183
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... ok
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 1.25s
+rc=0 secs=2
+$ cargo +1.101.0 test -p slicefs --lib -- commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop
+test commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.77s
+rc=0 secs=1
+# BASE: 28 passed, 0 failed
+# BASE addendum (2027-01-02T07:57Z, written after M82): the first BASE filter for the wiring test named mount::tests; the test is in mount::join_tests, so it did not run above (28 of 29). Its BASE run:
+$ cargo +1.101.0 test -p slicefs --lib -- mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount
+test mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 3.24s
+rc=0 secs=9
+# BASE with the addendum: 29 passed, 0 failed
+
+## M72 crates/storage-engine/src/writer.rs: flush_turn: remove the StopEnds check
+# the mutant (git diff -U0):
+#   -        if crate::StopEnds::current() && self.store.stop.is_set() {
+#   -            return Err(Error::Stopped);
+#   -        }
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop
+test stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop ... FAILED
+thread 'stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop' (176549160) panicked at crates/storage-engine/tests/upload_slots.rs:2578:9:
+the flush in the scope of the stop rule did not end at the stop
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 20.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=23
+RESULT M72: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
+
+## M73 crates/storage-engine/src/writer.rs: flush_turn: read the hand-back with no stop-flag condition
+# the mutant (git diff -U0):
+#   -        if self.store.stop.is_set()
+#   -            && let Some(y) = HandBack::current()
+#   +        if let Some(y) = HandBack::current()
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop
+test stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop ... FAILED
+thread 'stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop' (176558635) panicked at crates/storage-engine/tests/upload_slots.rs:56:9:
+the flush did not read the clock at 6s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=61
+RESULT M73: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
+
+## M74 crates/storage-engine/src/writer.rs: flush_turn: remove the hand-back branch
+# the mutant (git diff -U0):
+#   -        if self.store.stop.is_set()
+#   -            && let Some(y) = HandBack::current()
+#   -        {
+#   -            let end = from.saturating_add(y);
+#   -            if now >= end {
+#   -                self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+#   -                self.slot_yields.fetch_add(1, Ordering::Relaxed);
+#   -                return Err(Error::Busy(y));
+#   -            }
+#   -            left = left.min(end - now);
+#   -        }
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_after_the_stop_hands_back_at_the_bound
+test stop731_a_flush_after_the_stop_hands_back_at_the_bound ... FAILED
+thread 'stop731_a_flush_after_the_stop_hands_back_at_the_bound' (176561361) panicked at crates/storage-engine/tests/upload_slots.rs:2683:9:
+the flush did not hand back at 5s after the stop
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 20.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=71
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit
+test patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit ... FAILED
+thread 'patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit' (176572800) panicked at crates/slicefs/src/patient_wait_tests.rs:9063:5:
+after the stop the close must end at the unmount limit 2s, not at 10s (engine stall 7s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.09s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=101
+RESULT M74: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
+
+## M75 crates/storage-engine/src/writer.rs: flush_turn: move the StopEnds check after the hand-back branch
+# the mutant (git diff -U0):
+#   -        if crate::StopEnds::current() && self.store.stop.is_set() {
+#   -            return Err(Error::Stopped);
+#   -        }
+#   +        if crate::StopEnds::current() && self.store.stop.is_set() {
+#   +            return Err(Error::Stopped);
+#   +        }
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop
+test stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop ... FAILED
+thread 'stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop' (176576043) panicked at crates/storage-engine/tests/upload_slots.rs:2621:5:
+the flush gave Err(Busy(0ns)) at 0ns: the stop rule must win over the hand-back
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=48
+RESULT M75: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
+
+## M76 crates/slicefs/src/filesystem.rs: final_unit: enter no HandBack scope
+# the mutant (git diff -U0):
+#   -        let _bound = self.stop_bound().map(|b| storage_engine::HandBack::enter(Some(b)));
+#   +        let _bound = self.stop_bound();
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again
+test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... FAILED
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... FAILED
+test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... FAILED
+thread 'patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress' (176580555) panicked at crates/slicefs/src/patient_wait_tests.rs:7867:5:
+no slot wait of the final commit ended busy after the store got busy: the test did not run the case (0 slot waits)
+thread 'patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log' (176580556) panicked at crates/slicefs/src/patient_wait_tests.rs:7604:5:
+after the stop the final commit must end at the unmount limit 2s, not at 8s (stall limit 7s)
+thread 'patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again' (176580554) panicked at crates/slicefs/src/patient_wait_tests.rs:7898:5:
+the next try after the busy one must finalize and commit (0 busy tries, committed=true)
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1019 filtered out; finished in 0.14s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=68
+RESULT M76: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M77 crates/slicefs/src/filesystem.rs: stop_bound: <= in place of < against the stall limit
+# the mutant (git diff -U0):
+#   -        self.unmount_limit().filter(|u| *u < self.stall_limit())
+#   +        self.unmount_limit().filter(|u| *u <= self.stall_limit())
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit
+test patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall ... FAILED
+01a2d561-5c9b-72ac-8e38-f482681b088c
+test patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit ... ok
+thread 'patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall' (176587268) panicked at crates/slicefs/src/patient_wait_tests.rs:7632:5:
+assertion `left == right` failed: a limit equal to the stall limit: no bound
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 0.09s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=72
+RESULT M77: red
+# note: the unit test of stop_bound kills M77. The end-to-end test stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit stays green on M77: with the bound equal to the stall limit the hand-back and the stall end at the same turn, and the stall check comes first (the tie rule of slot_turn and flush_turn), so the exit, the text and the busy record do not change. For that test M77 is equivalent; the value of stop_bound is what it changes, and the unit test reads it.
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M78 crates/slicefs/src/filesystem.rs: stop_bound: no stop-flag check
+# the mutant (git diff -U0):
+#   -        if !self.stop_flag().is_set() {
+#   -            return None;
+#   -        }
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit
+test patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall ... FAILED
+01a2d562-7382-7a60-a9be-e0781abdb9f3
+test patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit ... FAILED
+thread 'patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall' (176592366) panicked at crates/slicefs/src/patient_wait_tests.rs:7626:5:
+assertion `left == right` failed: no stop: no bound
+thread 'patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit' (176592365) panicked at crates/slicefs/src/patient_wait_tests.rs:7709:5:
+with no stop the final commit must keep the stall limit, not give up at 2s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 0.08s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=71
+RESULT M78: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M79 crates/slicefs/src/handlers.rs: retry_busy_with: the final commit retry keeps fs.stall_limit()
+# the mutant (git diff -U0):
+#   -    let limit = if opts.heed_stop { fs.stall_limit() } else { fs.final_limit() };
+#   +    let limit = if opts.heed_stop { fs.stall_limit() } else { fs.stall_limit() };
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... FAILED
+thread 'patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log' (176599454) panicked at crates/slicefs/src/patient_wait_tests.rs:7604:5:
+after the stop the final commit must end at the unmount limit 2s, not at 9s (stall limit 7s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.22s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=69
+RESULT M79: red
+# restored with git checkout -- crates/slicefs/src/handlers.rs; git diff --quiet HEAD -- crates: clean
+
+## M80 crates/slicefs/src/filesystem.rs: final_limit: return self.stall_limit() always
+# the mutant (git diff -U0):
+#   -        self.stop_bound().unwrap_or_else(|| self.stall_limit())
+#   +        self.stall_limit()
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... FAILED
+thread 'patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log' (176605453) panicked at crates/slicefs/src/patient_wait_tests.rs:7597:5:
+the text names the unmount limit that applied (made no progress for 2 s (no pack upload ended)): the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.12s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=63
+RESULT M80: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M81 crates/slicefs/src/mount.rs: start_first: no set_unmount_limit
+# the mutant (git diff -U0):
+#   -            s.fs.set_unmount_limit(unmount_limit);
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.00s
+rc=0 secs=67
+RESULT M81: survived (no named test failed)
+# note: not a survivor; the filter named mount::tests, but the test is in mount::join_tests, so no test ran (0 passed, 1022 filtered out); M81 runs again below with the right path
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M82 crates/slicefs/src/mount.rs: MountJoiner::join: no set_unmount_limit
+# the mutant (git diff -U0):
+#   -        started.fs.set_unmount_limit(self.unmount_limit);
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.00s
+rc=0 secs=78
+RESULT M82: survived (no named test failed)
+# note: not a survivor; the filter named mount::tests, but the test is in mount::join_tests, so no test ran (0 passed, 1022 filtered out); M82 runs again below with the right path
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M81 crates/slicefs/src/mount.rs: start_first: no set_unmount_limit
+# the mutant (git diff -U0):
+#   -            s.fs.set_unmount_limit(unmount_limit);
+$ cargo +1.101.0 test -p slicefs --lib -- mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount
+test mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount ... FAILED
+thread 'mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount' (176625160) panicked at crates/slicefs/src/mount.rs:8253:9:
+assertion `left == right` failed: the first mount gets the limit of start_first
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 2.58s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=9
+RESULT M81: red
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M82 crates/slicefs/src/mount.rs: MountJoiner::join: no set_unmount_limit
+# the mutant (git diff -U0):
+#   -        started.fs.set_unmount_limit(self.unmount_limit);
+$ cargo +1.101.0 test -p slicefs --lib -- mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount
+test mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount ... FAILED
+thread 'mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount' (176626068) panicked at crates/slicefs/src/mount.rs:8255:9:
+assertion `left == right` failed: the joined root gets the limit of the joiner
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 3.27s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=9
+RESULT M82: red
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M83 crates/slicefs/src/fuse_callbacks.rs: request_scope: no StopEnds (the pair holds None)
+# the mutant (git diff -U0):
+#   -pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> (RequestScope, storage_engine::StopEnds) {
+#   +pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> (RequestScope, Option<storage_engine::StopEnds>) {
+#   -    (deadline, storage_engine::StopEnds::enter())
+#   +    (deadline, None)
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits
+test patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio ... FAILED
+test patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio ... FAILED
+test patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits ... FAILED
+thread 'patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio' (176634392) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the flush and the fsync end at the stop with no move of the clock
+thread 'patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio' (176634393) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the write ends at the stop with no move of the clock
+thread 'patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits' (176634394) panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the fence cut ends at the stop with no move of the clock: clock at 1s; not settled: []; loops: [lease-renew (thread lease-renew) waits for 2s; slicefs-flusher (thread slicefs-flusher) waits for 1.1s; the stop731 fence cut (thread the stop731 fence cut) runs its pass]; sleeps: []; slice waits: [lease-renew until 2s; slicefs-flusher until 1.1s; the stop731 fence cut until 8s]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1019 filtered out; finished in 10.15s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=86
+RESULT M83: red
+# restored with git checkout -- crates/slicefs/src/fuse_callbacks.rs; git diff --quiet HEAD -- crates: clean
+
+## M84 crates/slicefs/src/retry.rs: run_attempt: no StopEnds
+# the mutant (git diff -U0):
+#   -    #[cfg(not(loom))]
+#   -    let _stop_ends = storage_engine::StopEnds::enter();
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell
+test patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell ... FAILED
+thread 'patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell' (176648552) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the parked attempt ends at the stop with no move of the clock
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 11.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=88
+RESULT M84: red
+# restored with git checkout -- crates/slicefs/src/retry.rs; git diff --quiet HEAD -- crates: clean
+
+## M85 crates/slicefs/src/flusher.rs: spawn_flusher: no StopEnds
+# the mutant (git diff -U0):
+#   -            let _stop_ends = storage_engine::StopEnds::enter();
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it
+test patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it ... FAILED
+thread 'patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it' (176661904) panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the flusher step ends at the stop with no move of the clock: clock at 1s; not settled: []; loops: [lease-renew (thread lease-renew) waits for 2s; slicefs-flusher (thread slicefs-flusher) runs its pass]; sleeps: []; slice waits: [lease-renew until 2s; slicefs-flusher until 8s]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 10.07s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=103
+RESULT M85: red
+# restored with git checkout -- crates/slicefs/src/flusher.rs; git diff --quiet HEAD -- crates: clean
+
+## M86 crates/slicefs/src/filesystem.rs: flush_step: remove the Stopped arm (the stop falls to Failed)
+# the mutant (git diff -U0):
+#   -            Err(_) if self.stop_flag().is_set() && storage_engine::StopEnds::current() => FlushStep::Stopped,
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it
+test patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it ... FAILED
+thread 'patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it' (176672670) panicked at crates/slicefs/src/patient_wait_tests.rs:8441:5:
+assertion `left == right` failed: a stopped flusher step counts no error and no busy step (errors, busy)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=92
+RESULT M86: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M87 crates/slicefs/src/commit_timer.rs: spawn_commit_timer: no StopEnds
+# the mutant (git diff -U0):
+#   -            let _stop_ends = storage_engine::StopEnds::enter();
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop
+test patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop ... FAILED
+thread 'patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop' (176681203) panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: Cut: the timer pass ends at the stop with no move of the clock: clock at 31s; not settled: []; loops: [lease-renew (thread lease-renew) waits for 32s; slicefs-commit (thread slicefs-commit) runs its pass; slicefs-flusher (thread slicefs-flusher) waits for 31.1s]; sleeps: []; slice waits: [lease-renew until 32s; slicefs-commit until 37.15s; slicefs-flusher until 31.1s]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 12.94s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=103
+RESULT M87: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M88 crates/slicefs/src/commit_timer.rs: commit: no stop mapping at the pre-gate sync (the stopped sync goes on to the cut)
+# the mutant (git diff -U0):
+#   -        Err(_) if ended_by_stop(fs) => return Err(stopped_error("commit", STOP_WHY)),
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error
+test patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.10s
+rc=0 secs=96
+RESULT M88: survived (no named test failed)
+# why: with the early return gone, the stopped sync goes on to the exclusive gate and the cut; the cut is in the same StopEnds scope, meets the stop at its first slot wait, and stop_or maps its error to the same stop error, with no move of the clock, the gate free after and the edits kept. The test saw none of the difference: the commit asked for the exclusive gate and ran a cut that it did not need.
+# fix: the test now records, with a pause hook, whether the commit thread reaches Pause::CommitGateWait (asks for the exclusive gate) and asserts that it does not (the doc of commit: "a stopped pre-gate sync returns it before the exclusive gate"). Green on the code (asked for the gate=false); committed as a test commit; M88 runs again below.
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M89 crates/slicefs/src/ctl.rs: commit: no StopEnds around commit_retrying
+# the mutant (git diff -U0):
+#   -            let _stop_ends = storage_engine::StopEnds::enter();
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot
+test patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot ... FAILED
+test patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop ... FAILED
+thread 'patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot' (176706027) panicked at crates/slicefs/src/patient_wait_tests.rs:5740:5:
+assertion `left == right` failed: the cut handed back after the stop: the stop rule must end its slot wait (Phase 73.1)
+thread 'patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop' (176706026) panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the root commit ends at the stop with no move of the clock: clock at 1s; not settled: []; loops: [lease-renew (thread lease-renew) waits for 2s; slicefs-flusher (thread slicefs-flusher) waits for 1.1s; the stop731 root commit (thread the stop731 root commit) runs its pass]; sleeps: []; slice waits: [lease-renew until 2s; slicefs-flusher until 1.1s; the stop731 root commit until 8s]
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 10.08s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=101
+RESULT M89: red
+# restored with git checkout -- crates/slicefs/src/ctl.rs; git diff --quiet HEAD -- crates: clean
+
+## M90 crates/slicefs/src/filesystem.rs: final_unit: drop the HandBack scope before final_gave_up
+# the mutant (git diff -U0):
+#   +        drop(_bound);
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy
+test patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.08s
+rc=0 secs=87
+RESULT M90: survived (no named test failed)
+# why: the script of the test frees the store at the give-up of the retry, so the commit of the no-wal branch in final_gave_up meets a free store and has no upload wait; a HandBack scope there changes nothing the test sees.
+# fix: a new test, stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound: the store stays full past the give-up (free only at 3 x the stall limit), so the commit of final_gave_up waits for a slot; with the scope it hands back at the bound (took 3 s, no final commit, not busy). Green on the code; committed as a test commit; M90 runs again below with both tests.
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M91 crates/slicefs/src/filesystem.rs: final_unit: also enter storage_engine::StopEnds (the Pitfall 1 break)
+# the mutant (git diff -U0):
+#   +        let _stop_ends = storage_engine::StopEnds::enter();
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... FAILED
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... FAILED
+thread 'patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log' (176733183) panicked at crates/slicefs/src/patient_wait_tests.rs:7593:5:
+the final commit must fail on a store with no progress (0 slot waits)
+thread 'patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy' (176733182) panicked at crates/slicefs/src/patient_wait_tests.rs:8347:5:
+the final commit on the thread that ran a job must end with the busy give-up, not a plain failure (a StopEnds scope left on the thread): Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=83
+RESULT M91: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M92 crates/slicefs/src/fuse_callbacks.rs: request_scope: leak one StopEnds on the thread (std::mem::forget of a first scope)
+# the mutant (git diff -U0):
+#   +    std::mem::forget(storage_engine::StopEnds::enter());
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... FAILED
+thread 'patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy' (176744537) panicked at crates/slicefs/src/patient_wait_tests.rs:8347:5:
+the final commit on the thread that ran a job must end with the busy give-up, not a plain failure (a StopEnds scope left on the thread): Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=81
+RESULT M92: red
+# restored with git checkout -- crates/slicefs/src/fuse_callbacks.rs; git diff --quiet HEAD -- crates: clean
+
+## M93 crates/storage-engine/src/writer.rs: flush_turn: the stop check reads only the stop flag (no StopEnds condition)
+# the mutant (git diff -U0):
+#   -        if crate::StopEnds::current() && self.store.stop.is_set() {
+#   +        if self.store.stop.is_set() {
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop
+test stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop ... FAILED
+thread 'stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop' (176753594) panicked at crates/storage-engine/tests/upload_slots.rs:56:9:
+the flush does not wait on the clock
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=64
+RESULT M93: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
+
+## M94 crates/storage-engine/src/writer.rs: flush_turn: the hand-back branch before the stall check (a tie goes to the hand-back)
+# the mutant (git diff -U0):
+#   -        if stall.observe(progress, now) {
+#   -            self.store.note_give_up(progress);
+#   -            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+#   -            return Err(Error::Busy(limit));
+#   -        }
+#   +        if stall.observe(progress, now) {
+#   +            self.store.note_give_up(progress);
+#   +            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+#   +            return Err(Error::Busy(limit));
+#   +        }
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall
+test stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall ... FAILED
+thread 'stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall' (176759730) panicked at crates/storage-engine/tests/upload_slots.rs:2744:5:
+assertion `left == right` failed: the tie went to the hand-back
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=56
+RESULT M94: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
+
+## M95 crates/slicefs/src/mount.rs: start_in: no StopEnds for HostRole::Joined around recover_pending
+# the mutant (git diff -U0):
+#   -                        let _stop_ends = matches!(host, HostRole::Joined(_)).then(storage_engine::StopEnds::enter);
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+thread 'mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' (176768167) panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the join start ends at the first signal with no move of the clock: clock at 200ms; not settled: []; loops: [lease-renew (thread lease-renew) waits for 1s; lease-renew (thread lease-renew) waits for 1s; slicefs-flusher (thread slicefs-flusher) waits for 300ms; slicefs-join-1 (thread slicefs-join-1) runs its pass]; sleeps: []; slice waits: [lease-renew until 1s; lease-renew until 1s; slicefs-flusher until 300ms; slicefs-join-1 until 7.2s]
+thread 'mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' (176768166) panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the join start ends at the first signal with no move of the clock: clock at 240ms; not settled: []; loops: [lease-renew (thread lease-renew) waits for 1.04s; lease-renew (thread lease-renew) waits for 1s; slicefs-flusher (thread slicefs-flusher) waits for 300ms; slicefs-join-1 (thread slicefs-join-1) runs its pass]; sleeps: []; slice waits: [lease-renew until 1.04s; lease-renew until 1s; slicefs-flusher until 300ms; slicefs-join-1 until 7.24s]
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 10.72s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=79
+RESULT M95: red
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M96 crates/slicefs/src/commit_timer.rs: commit: no stop mapping at the cut (the raw error of the cut passes)
+# the mutant (git diff -U0):
+#   -    let cut = cut.map_err(|e| stop_or(fs, e))?;
+#   +    let cut = cut?;
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot
+test patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot ... FAILED
+thread 'patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot' (176782520) panicked at crates/slicefs/src/patient_wait_tests.rs:5736:5:
+the reply: commit failed: corrupted data: cut: flush of open file 3 failed: errno 5
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.09s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=82
+RESULT M96: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M97 crates/slicefs/src/commit_timer.rs: commit: no stop mapping at the finish (the raw error of the finish passes)
+# the mutant (git diff -U0):
+#   -    let outcome = fs.commit_cut_finish_outcome(cut).map_err(|e| stop_or(fs, e))?;
+#   +    let outcome = fs.commit_cut_finish_outcome(cut)?;
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits
+test patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits ... FAILED
+thread 'patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits' (176792019) panicked at crates/slicefs/src/patient_wait_tests.rs:8847:5:
+a finish that the stop ends must give the stop error (Interrupted, the stop reason), not Io(Custom { kind: Other, error: "the call was stopped" })
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=77
+RESULT M97: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M98 crates/slicefs/src/commit_timer.rs: stop_or: no busy check (a busy error becomes the stop error)
+# the mutant (git diff -U0):
+#   -    if !matches!(e, MetaError::Busy { .. }) && ended_by_stop(fs) { stopped_error("commit", STOP_WHY) } else { e }
+#   +    if ended_by_stop(fs) { stopped_error("commit", STOP_WHY) } else { e }
+$ cargo +1.101.0 test -p slicefs --lib -- commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop
+test commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop ... FAILED
+thread 'commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop' (176799480) panicked at crates/slicefs/src/commit_timer.rs:636:9:
+a busy error keeps its type
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.71s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=77
+RESULT M98: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M88 crates/slicefs/src/commit_timer.rs: commit: no stop mapping at the pre-gate sync (the stopped sync goes on to the cut)
+# the mutant (git diff -U0):
+#   -        Err(_) if ended_by_stop(fs) => return Err(stopped_error("commit", STOP_WHY)),
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error
+test patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error ... FAILED
+thread 'patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error' (176853769) panicked at crates/slicefs/src/patient_wait_tests.rs:8537:5:
+a commit whose pre-gate sync the stop ended must end there, not ask for the exclusive gate and go on to the cut
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=76
+RESULT M88: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M90 crates/slicefs/src/filesystem.rs: final_unit: drop the HandBack scope before final_gave_up
+# the mutant (git diff -U0):
+#   +        drop(_bound);
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' (176864159) panicked at crates/slicefs/src/patient_wait_tests.rs:9050:5:
+no-wal on a full store: the final commit must end within (N + 2) x 1s plus one hand-back turn and one step (5s), below the stall limit 7s, not at 9s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.24s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=82
+RESULT M90: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+# BASE addendum 2 (tests of cc1e8ee6, 2027-01-02T08:34Z, on code head 09dc51a3, no mutation): the sharper M88 test and the new M90 test pass on the code
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.16s
+rc=0 secs=1
+
+## TALLY
+# M72-M92: the 21 mutants of the plan table. M93-M98: added after the plan table, from the notes of plans 01, 04 and 05 (numbered after M92, no gaps):
+#   M93 (plan 01: the D-02 flush guard needs a mutant that keeps only the stop-flag test), M94 (plan 01: the tie test),
+#   M95 (plan 05 item B: the StopEnds scope of a joined replay), M96 and M97 (plan 04: the cut and finish sites of the stop mapping; M88 is the pre-gate sync site),
+#   M98 (plan 04: the busy check of stop_or).
+# first runs that were not red: M81 and M82 (a wrong module path in the filter, no test ran; red with the right path),
+#   M88 and M90 (real survivors; the sharper test and the new test of commit cc1e8ee6 kill them on the second run).
+# a listed killer that stays green: M77 with stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit (equivalent for that test, see the note under M77);
+#   M90 with stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy (its store is free at the give-up).
+# tally: 27 mutants, 27 red, 0 survived
+| M | file | break | red test |
+|---|------|-------|----------|
+| M72 | crates/storage-engine/src/writer.rs | flush_turn: no StopEnds check | stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop |
+| M73 | crates/storage-engine/src/writer.rs | flush_turn: hand-back read with no stop-flag condition | stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop |
+| M74 | crates/storage-engine/src/writer.rs | flush_turn: no hand-back branch | stop731_a_flush_after_the_stop_hands_back_at_the_bound; stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit |
+| M75 | crates/storage-engine/src/writer.rs | flush_turn: StopEnds check after the hand-back branch | stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop |
+| M76 | crates/slicefs/src/filesystem.rs | final_unit: no HandBack scope | stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log; stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress; stop731_a_second_final_try_does_not_store_the_stored_steps_again |
+| M77 | crates/slicefs/src/filesystem.rs | stop_bound: <= in place of < | stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall |
+| M78 | crates/slicefs/src/filesystem.rs | stop_bound: no stop-flag check | stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall; stop731_a_shutdown_with_no_stop_keeps_the_stall_limit |
+| M79 | crates/slicefs/src/handlers.rs | retry_busy_with: the final retry keeps stall_limit | stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log |
+| M80 | crates/slicefs/src/filesystem.rs | final_limit: always stall_limit | stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log |
+| M81 | crates/slicefs/src/mount.rs | start_first: no set_unmount_limit | mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount |
+| M82 | crates/slicefs/src/mount.rs | MountJoiner::join: no set_unmount_limit | mount::join_tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount |
+| M83 | crates/slicefs/src/fuse_callbacks.rs | request_scope: no StopEnds (None in the pair) | stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio; stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio; stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits |
+| M84 | crates/slicefs/src/retry.rs | run_attempt: no StopEnds | stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell |
+| M85 | crates/slicefs/src/flusher.rs | spawn_flusher: no StopEnds | stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it |
+| M86 | crates/slicefs/src/filesystem.rs | flush_step: no Stopped arm | stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it |
+| M87 | crates/slicefs/src/commit_timer.rs | spawn_commit_timer: no StopEnds | stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop |
+| M88 | crates/slicefs/src/commit_timer.rs | commit: no stop end at the pre-gate sync | stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error (sharper, commit cc1e8ee6) |
+| M89 | crates/slicefs/src/ctl.rs | commit: no StopEnds around commit_retrying | stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop; wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot |
+| M90 | crates/slicefs/src/filesystem.rs | final_unit: HandBack dropped before final_gave_up | stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound (new, commit cc1e8ee6) |
+| M91 | crates/slicefs/src/filesystem.rs | final_unit: also StopEnds | stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log; stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy |
+| M92 | crates/slicefs/src/fuse_callbacks.rs | request_scope: leaks one StopEnds | stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy |
+| M93 | crates/storage-engine/src/writer.rs | flush_turn: stop check reads only the stop flag | stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop |
+| M94 | crates/storage-engine/src/writer.rs | flush_turn: hand-back before the stall check | stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall |
+| M95 | crates/slicefs/src/mount.rs | start_in: no StopEnds for a joined replay | mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log; mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log |
+| M96 | crates/slicefs/src/commit_timer.rs | commit: no stop mapping at the cut | wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot |
+| M97 | crates/slicefs/src/commit_timer.rs | commit: no stop mapping at the finish | stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits |
+| M98 | crates/slicefs/src/commit_timer.rs | stop_or: no busy check | commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop |

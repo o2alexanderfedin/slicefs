@@ -641,7 +641,10 @@ impl Default for RetryOpts {
 /// these:
 /// - `heed_stop: false`: the stop flag of the store ends neither the retry
 ///   nor a pause (the `Patience` of `Patience::start_retry` with `heed_stop` false), so the
-///   retry ends only at the stall (or a shut down, a deadline);
+///   retry ends only at its limit (or a shut down, a deadline). The limit is
+///   `SliceFsFilesystem::final_limit`: the unmount limit after a stop when
+///   it is below the stall limit, else the stall limit (the final commit,
+///   D-05 of Phase 73.1);
 /// - `heed_shutdown: false`: a shut-down file system does not end it;
 /// - `busy_by_result: true`: a result is busy when `failed` says so, with
 ///   no read of the busy mark of the thread (a typed busy error such as
@@ -656,7 +659,11 @@ pub fn retry_busy_with<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, m
     // The stall starts before the first attempt.
     // A retry that starts after a give-up of the store with no progress
     // since then gives up after its first attempt (plan 71-18).
-    let mut p = Patience::start_retry(fs.content(), fs.stall_limit(), crate::request::deadline(), opts.heed_stop);
+    // The final commit (`heed_stop` false) ends at `final_limit`: the
+    // unmount limit after a stop when it is below the stall limit (D-05 of
+    // Phase 73.1). `Patience` reads it once; `destroy` sets the stop first.
+    let limit = if opts.heed_stop { fs.stall_limit() } else { fs.final_limit() };
+    let mut p = Patience::start_retry(fs.content(), limit, crate::request::deadline(), opts.heed_stop);
     let nap = SyncWait::default();
     let busy = fs.busy_counters();
     let mut pause = crate::retry::PAUSE_MIN;

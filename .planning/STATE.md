@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 73
-current_phase_name: "Close #170 and docs"
-status: executed, awaiting verify and ship
-stopped_at: Completed 73-06-PLAN.md
-last_updated: "2027-01-01T14:21:04.248Z"
-last_activity: 2027-01-01
-last_activity_desc: "73-06 complete: one comment on #170 (issue stays open), phase 73 executed, branch pushed, no PR"
-state_head: 6277085ecb2949e6b5b0498daac175801e8b2d16
+current_phase: "73.1"
+current_phase_name: A stop bounds every slot wait
+status: verified (Phase 73.1 passed 7/7; not merged, no PR)
+stopped_at: Completed 73.1-10 (all gates again on the code head 73137a44, no PLAN file)
+last_updated: "2027-01-02T10:55:00.000Z"
+last_activity: 2027-01-02
+last_activity_desc: "73.1-10 complete: on H=73137a44 51 local gates pass (clippy result=ok, fn stop731_ 48), Linux run.sh all exit 0 (4052 tests), coverage 95.63 over the 95.00 floor (3912 tests); no flake; next: verify phase 73.1"
+state_head: 14162327b9bd74aaad09b40eb221ccb1fb895f01
 progress:
-  total_phases: 7
+  total_phases: 8
   completed_phases: 7
-  total_plans: 55
-  completed_plans: 55
+  total_plans: 63
+  completed_plans: 63
   percent: 100
 ---
 
@@ -25,9 +25,11 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-23)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 68 — Stall primitive and progress sources
+**Current focus:** Phase 73.1 — A stop bounds every slot wait
 
 ## Current Position
+
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5, 9be62a71): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound). 73.1-03 done (cc8c04f8, caeec4d7, bf5e6e87): request jobs and parked attempts end their slot wait at the stop with EIO (D-06; StopEnds in request_scope and run_attempt, RequestScope unchanged); the triage sweep changed no test. 73.1-04 done (7dda6124, e9e92fa2, e5e02030, b0089b34): the flusher, the commit timer and root commit end their slot wait at the stop (FlushStep::Stopped counts nowhere; a stopped commit gives the stop error, not Corrupted; wr01 counts hand-backs from its arm); owner finding W17: the replay of a joined mount after the first signal keeps the stall rule and the process exit waits for it (log safe). 73.1-05 done (1ba21088, bf4a5fc2, 0b241913, 1533c638, 66134d91, 9b6fdb08): the D-10 give-up matrix for flush-on-fsync, periodic (log kept, busy, replay works: no defect) and no-wal ((N + 2) bounds, exit 1); the store close at the unmount ends at the bound; D-08 tests (two mounts, two stores); the commit path with progress; W17 option (a): start_in runs the replay of a joined root in StopEnds; the collector round has no slot wait, so no change (owner item: a slow backend call of the collector can delay the exit). 73.1-06 done (2129275e, e3657915, 2cb23a3d): the user docs, design docs and whats-new state the stop rule through af:plain (two-wait stop, 6.4 MiB/s at the 5 s default, no-wal (N + 2) x bound, EIO at the stop, mount::start keeps the stall limit); 73.1-WAITS-DELTA.md (W17 is a changed row; collector unchanged, backend call in flight); no code comment needed a change. 73.1-07 done (8a5c1701, f792eec6, cc1e8ee6, 14162327): the mutation check, 27 mutants M72-M98 (21 planned plus M93-M98 from the notes of plans 01, 04, 05), all red; M88 (the early stop end of a commit) and M90 (the HandBack scope over final_gave_up) survived first, then a sharper test and the new test stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound kill them; no production change; plan 08 must count 27 red, not 21. 73.1-08 done (b27f3e64, 176764c7, ed11c876, 8252111a, f1322250): mutants M99 (stop_own, D-08) and M100 (chunk-store Stopped not busy) red; M77 ruled equivalent for the equal-limit guard (higher-order M101 red by the killers of its halves, the guard stays green on it; M102 red by the guard); the exit 75 help through af:plain ("if that limit is shorter"), so H=176764c7; on H 49 local gates pass, Linux run.sh all exit 0 (4049 tests), coverage 95.63 over the 95.00 floor; STALL-04 complete, validation signed off; no flake. 73.1-09 done (d43e10f7, 53df9e2f, 7ba46bbb, 97e1a133, b5811e98, 8eb4c10f, 0a8f7c82, 73137a44, e7138cb1; no PLAN file, the orchestrator prompt is the plan): the texts of owner notes (g) and (h) fixed (no-wal give-up "no pack upload ended for <limit>", joined replay and its commit name the stop), mount --help and commands.md name the unmount bound, config/limits/request-handling/README match the code (no collector slot wait, D-15 each try, exit 75 at the unmount), M103-M114 (M114 survived on two sites, cured by 73137a44; every mutant of the final code red); code head 73137a44. 73.1-10 done (c9e9ca3a; no PLAN file): all gates again on H=73137a44: 51 local gates pass (clippy result=ok, slicefs lib 1025, slicefs-cli lib 101, fn stop731_ 48, cli.rs only help text, doc comment and one test), Linux run.sh all exit 0 (4052 = 4049 + 3 tests), coverage 95.63 over the 95.00 floor (nextest 3912 = 3909 + 3); no flake. Verification passed 7/7 (73.1-VERIFICATION.md, 4b626102); the 73.1-08 Task 2 proof override accepted by the orchestrator (reversible test-record choice). Open owner notes (design limits): Route A (mount::start gets no bound), no-wal (N + 2) x bound, 5 s default needs about 6.4 MiB/s per pack, collector exit delay by a backend call, upload-thread join and S3 120 s call limit not bounded, D-06. Next: owner review, then PR.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
@@ -172,6 +174,11 @@ Last activity: 2027-01-01 — 73-06 complete (one af:plain comment on #170; reco
 | Phase 73 P04 | 75min | 2 tasks | 2 files |
 | Phase 73 P05 | 20min | 3 tasks | 7 files |
 | Phase 73 P06 | 20min | 2 tasks | 6 files |
+| Phase 73.1 P01 | 45min | 3 tasks | 7 files |
+| Phase 73.1 P02 | 55min | 3 tasks | 8 files |
+| Phase 73.1 P04 | 55min | 3 tasks | 6 files |
+| Phase 73.1 P05 | 70min | 5 tasks | 5 files |
+| Phase 73.1 P06 | 10min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -388,6 +395,20 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 73]: 73-04: H = 02543a3b (head of 73-03); 28 local gates, run.sh all exit 0, coverage floor 95.00 ok (workspace 95.61); no flake, no fix commit
 - [Phase 73]: 73-06: one comment on #170 after COMMENT=allowed, #170 left open for the owner; REQUIREMENTS DOC-01..03 complete, COND-01 not needed; owner options slot_yields stats key and WINDOW process global not done
 - [Phase 73]: 73-05: FAST=PASS and SLOW=PASS on H (no EIO, flusher_errors=0, every busy counter 0); the first two probes failed by a method fault (control on the same file), fixed; COND-01 not needed (max_dirty 66 of ceiling 152); COMMENT=allowed for 73-06
+- [Phase 73.1]: 73.1-01: flush_turn reads StopEnds+stop (Stopped) after the lost lease, and the thread hand-back only after a stop (Busy(y), slot_wait+1, slot_yields+1, no give-up); stall keeps priority
+- [Phase 73.1]: 73.1-02: Route A - only run_mount and its joins set mount.unmount_limit on the file system; programs that call mount::start directly get no bound (owner note)
+- [Phase 73.1]: 73.1-02: the final commit bound is stop_bound = unmount limit only when the stop flag is set and the limit is below the stall limit; final_limit feeds the retry and the destroy lines (D-04, D-05)
+- [Phase 73.1]: 73.1-03: D-06 entered only in request_scope and run_attempt (StopEnds next to the deadline scope); the public RequestScope is unchanged, so direct RequestScope::enter callers outside slicefs keep the old behavior
+- [Phase 73.1]: 73.1-04: the stop classification (FlushStep::Stopped, the stop error of commit_timer::commit) needs the stop flag AND StopEnds::current(), so the final commit and the first commit of a mount start keep their error types
+- [Phase 73.1]: 73.1-04: StopEnds for the whole flusher and commit timer threads (they never run the final commit) and around commit_retrying only in ctl::commit; the fence cut of file_fence gets no stop mapping (file_fence drops the error to EIO)
+- [Phase 73.1]: 73.1-05: W17 option (a): start_in runs recover_pending of a joined root (HostRole::Joined) in StopEnds; the first root keeps its rule (it replays before its signal handler)
+- [Phase 73.1]: 73.1-05: no StopEnds for the collector: a round has no slot wait (one-thread writer, copies in ordinary packs uploaded by the round thread); its exit delay is a backend call in flight (owner item)
+- [Phase 73.1]: 73.1-06: user docs say the slot waits end within one second at the stop (SLOT_WAKE slice), not at once; commands.md and README keep 'not the final commit deadline' (owner item)
+- [Phase 73.1]: 73.1-07: M88 stays the pre-gate sync site; the cut and finish sites of the stop mapping are M96/M97; the mutation tally is 27 mutants (M72-M98), all red
+- [Phase 73.1]: 73.1-08: M77 is equivalent for the equal-limit guard test (same control line); the guard sees M77 + the slot_turn tie (M102); tally 29 first-order mutants M72-M100, all red
+- [Phase 73.1]: 73.1-08: the exit 75 help says "if that limit is shorter" (af:plain); the final code head is H=176764c7
+- [Phase 73.1]: 73.1-09: the no-wal lost-end text is fixed in filesystem.rs (final_commit_error), not in slicefs-traits busy_text, which stays true for a park hand-back
+- [Phase 73.1]: 73.1-09: from the code a collector round has no slot wait (store_new uploads on the round thread); the docs no longer list it
 
 ### Pending Todos
 
@@ -428,6 +449,7 @@ None.
 - v2.6 roadmap: 8 phases (44-51) is above the standard band of 4-6. The owner order is serial and fixed, and each step is a different kind of work: engine fixes, test clock, new test suite, GC and index, remote layout, release. The remote layout (8 requirements) is two phases, split at the OBJ-08 decision gate (the owner allowed one or two). If fewer phases are wanted, the folds are 45+46 (virtual time and the in-process suite), 48+49 (remote layout) and 50+51 (release); the fold of 50+51 puts the owner inputs of REL-06 on the whole release. DOCF-01 (#398) sits in Phase 50, before the release and next to the README and man page that the archives carry.
 - v2.8 roadmap: 6 phases (57-62), the top of the standard band of 4-6. The owner order is fixed: #709, then #160 and #164, then #92, then #110. #160 and #164 are two phases because GUIDE-04 documents `slicefs report` (RPT-01) and the check of `commands.md` needs the command to exist; the possible fold is 58+59 (8 requirements). #92 is split in two as the owner allowed: Phase 60 (sessions, gate, log, lock) ends with a guard (no GC while more than one root is mounted) so that it is a safe stop, and Phase 61 holds the GC cut, crash replay, unmount and signals, and `root list`. #110 is a phase of 2 requirements because it touches only a benchmark and a design doc; it is independent and can run in parallel with any phase. Research is likely needed for Phases 57, 60 and 61.
 - v2.10 roadmap: 7 phases (67-73), above the standard band of 4-6. The research build order is kept: evidence (67), `Stall` primitive (68), patient waiters (69), engine slot wait #734 (70), release, replay and commit #422 (71), step fallback #655 (72), close #170 and docs (73). Each requirement category (EVID, STALL, WAIT, ENG, REL, STEP, DOC) is one phase, so each phase has one kind of change and its own virtual-time tests. Possible fold: 68+69 (the primitive has no user-visible effect until the waiters use it; the fold gives 6 phases and 7 requirements in one phase). Phase 72 depends on 67 and 69 only and can run in parallel with 70 and 71. STEP-02 is in 72 because the fallback counter has nothing to count before the fallback exists. STALL-01 ("the only time rule") is built in 68 and checked as a whole in 73. The fix for a ZERO manifest digest, if EVID-04 proves it, has no requirement ID; it is a conditional item of 71. COND-01 (`CreditGate`) is a conditional item of 73 and is not counted in the 23. Research flags: Phase 67 (the S7 run and the split of `finish_inner`; the cause of the 45.6 s commit is unknown), Phase 70 (check `storage/shared.rs` and `storage-s3/shared.rs` for a hidden wait that the stall rule would hide; progress is a whole pack), Phase 71 (release retry shape, park or loop; whole-commit retry after a made cut needs proof in the crash suite), Phase 72 (spike first: a locked step against a single-publisher token; if the locked step blocks a reader of the same file or a queued commit beyond the stall limit, use the token plus a flush exclusion), Phase 73 (a design review of `CreditGate` only if it is built). Phases 68 and 69 need no research.
+- Phase 73.1 inserted after Phase 73: A stop bounds every slot wait (owner decision 2027-01-01, supersedes Phase 70 D-04; STALL-04) (URGENT)
 
 ## Deferred Items
 
@@ -482,8 +504,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-01T14:21:02.465Z
-Stopped at: Completed 73-06-PLAN.md
+Last session: 2027-01-02T10:55:00.000Z
+Stopped at: Completed 73.1-10 (all gates again on the code head 73137a44)
 Resume file: None
 
 ## Operator Next Steps

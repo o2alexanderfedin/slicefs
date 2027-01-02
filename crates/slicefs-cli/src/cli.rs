@@ -71,9 +71,10 @@ Exit status:
   1    the command failed
   2    the command line is wrong
   75   the store is busy: no pack upload ended for the time of the
-       stall limit. Nothing is lost; run the command again later. A
-       mount that exits 75 keeps its write log, and the next mount
-       replays it";
+       stall limit. After a stop, the final commit of a mount uses
+       mount.unmount_limit if that limit is shorter. Nothing is lost;
+       run the command again later. A mount that exits 75 keeps its
+       write log, and the next mount replays it";
 
 /// The exit status block of `store create`. It has no 75: the command
 /// never waits on a busy store (plan 71-16). It puts one object, and its
@@ -280,8 +281,9 @@ pub enum Cmd {
     /// attempts forced teardown and a final commit. A busy macOS FSKit mount may remain
     /// mounted after exit (issue #786). Programs using a stopped mount get I/O errors.
     /// The key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT` sets
-    /// the wait, not the final commit deadline. A second signal stops the process
-    /// immediately. The mounts that still run get no final commit. Recorded writes
+    /// this wait. After a stop, the final commit gives up when no pack upload ends for
+    /// that time, if that time is shorter than the stall limit. A second signal stops
+    /// the process immediately. The mounts that still run get no final commit. Recorded writes
     /// replay at the next mount. A signal to a later `slicefs mount` ends only the
     /// mount of that command.
     #[command(after_help = BUSY_EXIT_HELP)]
@@ -1748,6 +1750,24 @@ mod tests {
                 assert!(help.contains(text), "slicefs {}: no {text:?} in:\n{help}", path.join(" "));
             }
         }
+    }
+
+    /// Plan 73.1-09: the help of `mount` names the bound of the final commit
+    /// after a stop (`mount.unmount_limit`, when it is shorter than the stall
+    /// limit), not "not the final commit deadline".
+    #[test]
+    fn mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("mount").expect("a mount command").render_long_help().to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for text in [
+            "`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets this wait.",
+            "After a stop, the final commit gives up when no pack upload ends for that time, if that time is shorter than the stall limit.",
+        ] {
+            assert!(flat.contains(text), "no {text:?} in:\n{help}");
+        }
+        assert!(!flat.contains("not the final commit deadline"), "{help}");
     }
 
     /// Plan 71-16: `store create` never waits on a busy store, so its help

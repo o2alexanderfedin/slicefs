@@ -299,6 +299,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
 - [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
 - [x] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store (completed 2027-01-01)
+- [x] **Phase 73.1: A stop bounds every slot wait (INSERTED)** - after the first stop signal, background slot waits end at once; the final commit and unmount upload waits end when no upload finishes for `mount.unmount_limit` (owner decision 2027-01-01, supersedes Phase 70 D-04; STALL-04) (verified 2027-01-02, not merged)
 
 ### Phase 67: Evidence, counters and red tests
 
@@ -511,6 +512,30 @@ Plans:
 - [x] 73-05-PLAN.md — S7 runs (fast and 40 MiB/s disk) on H, COND-01 not needed
 - [x] 73-06-PLAN.md — the #170 comment, phase summary and records
 
+### Phase 73.1: A stop bounds every slot wait (INSERTED)
+
+**Goal**: After the first stop signal (SIGTERM, SIGINT, SIGHUP, or `destroy`/unmount), no wait for a free upload slot lasts up to the stall limit (`slot_stall`, 60 s). Background slot waits end at once and leave their data dirty for the final commit. The final commit's slot wait and the unmount's upload waits end when no upload finishes for `mount.unmount_limit` (default 5 s). Owner decision 2027-01-01 ("Use mount.unmount_limit"); it supersedes Phase 70 decision D-04.
+**Depends on**: Phase 73
+**Requirements**: STALL-04
+**Success Criteria** (what must be TRUE):
+  1. After the first stop signal, the flusher, the timer commit and every other background slot wait end at once; their data stays dirty and the final commit stores it.
+  2. The final commit's slot wait and the unmount's upload waits (store `sync`/`flush`/`close`, the store of open files at unmount) end when no upload finishes for `mount.unmount_limit`, not for the stall limit. The existing give-up paths then apply: write log kept and exit 75 (per-op, flush-on-fsync, periodic), exit 1 with no-wal.
+  3. A write, flush or fsync that is in a slot wait at the stop does not wait longer than that bound.
+  4. No new config key, env variable, flag or public Rust name.
+  5. Tests at every level in virtual time (unit, integration, regression, end to end: a mount stopped with all upload slots full ends its unmount within about `mount.unmount_limit`, keeps the write log and exits 75; with progress, the data is stored), each behavior change red first, and a mutation check.
+  6. `docs/user/config.md`, `docs/user/limits.md`, the design docs that describe D-04, and `docs/releases/whats-new.md` give the new rule (through af:plain).
+**Plans**: 8/8 plans executed, plus the follow-ups 73.1-09 and 73.1-10 (one per wave; the waves are a chain: one worktree, and the slicefs tests build the engine)
+- [x] 73.1-01-PLAN.md — engine: `flush_turn` reads the stop rule (D-03) and, after a stop, the hand-back (D-01); engine docs
+- [x] 73.1-02-PLAN.md — tracer of D-01: the final commit after a stop ends at `mount.unmount_limit` with no progress; Route A wiring; D-04 controls; D-05 lines; progress case
+- [x] 73.1-03-PLAN.md — request jobs and parked attempts end their slot wait at the stop (D-06); triage sweep; Pitfall 1 guard
+- [x] 73.1-04-PLAN.md — flusher (`FlushStep::Stopped`), timer commit and `root commit` end their slot wait at the stop; the stop error; `wr01`
+- [x] 73.1-05-PLAN.md — e2e matrix (flush-on-fsync, periodic, no-wal), store close bound, two mounts (D-08)
+- [x] 73.1-06-PLAN.md — docs through af:plain, whats-new, `73.1-WAITS-DELTA.md`, comment sweep
+- [x] 73.1-07-PLAN.md — mutation check M72-M98 (27 red; M99-M102 of the gaps in 73.1-08: 29 first-order red)
+- [x] 73.1-08-PLAN.md — gates on the final head, Linux `run.sh all` and coverage 95.00, STALL-04 complete
+- [x] 73.1-09 (follow-up, no PLAN file: the orchestrator prompt) — text and docs fixes of owner notes (g), (h): no-wal give-up text, stopped joined replay text, mount --help bound, no collector slot wait in the docs; M103-M114 (M114 cured by one site, 73137a44)
+- [x] 73.1-10 (follow-up, no PLAN file) — all gates again on the code head 73137a44: 51 local gates, Linux `run.sh all` exit 0 (4052 tests), coverage 95.63 (3912 tests)
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -526,4 +551,4 @@ Plans:
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (release v2.8.0, through v2.9) | 2026-12-22 |
 | v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | Complete (release v2.8.0; Phase 66 in the next release) | 2026-12-23 |
-| v2.10 Writes do not fail under load | 67-73 | 55 | In progress (Phase 73 executed, not merged) | - |
+| v2.10 Writes do not fail under load | 67-73.1 | 65 | In progress (Phase 73 executed, not merged; Phase 73.1 verified, not merged) | - |

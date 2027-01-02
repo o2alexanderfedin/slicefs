@@ -1,0 +1,71 @@
+# 73.1-09 red runs. Each block: the new or sharper tests run on the old behavior, then the change, then the green run.
+# Base HEAD 3f018fcf6f1e57c2957ec81b551e7b38543d5236.
+
+# Fix 1: the no-wal final commit that was not made says "the store is busy; try the call again" (exit 1, not busy)
+# step A (no behavior change): the two lost-end texts of final_try build the commit error with a new private helper
+#   final_commit_error(e, final_limit()) that still returns e.to_string(); the unit test and the e2e assertion are added
+# run: cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' panicked at crates/slicefs/src/filesystem.rs:7651:9:
+assertion `left == right` failed: the hand-back at the bound
+  left: "the store is busy; try the call again"
+ right: "no pack upload ended for 1 s"
+stop731 no-wal on a full store: committed=false took=3s gave_up=1 busy_record=false busy=false failure=Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (the store is busy; try the call again), so all changes since the last commit are lost"); end=Err(...same text...)
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' panicked at crates/slicefs/src/patient_wait_tests.rs:9056:5:
+no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (the store is busy; try the call again), so all changes since the last commit are lost
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.17s
+error: test failed, to rerun pass `-p slicefs --lib`
+# semantic assessment: both target tests ran and failed on the planned text assertion (the old busy words), not on a build, setup or timing fault. Valid red.
+# change: final_commit_error gives "no pack upload ended for <stall, else final_limit()>" for MetaError::Busy, else e.to_string()
+# green: cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit patient_wait_tests::stop731_no_wal_ filesystem::tests
+test result: ok. 146 passed; 0 failed; 0 ignored; 0 measured; 878 filtered out
+
+# Fix 2: a stopped joined replay says "... did not replay: errno 5 ..." and the commit after it says "I/O error: the call was stopped"
+# HEAD d43e10f7 + the sharper assertions in stop731_joined_recovery_at_the_signal (mount.rs), no code change
+# run: cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_a_joined_
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+stop731 joined recovery at the first signal (CommitAfterReplay): Err(("commit after replay failed: I/O error: the call was stopped; the lease of the branch stays, as after a crash: ...", Typed { busy: false, meta_busy: None })) at +0ns (slot wait left Some(7s)); rig None; a ended true; next start sees the change: Ok(true), ended true
+thread 'mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/mount.rs:7477:9:
+CommitAfterReplay: the error must name the stop (commit after replay failed: the commit after replay was not made: a stop signal came while the store was busy; ): commit after replay failed: I/O error: the call was stopped; the lease of the branch stays, as after a crash: ...
+thread 'mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/mount.rs:7477:9:
+Replay: the error must name the stop (write log replay failed: a stop signal came while the store was busy; the write log stays as it was): write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: ...
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 1.02s
+# semantic assessment: both target tests ran to the end of their rig (stop at +0 ns, not busy, lease kept, later start sees the change) and failed only on the new text assertion. Valid red.
+# change: commit_timer: STOP_WHY and ended_by_stop pub(crate), new pub(crate) stop_or_unit(fs, what, e) (stop_or calls it with "commit");
+#   mount.rs recover_pending: a non-busy replay error with ended_by_stop gives STOP_WHY in place of its text (the error stays the source);
+#   the commit after replay error goes through stop_or_unit(fs, "commit after replay", e)
+# note: the stop error is MetaError::Io, whose text starts "I/O error: " (as the stop error of root commit and of the retry at a stop);
+#   the commit assertion was changed to that prefix after the first green try; the red run above fails on the new prefix too
+# green: cargo +1.101.0 test -p slicefs --lib -- mount:: commit_timer::
+test result: ok. 148 passed; 0 failed; 0 ignored; 0 measured; 876 filtered out
+
+# Fix 3a: the slicefs mount --help sentence "sets the wait, not the final commit deadline" does not name the bound of the final commit after a stop
+# HEAD 53df9e2f + the new test cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop (help text unchanged)
+# run: cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests::mount_help_names
+test cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop ... FAILED
+thread 'cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop' panicked at crates/slicefs-cli/src/cli.rs:1767:13:
+no "`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets this wait." in:
+(the whole mount help follows; it has "... sets the wait, not the final commit deadline ...")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 100 filtered out; finished in 0.01s
+# semantic assessment: the target test ran and failed on the first planned text assertion. Valid red.
+# change: cli.rs mount doc comment (af:plain final text of plan 09, item 4)
+# green: cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests : 58 passed, 0 failed
+# docs: cargo +1.101.0 build -p slicefs-cli --bin slicefs; docs-check.py commands --write target/debug/slicefs (27 command paths); docs-check.py commands target/debug/slicefs: ok
+
+# Fix 2 follow-up (GUARD, no behavior change): the condition of the replay text is the private helper
+#   commit_timer::stopped_not_busy(fs, e) (pub(crate)), so its busy check has a unit test
+#   (commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error). No red run: the
+#   behavior came with 53df9e2f; the mutation check (M110) shows that the test sees a break of the busy check.
+# green: cargo +1.101.0 test -p slicefs --lib -- commit_timer:: mount::tests::stop731_a_joined_ mount::tests::recover_pending : 13 passed, 0 failed
+
+# Fix 1 follow-up: the full slicefs lib run found one older test that pinned the old words of the other lost-end branch
+# run: cargo +1.101.0 test -p slicefs --lib (the local checks)
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... FAILED
+thread 'patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy' panicked at crates/slicefs/src/patient_wait_tests.rs:6635:5:
+test result: FAILED. 1024 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+# the text on the code of d43e10f7: "the final commit at the unmount failed (no pack upload ended for 2 s); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)"
+#   (the stall of its wait, SHORT_SLOT_STALL 2 s; no stop). The test asserted "the final commit at the unmount failed (the store is busy".
+# change (test only): the assertion names the new words with the stall limit and asserts no "try the call again"; the doc comment says so
+# green: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::rel03_with_no_write_log : 1 passed

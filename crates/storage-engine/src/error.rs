@@ -33,7 +33,8 @@ pub enum Error {
     BadInput(String),
     /// A put waited for a free upload slot, and the wait ended. `d` is the
     /// limit that ended it: the stall limit (`Tuning::slot_stall`, no upload
-    /// of the store ended for this time) or the hand-back of the caller (see
+    /// of the store ended for this time) or the hand-back of a caller that
+    /// tries again by itself: a park, or the final commit of an unmount (see
     /// [`crate::HandBack`]). Nothing is lost and the writer works: the same
     /// call can be tried again.
     Busy(std::time::Duration),

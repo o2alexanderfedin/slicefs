@@ -56,8 +56,13 @@ impl Drop for Running<'_> {
 }
 
 /// The flusher loop on the calling thread (tests run it in a scoped
-/// thread): see `flusher_loop`.
+/// thread): see `flusher_loop`. The loop runs in the stop rule
+/// (`storage_engine::StopEnds`, Phase 73.1), as on the flusher thread of
+/// `spawn_flusher`: after a stop signal of the store a step that waits for an
+/// upload slot ends at its next wait turn (`FlushStep::Stopped`). The scope
+/// ends when this returns.
 pub fn run_flusher(fs: &SliceFsFilesystem) {
+    let _stop_ends = storage_engine::StopEnds::enter();
     flusher_loop(fs.flush_ctl(), || {
         flush_pass(fs);
         true
@@ -75,6 +80,14 @@ pub fn run_flusher(fs: &SliceFsFilesystem) {
 /// before the OS runs the new thread: the clock does not know the flusher
 /// yet, so it does not stop for its passes (#489). A thread that ends
 /// before its track does not block the return.
+///
+/// The whole thread runs in the stop rule (`storage_engine::StopEnds`,
+/// Phase 73.1 rule 1): after a stop signal of the store, a step that waits
+/// for an upload slot ends at its next wait turn, as `FlushStep::Stopped`,
+/// and its file keeps its dirty data for the final commit. So
+/// `stop_flusher` does not wait behind a slot wait of up to the stall limit.
+/// This thread never runs the final commit, so the scope stays for its
+/// whole life.
 pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
     let ctl = fs.upgrade().map(|fs| Arc::clone(fs.flush_ctl()));
     let (ready, tracked) = std::sync::mpsc::channel::<()>();
@@ -82,6 +95,7 @@ pub fn spawn_flusher(fs: Weak<SliceFsFilesystem>) -> JoinHandle<()> {
         .name("slicefs-flusher".into())
         .spawn(move || {
             let Some(ctl) = ctl else { return };
+            let _stop_ends = storage_engine::StopEnds::enter();
             let track = ctl.clock.track("slicefs-flusher");
             let _ = ready.send(());
             drop(ready);
@@ -207,7 +221,9 @@ fn tracked_loop(ctl: &Arc<FlushCtl>, track: Option<Box<dyn LoopTrack>>, mut pass
 /// tries the cell in its back-off, in any mode. A step that meets a busy
 /// chunk store (a store wait ended in a busy error, `FlushStep::Busy`, issue
 /// #170) is no failure: it gets the same back-off and counts as `busy`, not
-/// as an error. A stop ends the pass. At
+/// as an error. A step that met the stop of the store in a wait of the stop
+/// rule (`FlushStep::Stopped`, Phase 73.1 D-07) counts nowhere and gets no
+/// back-off. A stop of the flusher ends the pass. At
 /// its end (`FlushCtl::end_pass`, under the flags lock) the pass records
 /// whether no step published although the total
 /// was at or above half the budget (`FlushCtl::empty_pass`):
@@ -291,16 +307,21 @@ fn step(fs: &SliceFsFilesystem, target: &FlushTarget, st: &mut PassStats, tried:
         FlushStep::Freed(_) => {
             st.published += 1;
             target.note_freed();
-            &ctl.published
+            Some(&ctl.published)
         }
         FlushStep::Nothing => {
             st.drops += 1;
-            &ctl.drops
+            Some(&ctl.drops)
         }
         FlushStep::Skipped => {
             st.skips += 1;
-            &ctl.skips
+            Some(&ctl.skips)
         }
+        // D-07 of Phase 73.1: a step that met the stop of the store is no
+        // failure and not busy. No count, no back-off, no line; the file
+        // keeps its dirty data for the final commit. The cell goes in
+        // `tried` below, so this pass does not pick it again.
+        FlushStep::Stopped => None,
         FlushStep::Busy => {
             st.busy += 1;
             // The store is slow (a seal or a sync), not failed: the same
@@ -311,7 +332,7 @@ fn step(fs: &SliceFsFilesystem, target: &FlushTarget, st: &mut PassStats, tried:
                 ts(),
                 target.ino()
             );
-            &ctl.busy
+            Some(&ctl.busy)
         }
         FlushStep::Failed(e) => {
             st.errors += 1;
@@ -323,10 +344,12 @@ fn step(fs: &SliceFsFilesystem, target: &FlushTarget, st: &mut PassStats, tried:
                 ts(),
                 target.ino()
             );
-            &ctl.errors
+            Some(&ctl.errors)
         }
     };
-    counter.fetch_add(1, Ordering::Relaxed);
+    if let Some(counter) = counter {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
     if !matches!(step, FlushStep::Freed(_)) {
         tried.insert(target.ino());
     }

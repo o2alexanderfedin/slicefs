@@ -1231,9 +1231,11 @@ fn eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall() {
     assert_eq!(r.a.slot_yields(), 0, "the tie went to the hand-back");
 }
 
-/// D-04: the slot wait does not read the stop flag. A stop of the store
-/// (the own part, as at the end of a mount) does not end it; an upload end
-/// does, with no move of the clock, and the put gives Ok (not `Stopped`).
+/// D-04 of Phase 70, kept by D-02 of Phase 73.1: with no scope of the stop
+/// rule (the engine default), the slot wait does not read the stop flag. A
+/// stop of the store (the own part, as at the end of a mount) does not end
+/// it; an upload end does, with no move of the clock, and the put gives Ok
+/// (not `Stopped`).
 #[test]
 fn eng01_the_slot_wait_does_not_end_at_the_stop_flag() {
     let _dog = watchdog("eng01_the_slot_wait_does_not_end_at_the_stop_flag", DOG);
@@ -1616,6 +1618,37 @@ impl Two {
             .name("flush".to_string())
             .spawn(move || {
                 let got = a.flush();
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// [`Two::flush_a`] inside a scope of the stop rule
+    /// ([`storage_engine::StopEnds`]) on the thread of F (the mirror of
+    /// [`Two::put_a_stop_ends`]).
+    fn flush_a_stop_ends(&self) -> Pending<()> {
+        self.flush_a_in(&[], true)
+    }
+
+    /// [`Two::flush_a`] inside the hand-back scopes `hands` on the thread of
+    /// F (the first one is the outer scope), and with `stop_ends` inside a
+    /// scope of the stop rule too (the mirror of [`Two::put_a_in`]).
+    fn flush_a_in(&self, hands: &[Option<Duration>], stop_ends: bool) -> Pending<()> {
+        self.call_a_in("flush", hands, stop_ends, |a| a.flush())
+    }
+
+    /// Runs `call` on writer A on a new thread named `name`, inside the
+    /// hand-back scopes `hands` and, with `stop_ends`, inside a scope of the
+    /// stop rule.
+    fn call_a_in<T: Send + 'static>(&self, name: &str, hands: &[Option<Duration>], stop_ends: bool, call: impl FnOnce(&Writer) -> Result<T, Error> + Send + 'static) -> Pending<T> {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual, hands) = (self.a.clone(), self.manual.clone(), hands.to_vec());
+        let h = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let _stop_ends = stop_ends.then(storage_engine::StopEnds::enter);
+                let got = in_scopes(&hands, || call(&a));
                 tx.send((got, manual.now())).ok();
             })
             .unwrap();
@@ -2511,4 +2544,246 @@ fn gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_coun
     assert_eq!(r.a.get(&id).unwrap(), data);
     r.a.test_after_write(None);
     r.reads_back(&[data], 0);
+}
+
+// ── Phase 73.1: the waits of `flush` after a stop ────────────────────────────
+
+/// Waits until F waits for a slot of writer A on the clock, so the clock does
+/// not move before F reads its start.
+fn flush_waits(r: &Two, f: &Pending<()>) {
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
+    r.on_clock(f, "the flush");
+}
+
+/// D-03: in a scope of the stop rule ([`storage_engine::StopEnds`]), a stop
+/// of the store ends the wait of a flush for a slot at its next turn, with no
+/// move of the clock: the flush gives `Stopped`, as a put does in
+/// `eng01_a_stop_ends_the_slot_wait_in_a_scope_of_the_stop_rule`. The stop
+/// exit counts no `slot_wait` and no hand-back and marks no give-up: a new
+/// flush right after waits on the clock (it is not stalled at once).
+#[test]
+fn stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop() {
+    let _dog = watchdog("stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let f = r.flush_a_stop_ends();
+    flush_waits(&r, &f);
+    let t = r.manual.now();
+    if let Some((got, at)) = f.now() {
+        panic!("the flush gave {got:?} at {at:?} before the stop");
+    }
+    let (busy, yields) = (r.s.busy.snapshot().slot_wait, r.a.slot_yields());
+    r.s.stop.stop_own();
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush in the scope of the stop rule did not end at the stop");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the flush gave {got:?}: the stop must end it with Stopped");
+    assert_eq!(at, t, "the clock moved before the flush ended");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.s.busy.snapshot().slot_wait, busy, "the stop exit counted a slot_wait");
+    assert_eq!(r.a.slot_yields(), yields, "the stop exit counted a hand-back");
+    assert!(!r.s.in_give_up_at(r.s.activity()), "the stop exit marked a give-up");
+    let f2 = r.flush_a();
+    r.on_clock(&f2, "a flush after the stop exit");
+    if let Some((got, at)) = f2.now() {
+        panic!("a flush after the stop exit gave {got:?} at {at:?}: it must wait for its own stall limit");
+    }
+    r.gate.open();
+    let Some((got, at)) = f2.wait() else {
+        panic!("the flush after the stop exit did not return after the held uploads ended");
+    };
+    assert!(got.is_ok(), "the flush after the stop exit gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// D-03 and D-01: after the stop, the stop rule comes before the hand-back.
+/// On a thread in a scope of the stop rule and in a hand-back scope of 0 s,
+/// with the stop flag set before the call, a put and a flush each give
+/// `Stopped` at their first wait turn, not `Busy(0 s)`. No busy source and
+/// no hand-back counts.
+#[test]
+fn stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop() {
+    let _dog = watchdog("stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.s.stop.stop_own();
+    let t = r.manual.now();
+    let data = noise(730, OBJECT);
+    let p = r.call_a_in("p", &[Some(Duration::ZERO)], true, move |a| a.put(&data));
+    let Some((got, at)) = p.wait() else {
+        panic!("the put in the scope of the stop rule did not end at its first turn");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?} at {at:?}: the stop rule must win over the hand-back");
+    let f = r.flush_a_in(&[Some(Duration::ZERO)], true);
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush in the scope of the stop rule did not end at its first turn");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the flush gave {got:?} at {at:?}: the stop rule must win over the hand-back");
+    assert_eq!(at, t, "the clock moved");
+    assert_eq!(r.a.slot_yields(), 0, "a stop exit counted a hand-back");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a stop exit counted a busy source");
+    r.reads_back(&[], 0);
+}
+
+/// D-02 (the default of D-04 of Phase 70 stays): with no scope of the stop
+/// rule, a flush does not read the stop flag. With the flag set, the flush
+/// waits for a slot past several clock steps below the stall limit; it ends
+/// with Ok only when the held uploads end. No busy source counts.
+#[test]
+fn stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop() {
+    let _dog = watchdog("stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.s.stop.stop_own();
+    let f = r.flush_a();
+    flush_waits(&r, &f);
+    let start = r.manual.now();
+    let past = start + STEP * 10;
+    for _ in 0..10 {
+        r.manual.advance(STEP);
+    }
+    until(&|| format!("the flush did not read the clock at {past:?}"), || r.spy.first_read_from(f.id, past).is_some());
+    if let Some((got, at)) = f.now() {
+        panic!("the flush gave {got:?} at {at:?}: with no scope the stop flag must not end the flush");
+    }
+    r.gate.open();
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush did not return after the held uploads ended");
+    };
+    assert!(got.is_ok(), "the flush gave {got:?} at {at:?}: with no scope the stop flag must not end the flush");
+    assert_eq!(r.a.slot_yields(), 0, "a flush with no hand-back counted on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
+    r.reads_back(&[], 0);
+}
+
+/// D-01 (engine part): after the stop, a flush reads the hand-back of its
+/// thread, as a put does. The stop flag is set before the call, the thread of
+/// F is in a hand-back scope of 5 s (no scope of the stop rule), and no
+/// upload ends. F still waits one step before the hand-back, and gives
+/// `Busy(5 s)` at exactly 5 s after its first wait turn. The hand-back counts
+/// once on `busy.slot_wait` and once on `slot_yields`, and it is no give-up
+/// of the store (as `gu03_a_hand_back_is_no_give_up` checks for a put).
+#[test]
+fn stop731_a_flush_after_the_stop_hands_back_at_the_bound() {
+    let _dog = watchdog("stop731_a_flush_after_the_stop_hands_back_at_the_bound", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.s.stop.stop_own();
+    let f = r.flush_a_in(&[Some(HAND_BACK)], false);
+    flush_waits(&r, &f);
+    let start = r.manual.now();
+    let before = start + HAND_BACK - STEP;
+    r.manual.advance(HAND_BACK - STEP);
+    until(&|| format!("the flush did not read the clock at {before:?}"), || r.spy.first_read_from(f.id, before).is_some());
+    if let Some((got, at)) = f.now() {
+        panic!("the flush gave {got:?} at {at:?}, before its hand-back of {HAND_BACK:?}");
+    }
+    r.manual.advance(STEP);
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush did not hand back at {HAND_BACK:?} after the stop");
+    };
+    assert!(
+        matches!(got, Err(Error::Busy(d)) if d == HAND_BACK),
+        "the flush gave {got:?} at {at:?}; after the stop it must give Busy({HAND_BACK:?}) at the hand-back"
+    );
+    assert_eq!(at, start + HAND_BACK, "the flush did not end at the hand-back");
+    assert_eq!(r.spy.first_read_from(f.id, start + HAND_BACK), Some(start + HAND_BACK), "the flush did not read the clock at the hand-back");
+    assert_eq!(r.a.slot_yields(), 1, "the hand-back did not count on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    assert!(!r.s.in_give_up_at(r.s.activity()), "the hand-back of a flush marked a give-up");
+    r.reads_back(&[], 0);
+}
+
+/// D-01: before the stop, a flush does not read the hand-back of its thread
+/// (only a put of a caller with a park hands back then, so the park path does
+/// not change). In a hand-back scope of 5 s with no stop flag, F waits past
+/// 5 s (it reads the clock at 6 s and has not returned), and gives Ok when the
+/// held uploads end. No hand-back counts.
+#[test]
+fn stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop() {
+    let _dog = watchdog("stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let f = r.flush_a_in(&[Some(HAND_BACK)], false);
+    flush_waits(&r, &f);
+    let start = r.manual.now();
+    let past = start + HAND_BACK + STEP;
+    for _ in 0..(HAND_BACK + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    until(&|| format!("the flush did not read the clock at {past:?}"), || r.spy.first_read_from(f.id, past).is_some());
+    if let Some((got, at)) = f.now() {
+        panic!("the flush gave {got:?} at {at:?}: before the stop a flush must not read the hand-back");
+    }
+    r.gate.open();
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush did not return after the held uploads ended");
+    };
+    assert!(got.is_ok(), "the flush gave {got:?} at {at:?} with no stop flag");
+    assert_eq!(r.a.slot_yields(), 0, "a flush before the stop counted a hand-back");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
+    r.reads_back(&[], 0);
+}
+
+/// D-04 (engine part): after the stop, the stall and a hand-back of the same
+/// length end at the same turn of a flush; the stall is checked first, so the
+/// tie goes to the stall, as for a put
+/// (`eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall`). F gives
+/// `Busy(LIMIT)` at exactly the limit, the give-up is marked, and no
+/// hand-back counts.
+#[test]
+fn stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall() {
+    let _dog = watchdog("stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.s.stop.stop_own();
+    let f = r.flush_a_in(&[Some(LIMIT)], false);
+    flush_waits(&r, &f);
+    let start = r.manual.now();
+    flush_stall(&r, &f, true, start);
+    assert_eq!(r.a.slot_yields(), 0, "the tie went to the hand-back");
+    assert!(r.s.in_give_up_at(r.s.activity()), "the stall exit of the tie marked no give-up");
+    r.reads_back(&[], 0);
+}
+
+/// D-08 of Phase 73.1: two stores of one store process share the process
+/// part of the stop flag, and each has its own part (`StopFlag::for_store`,
+/// as the opener of an `App` gives each store it opens). Store B (the store
+/// of writer A of the rig) has both slots held, and a put of writer A waits
+/// for a slot in a scope of the stop rule. The own stop of store A (the end
+/// of another mount) does not end that wait: the put still waits after clock
+/// steps below the stall. The process part (the first signal) then ends it
+/// with `Stopped` at its next turn, with no move of the clock.
+#[test]
+fn stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store() {
+    let _dog = watchdog("stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store", DOG);
+    let mut r = Two::case1();
+    let mut store_a = r.s.clone();
+    store_a.stop = r.s.stop.for_store();
+    r.fill_a();
+    let data = noise(731, OBJECT);
+    let p = r.put_a_stop_ends(&data);
+    r.wait_turn(&p, true);
+    store_a.stop.stop_own();
+    assert!(store_a.stop.is_set() && !r.s.stop.is_set(), "the own stop of store A must not set the flag of store B");
+    let start = r.manual.now();
+    let steps = 3u32;
+    for _ in 0..steps {
+        r.manual.advance(STEP);
+    }
+    let past = start + STEP * steps;
+    assert!(past - start < r.s.t.slot_stall, "the steps stay below the stall");
+    until(&|| format!("the put did not read the clock at {past:?}"), || r.spy.first_read_from(p.id, past).is_some());
+    if let Some((got, at)) = p.now() {
+        panic!("the put of store B gave {got:?} at {at:?} after the own stop of store A: a stop of one store must not end the wait of another");
+    }
+    let t = r.manual.now();
+    store_a.stop.stop_process();
+    assert!(r.s.stop.is_set(), "the process part reaches store B");
+    let Some((got, at)) = p.wait() else {
+        panic!("the put of store B did not end at the first signal (the process part)");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?}: the process stop must end it with Stopped");
+    assert_eq!(at, t, "the clock moved before the put ended");
+    r.reads_back(&[], 0);
 }

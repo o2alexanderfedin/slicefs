@@ -157,12 +157,62 @@ pub(crate) fn retried_result<T>(fs: &SliceFsFilesystem, what: &str, r: Retried<R
         Retried::Done(r) => return r,
         Retried::GaveUp { last, why, .. } => (last, why),
     };
-    let stopped = |why: &str| MetaError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("the {what} was not made: {why}")));
+    let stopped = |why: &str| stopped_error(what, why);
     match why {
         GiveUp::Stalled | GiveUp::Deadline => Err(MetaError::busy(Some(fs.stall_limit()), busy_source(last))),
-        GiveUp::Stopped => Err(stopped("a stop signal came while the store was busy")),
+        GiveUp::Stopped => Err(stopped(STOP_WHY)),
         GiveUp::ShutDown => Err(stopped("the file system shut down while the store was busy")),
     }
+}
+
+/// The reason of the stop error of a commit that a stop signal ended while
+/// the store was busy: at the stop of its busy retry ([`retried_result`]), or
+/// in an upload wait of the stop rule ([`commit`], Phase 73.1).
+pub(crate) const STOP_WHY: &str = "a stop signal came while the store was busy";
+
+/// The stop error of the commit unit `what` (owner answer Q2 of Phase 71: a
+/// stop is not busy): an I/O error of kind `Interrupted` whose text says
+/// that the unit was not made, and `why`.
+fn stopped_error(what: &str, why: &str) -> MetaError {
+    MetaError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("the {what} was not made: {why}")))
+}
+
+/// True when an error of a store call of this thread can be the end of an
+/// upload wait at the stop (Phase 73.1): the stop flag of the store is set and
+/// the thread runs in the stop rule (`storage_engine::StopEnds`: the timer
+/// thread, `root commit`). A thread out of the scope (the final commit) never
+/// gets such an end, so its errors keep their type. The recovery of a
+/// joined root (`mount::recover_pending` in `start_in`) also runs in the
+/// scope.
+pub(crate) fn ended_by_stop(fs: &SliceFsFilesystem) -> bool {
+    fs.stop_flag().is_set() && storage_engine::StopEnds::current()
+}
+
+/// True when the error `e` (not busy: no `MetaError::Busy` in its chain) of
+/// a store call of this thread can be the end of an upload wait at the stop
+/// ([`ended_by_stop`]). The replay of a joined root (`mount::recover_pending`,
+/// plan 73.1-09) then names the stop ([`STOP_WHY`]) in place of the error of
+/// the stopped call. A busy give-up keeps its text and its busy type.
+pub(crate) fn stopped_not_busy(fs: &SliceFsFilesystem, e: &(dyn std::error::Error + 'static)) -> bool {
+    !crate::is_busy_error(e) && ended_by_stop(fs)
+}
+
+/// `e`, or the stop error of a commit when a stop ended an upload wait of the
+/// commit ([`ended_by_stop`]). The engine gives a stopped wait as a plain
+/// I/O error, which the cut and the finish give as `MetaError::Corrupted`;
+/// the stop error says what happened. A busy error keeps its type. A real
+/// error at the same moment is reported as the stop: the edits stay, and the
+/// final commit meets that error again and reports it.
+fn stop_or(fs: &SliceFsFilesystem, e: MetaError) -> MetaError {
+    stop_or_unit(fs, "commit", e)
+}
+
+/// [`stop_or`] for the commit unit `what` (the text of the stop error): the
+/// commit after the replay of a joined root (`mount::recover_pending`, plan
+/// 73.1-09) gives "the commit after replay was not made: ...", as its retry
+/// does at a stop ([`retried_result`]).
+pub(crate) fn stop_or_unit(fs: &SliceFsFilesystem, what: &str, e: MetaError) -> MetaError {
+    if !matches!(e, MetaError::Busy { .. }) && ended_by_stop(fs) { stopped_error(what, STOP_WHY) } else { e }
 }
 
 /// The store error of a busy result, if it has one.
@@ -182,6 +232,15 @@ fn busy_source<T>(last: Result<T, MetaError>) -> Option<std::io::Error> {
 /// `reserve` is the slot reservation of a retry ([`commit_retrying`]): the
 /// pre-gate sync and the cut run in its owner scope (the pause hook between
 /// them does not), and a made cut releases it.
+///
+/// A thread in the stop rule (`storage_engine::StopEnds`: the timer thread and
+/// `root commit`, Phase 73.1) ends an upload wait at the stop signal of the
+/// store. Then the commit gives the stop error of a commit ("the commit was
+/// not made: a stop signal came while the store was busy", `Interrupted`),
+/// not `Corrupted`: a stopped pre-gate sync returns it before the exclusive
+/// gate, and a stopped cut or finish gives it in place of its own error. The
+/// edits stay for the final commit (a failed finish drops its
+/// `PreparedCommit`, which gives the edits back).
 fn commit(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
@@ -209,10 +268,14 @@ fn commit(
         let _own = reserve.map(storage_engine::SlotReservation::enter);
         fs.content().sync()
     };
-    if let Err(e) = synced
-        && chunk_store::is_store_busy(&e)
-    {
-        return Err(metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))));
+    match synced {
+        Err(e) if chunk_store::is_store_busy(&e) => {
+            return Err(metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))));
+        }
+        // The stop ended the sync (Phase 73.1): the cut would meet the stop
+        // under the exclusive gate, so the commit ends here.
+        Err(_) if ended_by_stop(fs) => return Err(stopped_error("commit", STOP_WHY)),
+        _ => {}
     }
     fs.pause(Pause::CommitGateWait);
     // The times of the log line are on the clock of the mount.
@@ -245,17 +308,25 @@ fn commit(
     drop(all);
     let hold = clock.now().saturating_sub(t);
     fs.note_gate_hold(hold);
-    let cut = cut?;
+    let cut = cut.map_err(|e| stop_or(fs, e))?;
     if let Some(r) = reserve {
         r.release();
     }
     fs.pause(Pause::CommitGateReleased);
-    let outcome = fs.commit_cut_finish_outcome(cut)?;
+    let outcome = fs.commit_cut_finish_outcome(cut).map_err(|e| stop_or(fs, e))?;
     Ok(Some((CommitTimes { gate_wait, hold, total: clock.now().saturating_sub(w) }, outcome)))
 }
 
 /// Start the timer thread. It stops at once when `shutdown` is stopped, the store is
 /// dropped, or a commit finds the file system shut down.
+///
+/// The thread runs in the stop rule (`storage_engine::StopEnds`, Phase 73.1
+/// rule 1): after a stop signal of the store, an upload wait of a commit (the
+/// pre-gate sync, or the cut under the exclusive gate) ends at its next turn.
+/// The commit then fails with the stop error and frees the gate, and its edits
+/// stay for the final commit. So the final commit does not wait behind a timer
+/// commit for up to the stall limit. This thread never runs the final commit,
+/// so the scope stays for its whole life.
 pub fn spawn_commit_timer(
     fs: Weak<SliceFsFilesystem>,
     gate: Arc<RwLock<()>>,
@@ -266,6 +337,7 @@ pub fn spawn_commit_timer(
     // moves waits for each pass of this loop, also the first (#489).
     shutdown
         .spawn_loop("slicefs-commit", move |shutdown| {
+            let _stop_ends = storage_engine::StopEnds::enter();
             loop {
                 // A stop wakes the wait at once.
                 if shutdown.wait(interval) {
@@ -563,6 +635,48 @@ mod tests {
     /// (a busy error with no limit), and keeps the store error of the last
     /// try. A stop and a shut down are not busy: `Interrupted`, with a text
     /// that says why.
+    // Phase 73.1: `stop_or` gives the stop error only for a non-busy error of
+    // a thread in the stop rule (`StopEnds`) when the stop flag is set. A
+    // busy error keeps its type; with no stop, or out of the scope (the final
+    // commit), the error passes as it is.
+    #[test]
+    fn stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs_on_disk(dir.path());
+        let other = || MetaError::Corrupted("commit: object sync failed: the call was stopped".into());
+        let is_stop = |e: &MetaError| matches!(e, MetaError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted && io.to_string().contains(STOP_WHY));
+        {
+            let _scope = storage_engine::StopEnds::enter();
+            assert!(matches!(stop_or(&fs, other()), MetaError::Corrupted(_)), "no stop: the error passes");
+        }
+        fs.stop_flag().stop_process();
+        assert!(matches!(stop_or(&fs, other()), MetaError::Corrupted(_)), "out of the scope (the final commit): the error passes");
+        let _scope = storage_engine::StopEnds::enter();
+        assert!(matches!(stop_or(&fs, MetaError::busy_unknown()), MetaError::Busy { .. }), "a busy error keeps its type");
+        let e = stop_or(&fs, other());
+        assert!(is_stop(&e), "in the scope after a stop: the stop error, not {e:?}");
+    }
+
+    // Plan 73.1-09: the replay of a joined root names the stop only for a
+    // non-busy error of a thread in the stop rule after a stop; a busy error
+    // (also in the chain of another error) keeps its text.
+    #[test]
+    fn stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs_on_disk(dir.path());
+        let plain = std::io::Error::other("errno 5");
+        let busy = std::io::Error::other(MetaError::busy(Some(Duration::from_secs(7)), None));
+        {
+            let _scope = storage_engine::StopEnds::enter();
+            assert!(!stopped_not_busy(&fs, &plain), "no stop");
+        }
+        fs.stop_flag().stop_process();
+        assert!(!stopped_not_busy(&fs, &plain), "out of the scope");
+        let _scope = storage_engine::StopEnds::enter();
+        assert!(stopped_not_busy(&fs, &plain), "in the scope after a stop");
+        assert!(!stopped_not_busy(&fs, &busy), "a busy error in the chain keeps its text");
+    }
+
     #[test]
     fn a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy() {
         let dir = tempfile::tempdir().unwrap();

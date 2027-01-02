@@ -1,0 +1,157 @@
+73.1-06 docs log (D-12, SC6). Scratch files stay outside the repository; only their base names are named here.
+
+## config.md
+
+Paragraphs: `mount.unmount_limit` (line 99) and the slot wait paragraph of `mount.stall_limit` (line 109). The keys table row stays.
+
+Steps:
+1. Old paragraphs saved as config-old.md. Draft config-draft.md made from the old text; only the stale sentences changed:
+   - removed: "The key limits only the time that SliceFS waits for programs to close their files. The final commit comes after this time, and the key does not limit the final commit."
+   - added: the key bounds the final commit waits (slot wait, store sync/flush/close, the store of open files at the unmount) when it is below `mount.stall_limit`; the give-up result per WAL strategy; the stop is two waits (unmount wait + 2 s, then the final commit); no-wal (N + 2) x the value; the waits the key does not bound (close join of upload threads, S3 call 120 s); 32 MiB pack, 5 s default = about 6.4 MiB/s.
+   - removed: "The stop signal does not end the wait for a free upload slot. There is one exception. ... That wait ends when an upload ends ..., or at this limit."
+   - added: the callers whose slot wait ends within one second at the stop (requests also in the retry queue, flusher, timer commit, root commit, the replay of a joined mount and its commit); EIO and no confirm for a request; earlier data stays for the final commit; no error count for flusher and timer; root commit gets the stop error; a stopped joined replay keeps log and lease, exit 1; the final commit waits use `mount.unmount_limit` when it is less.
+   - "within one second" and not "at once": a slot wait reads the stop flag at its next slice, and one slice is at most `SLOT_WAKE` = 1 s of real time (crates/storage-engine/src/writer.rs).
+2. af:plain skill invoked on config-draft.md (ASD-STE100 rules of writing-plainly); output saved as config-final.md (long sentences split, no -ing forms, no perfect tense).
+3. `python3 -I scripts/docs-check.py same-facts config-draft.md config-final.md`: same-facts: ok
+4. `python3 -I scripts/docs-check.py same-facts config-old.md config-final.md`: same-facts: ok (no span, link or number of the old text lost)
+5. Final text put into docs/user/config.md lines 99 and 109.
+
+Numbers and sources:
+- 5 s default of `mount.unmount_limit`: crates/slicefs/src/store_host.rs `UNMOUNT_LIMIT` = Duration::from_secs(5)
+- 2 s for the step after the limit: crates/slicefs/src/store_host.rs `FORCE_LIMIT` = Duration::from_secs(2)
+- 60 s stall limit default: crates/slicefs/src/config.rs `STALL_LIMIT_DEFAULT` = Duration::from_secs(60)
+- 10 s hand-back: crates/slicefs/src/retry.rs `SLOT_YIELD` = Duration::from_secs(10)
+- 32 MiB pack: crates/storage-engine/src/store.rs `pack_bytes: 32 << 20`; 2 upload slots: `seals_in_flight: 2`
+- 6.4 MiB/s = 32 MiB / 5 s
+- 120 s S3 call: crates/storage-s3/src/lib.rs `CALL_LIMIT` = Duration::from_secs(120)
+- bound = min(stall limit, unmount limit) only after a stop: crates/slicefs/src/filesystem.rs `stop_bound`, `final_limit` (73.1-02)
+- exit 75 / exit 1 give-up results: 73.1-05 tests `stop731_flush_on_fsync_...`, `stop731_periodic_...`, `stop731_no_wal_...`
+- (N + 2) x bound for no-wal: 73.1-RESEARCH.md section H, D-09; test `stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy`
+- joined replay exit 1, log and lease kept: 73.1-05 item B, tests `stop731_a_joined_replay_...`, `stop731_a_joined_commit_after_replay_...`
+
+Checks:
+- `python3 -I scripts/docs-check.py selftest`: SELFTEST ok
+- `python3 -I scripts/docs-check.py pages docs/user/config.md`: pages: ok
+- `grep -c "does not limit the final commit" docs/user/config.md`: 0
+- `grep -c "unmount_limit" docs/user/config.md`: 3
+
+## limits.md
+
+Lines: the `EIO` row (272), the slow-link floor paragraph (280), way out 2 (285).
+1. Old lines saved as limits-old.md; draft limits-draft.md: the `EIO` row names the slot wait at the stop (data of that request not confirmed, earlier data stays); the floor paragraph gets the second floor after a stop (`mount.unmount_limit`, 5 s, 32 MiB / 5 s = about 6.4 MiB/s, give-up exit 75 with a write log, no-wal loss and exit 1); way out 2 removes "The wait for a free upload slot does not end at the signal. There is one exception: ..." and gives the three rules (request and background slot waits end within one second; the locked step is one case; the final commit and unmount store waits end at `mount.unmount_limit`), the two-wait stop (limit plus 2 s, then the final commit) and the wait the key does not limit (the close waits for backend calls, 120 s on S3).
+2. af:plain skill invoked on limits-draft.md; output limits-final.md.
+3. same-facts limits-draft.md limits-final.md: same-facts: ok
+4. same-facts limits-old.md limits-final.md: same-facts: ok
+5. Final text put into docs/user/limits.md.
+Numbers: 5 s `UNMOUNT_LIMIT`, 2 s `FORCE_LIMIT` (store_host.rs); 32 MiB `pack_bytes` (store.rs); 120 s `CALL_LIMIT` (storage-s3 lib.rs); 6.4 = 32 / 5.
+
+## request-handling.md
+
+Blocks (one draft/final pair, blocks split by ===== in the scratch files): the D-04 block (old lines 90-102), the commit retry give-up (113-115), the final unit (138-142), the `OwnStall` sentence of the give-up paragraph (144), the timer cut known effect (146-149), the caller list with no hand-back (266-271: the final commit is removed from the list, it hands back after a stop), the Unmount item of the retry park (306-311), two new rows of the Constants table (`UNMOUNT_LIMIT` 5 s, `FORCE_LIMIT` 2 s).
+1. Old blocks saved as rh-old.md; draft rh-draft.md (the opt-in rule: engine default unchanged, `StopEnds` users, the final thread in `HandBack` with `min(stall_limit, unmount_limit)` and never `StopEnds`; Route A for `mount::start`; the two-wait stop; the waits the key does not bound; no-wal (N + 2) x bound, D-09).
+2. af:plain skill invoked on rh-draft.md; output rh-final.md.
+3. same-facts rh-draft.md rh-final.md: same-facts: ok
+4. same-facts rh-old.md rh-final.md: first FAILED (the link #the-retry-park and one "10" of the old D-04 block); fixed by keeping the sentence "Before a stop, a write, a flush, an fsync or a release in the slot wait hands back within 10 s (see The retry park)" in both draft and final; then same-facts: ok.
+5. Final blocks put into docs/design/request-handling.md (each old block matched once).
+Numbers: 2 s `FORCE_LIMIT`, 5 s `UNMOUNT_LIMIT` (store_host.rs); 120 s `CALL_LIMIT` (storage-s3 lib.rs); 10 s `SLOT_YIELD` (retry.rs); (N + 2): RESEARCH section H.
+
+## chunk-store.md
+
+Blocks: the two Busy cases of the large slots (483-485), the Busy rule of background uploads (519-521), the rule of the slot wait in the Method of the switch (553-555). Each now names the hand-back of the final commit thread after a stop and the stop exit in a `StopEnds` scope (`Stopped`, not `Busy`).
+1. Old blocks cs-old.md; draft cs-draft.md.
+2. af:plain skill invoked on cs-draft.md; the draft already met the rules, so cs-final.md is the same text.
+3. same-facts cs-draft.md cs-final.md: same-facts: ok
+4. same-facts cs-old.md cs-final.md: same-facts: ok
+
+## install.md
+
+Lines 118 (`docker stop` paragraph) and 122 (the first Known limit).
+- Stale: "If the last commit gives up on a busy store (no pack upload ends for `mount.stall_limit`)" (after the signal the bound is `mount.unmount_limit` when less) and "The limit does not include the last commit." (the key now bounds the waits of the last commit). This is the T-73.1-14 case (a container stop timeout set from the docs).
+1. Old lines install-old.md; draft install-draft.md.
+2. af:plain skill invoked; output install-final.md.
+3. same-facts install-draft.md install-final.md: same-facts: ok
+4. same-facts install-old.md install-final.md: same-facts: ok
+
+## Pages re-read, no change
+
+- docs/user/troubleshooting.md:219 (and `troubleshooting.facts` F55): names the unmount limit and "its final commit follows"; it does not say that the final commit has no limit. No change; F55 unchanged.
+- docs/user/commands.md:123: the block is the `--help` text of `slicefs mount` (crates/slicefs-cli/src/cli.rs:283, checked by `docs-check.py commands`). "sets the wait, not the final commit deadline" stays true: the key is a no-progress bound of the final commit waits, not a deadline of the commit. No change (owner item: a wording change needs the help string and a regenerated block).
+- docs/user/README.md:154: "this is not a deadline for the commit itself" stays true for the same reason. No change.
+- docs/design/clocks.md:82 and :93: they name the clocks of the slot wait (stall limit, hand-back, `SLOT_WAKE`), not the stop rule. No change.
+- grep of docs/design for D-04 and "does not end at the stop": the only hit that stated the old rule as current was request-handling.md:90-102 (rewritten). docs/research/prolly-trees.md:119 is another D-04 (not this rule).
+
+Note (not changed, out of scope): config.md:109, limits.md:280 and request-handling.md (caller list) still name "the collector" as a caller that waits for a free upload slot. Plan 73.1-05 item C found that a collector round has no slot wait (its delay is a backend call in flight). Listed for the owner notes of 73.1-08.
+
+## Task 2 checks
+
+- `python3 -I scripts/docs-check.py pages docs/user/*.md README.md`: pages: ok
+- `python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/design/clocks.md docs/design/chunk-store.md`: pages: ok
+- `python3 -I scripts/docs-check.py index`: index: ok
+- `python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`: facts: ok (52 rows; line NOTEs only)
+- `python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md`: facts: ok (18 rows; line NOTEs only)
+- `python3 -I scripts/docs-check.py inbound docs/user/limits.md docs/user/config.md`: inbound: ok
+- `grep -c "does not end at the signal" docs/user/limits.md`: 0
+- `grep -c "does not apply to this wait" docs/design/request-handling.md`: 0
+- `grep -c "unmount_limit" docs/design/request-handling.md`: 5
+- `grep -c "unmount_limit" docs/user/limits.md`: 2
+
+## whats-new.md
+
+Items: a new item under Changes after "The final commit at the unmount also tries again ..." (the stop rule for users), the sentence about the no-wal own limit in "A command now gives up after one stall limit ..." (after a stop each such wait gets `mount.unmount_limit` when less), and the existing `StopEnds` item under Changes for programs that embed SliceFS (extended, no second item).
+1. Old lines wn-old.md; draft wn-draft.md (user rule: callers whose slot wait ends within one second; EIO (errno 5), no confirm, earlier data stays; flusher and timer count no error; joined replay keeps log and lease, exit 1; the final commit waits end at `mount.unmount_limit` (5 s) when less than `mount.stall_limit` (60 s); 32 MiB at about 6.4 MiB/s; give-up results exit 75 / no-wal exit 1; (N + 2) x the value; two-wait stop (limit plus 2 s); the waits the key does not limit (close waits for uploads, 120 s S3 call); a second signal ends the process at once. Embedders: `Writer::flush` reads `StopEnds`, the new users, `Writer::flush` reads `storage_engine::HandBack` after a stop, no new public item, the bound comes from `slicefs mount` and `slicefs_cli::run_main`, `mount::start` / `mount::start_with_lines` keep `mount.stall_limit` for the final commit).
+   API names checked: `pub fn run_main` (crates/slicefs-cli/src/lib.rs:24), `pub fn start` (crates/slicefs/src/mount.rs:1176), `pub fn start_with_lines` (crates/slicefs/src/mount.rs:1189).
+2. af:plain skill invoked on wn-draft.md; output wn-final.md.
+3. same-facts wn-draft.md wn-final.md: same-facts: ok
+4. same-facts wn-old.md wn-final.md: same-facts: ok
+5. Final text put into docs/releases/whats-new.md.
+Checks: `bash scripts/release/make-notes.sh --self-test`: SELFTEST make-notes.sh ok cases=108; `python3 -I scripts/docs-check.py pages docs/releases/whats-new.md`: pages: ok; `grep -c "unmount_limit" docs/releases/whats-new.md`: 3.
+
+## Comment sweep (crates)
+
+Commands: `grep -rn "D-04" crates --include=*.rs`; `grep -rniE "no limit of its own|ends only after the stall|does not read the stop flag|not read the stop flag|does not limit the final commit|not limit the final|final commit has no limit|not bound the final|does not end at the stop|slot wait does not end" crates --include=*.rs`; `grep -rn -iE "final commit[^.]{0,80}(stall limit|slot_stall|no limit)|(stall limit|slot_stall)[^.]{0,60}final commit" crates --include=*.rs` (tests left out); `grep -rn "final commit deadline" crates`.
+Hits and verdicts:
+- crates/storage-engine/src/writer.rs:2500 (`slot_turn` item 4: "Outside a scope of StopEnds the stop flag is not read (D-04 of Phase 70, kept by D-02 of Phase 73.1)"): the engine default with no scope, names Phase 73.1. Keep.
+- crates/storage-engine/src/stall.rs:255 (`StopEnds` doc, same default; the list of users names the request jobs, parked attempts, flusher, commit timer, `root commit`, joined recovery; the final thread never enters): current. Keep.
+- crates/storage-engine/src/stall.rs:274 (final commit thread uses the hand-back of the unmount bound): current. Keep.
+- crates/storage-engine/tests/upload_slots.rs:1234, :2628, :2728: test docs of the engine default and of the stop rule, name Phase 73.1. Keep.
+- crates/slicefs/src/filesystem.rs:1909 (`stop_bound` doc, D-04 of Phase 73.1), :5001 (`shutdown` doc: the retry ends at `final_limit()`, after a stop the unmount limit): current. Keep.
+- crates/slicefs/src/fuse_callbacks.rs:569 (destroy comment: the bound min(stall limit, unmount limit)): current. Keep.
+- crates/slicefs/src/handlers.rs:646 (`retry_busy_with` doc names the bound): current. Keep.
+- crates/slicefs/src/store_host.rs:636-645 (`UNMOUNT_LIMIT` doc: the key also bounds the final commit waits; the whole stop is two waits): current. Keep.
+- crates/slicefs/src/request.rs:951, :971 and handlers.rs:1569: tests of a `Patience` / retry that does not read the stop flag (the final retry, #853); not the slot wait. Keep.
+- crates/slicefs/src/signals.rs:1-20: "destroy() does the final commit"; no claim that it has no limit. Keep.
+- crates/slicefs/src/mount.rs:2089-2112: the unmount steps after the limit; no claim about the final commit limit. Keep.
+- crates/slicefs-cli/src/cli.rs:283 (`--help` of `slicefs mount`: "sets the wait, not the final commit deadline"): still true (a no-progress bound, not a deadline). Keep; owner item (see commands.md above).
+- All other D-04 hits are other phases' D-04 (Phase 19 stripes, Phase 64 unmount, Phase 71 retry options, Phase 60 PD-04, #419 layout, crash round). Not this rule.
+Result: no code comment states the old rule as current; no code file changed.
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/config.md | changed paragraphs (`mount.unmount_limit`, slot wait) | yes | ok |
+| docs/user/limits.md | changed row and paragraphs (Waits under load) | yes | ok |
+| docs/user/install.md | changed paragraphs (docker stop, first known limit) | yes | ok |
+| docs/design/request-handling.md | changed blocks (stop rule in place of D-04, final commit bound, Constants rows) | yes | ok |
+| docs/design/chunk-store.md | changed blocks (hand-back of the final thread, stop exit) | yes | ok |
+| docs/releases/whats-new.md | new item and changed items (stop rule, embedders) | yes | ok |
+
+## Follow-up sweep (after the review)
+
+Sweep for a stop or unmount give-up tied to the stall limit: `grep -rnE "stall_limit|stall limit" docs README.md crates/slicefs-cli/src/cli.rs | grep -v docs/releases/v | grep -iE "unmount|final commit|last commit|signal|code 75"`, plus `grep -rn "\b75\b" docs/user/*.md`.
+Verdicts:
+- docs/user/README.md:306 (exit code 75 row: "no pack upload ... ended for the stall limit"): a mount can now exit 75 after the bound of the unmount. Changed: one sentence added.
+- docs/design/write-log.md:282 (the per-WAL table: "each more store of a file can wait one more stall limit"): after a stop this is the unmount bound when less. Changed.
+- docs/releases/whats-new.md:37 (the new exit code 75 item): same as README.md:306. Changed: one sentence added.
+- docs/releases/whats-new.md:35 (the new stop item of this plan): two "before" sentences were wrong. v2.9.2 had a fixed 10 s slot wait (`git show v2.9.2:docs/user/config.md`: "all upload slots stay busy for 10 s"), and the stall rule is itself new in this release. Removed: "In earlier releases, these waits continued until an upload ended, or for up to `mount.stall_limit` with no progress." and "Before, they waited up to `mount.stall_limit` (default 60 s)." The "60" is lost on purpose.
+- docs/user/limits.md:332-336, docs/user/roots.md:391/409, the other hits in config.md, limits.md, request-handling.md and whats-new.md:31-33/36: they describe `root commit`, gc, the replay at the start, or now name the unmount limit. No change.
+- crates/slicefs-cli/src/cli.rs:68 `BUSY_EXIT_HELP` ("75 the store is busy: no pack upload ended for the time of the stall limit"), and its copy in commands.md: this is help text, so the page is not edited by hand. Owner item.
+Steps: old lines fix-old.md, draft fix-draft.md, af:plain skill invoked (the added sentences already met the rules, so fix-final.md is the same text). same-facts fix-draft.md fix-final.md: ok. same-facts fix-old.md fix-final.md: FAILED only on "60" (the wrong "before" fact, removed on purpose).
+Code comment: `grep -rn "has a park" crates`. crates/storage-engine/src/stall.rs:13 (module doc: the hand-back goes "to a caller that has a park") changed to "a caller that tries again by itself: a park, or the final commit retry of an unmount after a stop". The other hits are test docs about request parks (still true). `cargo +1.101.0 check -p storage-engine`: ok.
+Delta: the W6 row now cites `eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall` for the put tie. `stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall` is a flush test (W7 row).
+Checks at the follow-up: `pages docs/user/*.md README.md` ok; `pages` of request-handling, clocks, chunk-store, write-log and whats-new ok; `index` ok; both `facts` ok; `inbound docs/user/limits.md docs/user/config.md docs/user/README.md` ok; `make-notes.sh --self-test` ok (108 cases).
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/README.md | changed row (exit code 75) | yes | ok |
+| docs/design/write-log.md | changed row (per-WAL unmount result) | yes | ok |

@@ -36,13 +36,18 @@
     {
       "number": "73",
       "name": "Close #170 and docs",
-      "status": "pending"
+      "status": "complete"
+    },
+    {
+      "number": "73.1",
+      "name": "A stop bounds every slot wait (INSERTED)",
+      "status": "in_progress"
     }
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 6 of 7 · 71% · executing"
+    "label": "Advance to the next step (plan phase 73.1)",
+    "reason": "Phase 8 of 8 — needs a plan"
   },
-  "updated_at": "2027-01-01T14:20:49.206Z"
+  "updated_at": "2027-01-02T02:53:00.054Z"
 }

@@ -1379,6 +1379,12 @@ pub(crate) enum FlushStep {
     /// #170): nothing was published, nothing failed; the cell goes in a
     /// back-off and is tried again later.
     Busy,
+    /// The step met the stop of the store in a wait of the stop rule
+    /// (`storage_engine::StopEnds`, Phase 73.1 D-07): after a stop signal an
+    /// upload wait of the flusher thread ends at its next turn. Nothing was
+    /// published and nothing failed: the data stays dirty for the final
+    /// commit. It starts no back-off, adds to no count and prints no line.
+    Stopped,
     /// Failed with this errno (nothing was published).
     Failed(i32),
 }
@@ -1668,6 +1674,11 @@ pub struct SliceFsFilesystem {
     /// The stall limit of the waits of this file system, in ms
     /// (`mount.stall_limit`; see `with_stall_limit`).
     stall_limit_ms: AtomicU64,
+    /// The `mount.unmount_limit` of the store process, in ms; `u64::MAX`: not
+    /// set (no bound). After a stop it bounds the waits of the final commit
+    /// when it is below the stall limit (see `stop_bound`; Route A of Phase
+    /// 73.1: `run_mount` and the joins of the store process set it).
+    unmount_limit_ms: AtomicU64,
     /// Write attempts that ended on a busy store and were tried again (for
     /// the S7 line and tests).
     store_busy_retries: AtomicU64,
@@ -1834,6 +1845,7 @@ impl SliceFsFilesystem {
             steps_seen: AtomicUsize::new(0),
             fail_steps: AtomicUsize::new(0),
             stall_limit_ms: AtomicU64::new(stall_limit.as_millis() as u64),
+            unmount_limit_ms: AtomicU64::new(u64::MAX),
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
@@ -1879,6 +1891,38 @@ impl SliceFsFilesystem {
     /// `with_stall_limit`; `new` gives `STALL_LIMIT_DEFAULT`).
     pub fn stall_limit(&self) -> Duration {
         Duration::from_millis(self.stall_limit_ms.load(Ordering::Relaxed))
+    }
+
+    /// Set the unmount limit (`mount.unmount_limit`) of this file system
+    /// (D-01 of Phase 73.1). A limit of `u64::MAX` ms or more is no bound.
+    pub(crate) fn set_unmount_limit(&self, limit: Duration) {
+        self.unmount_limit_ms.store(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The unmount limit of this file system; `None` when it is not set (a
+    /// file system that `mount::start` made, or `new`).
+    pub(crate) fn unmount_limit(&self) -> Option<Duration> {
+        let ms = self.unmount_limit_ms.load(Ordering::Relaxed);
+        (ms != u64::MAX).then(|| Duration::from_millis(ms))
+    }
+
+    /// The bound of the waits of the final commit after a stop (D-01, D-04 of
+    /// Phase 73.1): the unmount limit, only when the stop flag of the store is
+    /// set and the limit is set and below the stall limit. Else `None`: an
+    /// equal or larger limit, or no stop, keeps the stall exit (a bound equal
+    /// to the stall limit would give a stall exit the hand-back text).
+    pub(crate) fn stop_bound(&self) -> Option<Duration> {
+        if !self.stop_flag().is_set() {
+            return None;
+        }
+        self.unmount_limit().filter(|u| *u < self.stall_limit())
+    }
+
+    /// The limit of the final commit (D-05 of Phase 73.1): [`Self::stop_bound`]
+    /// after a stop, else the stall limit. The retry of the final commit and
+    /// the destroy lines use it.
+    pub(crate) fn final_limit(&self) -> Duration {
+        self.stop_bound().unwrap_or_else(|| self.stall_limit())
     }
 
     /// Test hook: the dirty-data values now in use.
@@ -4864,13 +4908,17 @@ impl SliceFsFilesystem {
     /// under the gate can wait for ever behind a queued commit.
     ///
     /// The join waits for at most one flusher step: the flusher checks the
-    /// stop flag before each gate hold and each step, and its sleep wakes
-    /// on the stop. One step is bounded by its own timed waits: the engine
-    /// waits for a free upload slot end when no pack upload of the store ends
-    /// for `Tuning::slot_stall` (the flusher has no hand-back, and these waits
-    /// do not read the stop flag); the step-token waits end after
-    /// `stall_limit` with no progress of the store or of the step, or at once
-    /// at a stop of the store.
+    /// stop flag of the loop before each gate hold and each step, and its
+    /// sleep wakes on the stop. One step is bounded by its own timed waits.
+    /// The flusher thread runs in the stop rule (`storage_engine::StopEnds`,
+    /// Phase 73.1): after a stop signal of the store, an engine wait for a
+    /// free upload slot ends at its next turn (at most one wait slice), and
+    /// the step ends as `FlushStep::Stopped` with the data still dirty for
+    /// the final commit. With no stop, such a wait ends when no pack upload of
+    /// the store ends for `Tuning::slot_stall` (the flusher has no
+    /// hand-back). The step-token waits end after `stall_limit` with no
+    /// progress of the store or of the step, or at once at a stop of the
+    /// store.
     pub fn stop_flusher(&self) {
         debug_assert!(
             sync::rank::held().is_empty(),
@@ -4950,11 +4998,12 @@ impl SliceFsFilesystem {
     /// the close of the chunk store, see `final_try`) runs on the blocking
     /// busy retry (D-14, D-17 of Phase 71): a try that meets a busy store
     /// ends with its busy result, and the retry tries the unit again while
-    /// the store makes progress. The retry does not read the stop flag (the
-    /// FUSE `destroy` sets it before this call) and does not end at the shut
-    /// down flag (this call sets it first): it ends only after the stall
-    /// limit with no progress of the store. A second stop signal still ends
-    /// the process at once. Each try takes the gate shared for its own span,
+    /// the store makes progress. The retry does not end at the stop flag (the
+    /// FUSE `destroy` sets it before this call) or at the shut down flag
+    /// (this call sets it first). It ends when no upload of the store ends
+    /// for `final_limit()`: after a stop that is the unmount limit when it is
+    /// below the stall limit (D-01, D-05 of Phase 73.1), else the stall
+    /// limit. A second stop signal still ends the process at once. Each try takes the gate shared for its own span,
     /// so no lock is held in a pause. A step that a try made (the final
     /// commit) is not made again. At a give-up the per-WAL branch of #846
     /// runs once with the busy result as its error (`final_gave_up`).
@@ -4968,10 +5017,21 @@ impl SliceFsFilesystem {
     }
 
     /// The final unit of `shutdown` on the busy retry (see `shutdown`).
+    /// After a stop the unit runs in the `HandBack` scope of `stop_bound`
+    /// (D-01 of Phase 73.1): an upload wait of a try (a put, a flush, a
+    /// close; also in `final_gave_up`) hands back with a busy result when no
+    /// slot is free for the bound, and the retry decides. It is never a
+    /// `StopEnds` scope: a `Stopped` result is not busy, so the try would
+    /// fail at once while uploads still end (Pitfall 1 of Phase 73.1).
     fn final_unit(&self) -> bool {
         if self.read_only {
             return true;
         }
+        // D-01 of Phase 73.1: after a stop, each upload wait of the unit
+        // (also the waits of `final_gave_up`) hands back at the bound, and the
+        // retry decides. Never `StopEnds` here: `Stopped` is not busy, so the
+        // try would fail at once while uploads still end.
+        let _bound = self.stop_bound().map(|b| storage_engine::HandBack::enter(Some(b)));
         let mut done = FinalDone::default();
         let opts = crate::handlers::RetryOpts { heed_stop: false, heed_shutdown: false, busy_by_result: true, ..crate::handlers::RetryOpts::default() };
         let tried = crate::handlers::retry_busy_with(
@@ -5007,7 +5067,7 @@ impl SliceFsFilesystem {
             // busy reason first.
             let mut record = self.final_failure.lock();
             let base = record.take().map_or_else(|| format!("{FINAL_COMMIT_FAILED}; {LEASE_STAYS}"), |f| f.text);
-            let text = format!("{}; {base}", busy_reason(self.stall_limit()));
+            let text = format!("{}; {base}", busy_reason(self.final_limit()));
             eprintln!("[{}][FUSE] destroy: {text}", ts());
             *record = Some(FinalFailure { text, busy: true });
         }
@@ -5034,7 +5094,7 @@ impl SliceFsFilesystem {
 
     /// True when the record of [`Self::final_failure`] is busy: the final
     /// unit of the last `shutdown()` gave up on a busy store (no progress for
-    /// the stall limit) and left the write log for the next mount. False
+    /// `final_limit()`) and left the write log for the next mount. False
     /// after a clean shutdown, before one, and after any other failure.
     pub fn final_failure_is_busy(&self) -> bool {
         self.final_failure.lock().as_ref().is_some_and(|f| f.busy)
@@ -5098,6 +5158,12 @@ impl SliceFsFilesystem {
             // A busy store (a slow seal or sync) is no failure: the file
             // keeps its dirty data and the step is tried again later.
             Err(_) if take_store_busy() => FlushStep::Busy,
+            // A wait of the stop rule that ended at the stop (D-07 of Phase
+            // 73.1). The engine gives no own error type for it here
+            // (chunk-store maps `Stopped` to a plain I/O error), so the step
+            // reads the stop flag and the scope of the thread. A real error
+            // at the same time is seen again by the final commit.
+            Err(_) if self.stop_flag().is_set() && storage_engine::StopEnds::current() => FlushStep::Stopped,
             Err(e) => FlushStep::Failed(e),
             Ok(()) if after < before => FlushStep::Freed(before - after),
             Ok(()) => FlushStep::Nothing,
@@ -7314,7 +7380,7 @@ impl SliceFsFilesystem {
             eprintln!(
                 "[{}][FUSE] destroy: the close of the chunk store did not end: the store made no progress for {}; the final commit is made",
                 ts(),
-                limit_words(self.stall_limit())
+                limit_words(self.final_limit())
             );
         } else if let Err(e) = self.content.close() {
             // Seal the active pack (sync, index), so the next open needs no
@@ -7335,7 +7401,8 @@ impl SliceFsFilesystem {
     fn final_commit_step(&self, mode: FinalMode<'_>) -> Result<FinalStep, FinalBusy> {
         // With no write log that can give the changes back (`no-wal`, or a
         // failed append), the whole step (each finalize and the final
-        // commit) waits its own stall limit, also after an earlier give-up
+        // commit) waits its own stall limit (after a stop: its own bound, the
+        // `HandBack` of `final_unit`), also after an earlier give-up
         // of the store with no progress since (plan 71-18, owner decision):
         // it is the last chance to keep the changes, and a store that makes
         // progress within the limit keeps them. With a log that can replay,
@@ -7418,6 +7485,9 @@ impl SliceFsFilesystem {
         if not_stored.is_empty() {
             log = self.meta.sync_for_replay();
         }
+        // The words of the commit error, one time for both lost ends below
+        // (plan 73.1-09: a busy error names the time with no pack upload).
+        let commit_error = final_commit_error(e, self.final_limit());
         let failure = match &log {
             // The log stays for the next mount (the default text of the
             // stop report says so), and so does the lease.
@@ -7426,9 +7496,9 @@ impl SliceFsFilesystem {
                 return Ok(FinalStep::Ended(FinalEnd::LogKept));
             }
             Err(why) if not_stored.is_empty() => {
-                format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
+                format!("the final commit at the unmount failed ({commit_error}); the changes since the last commit are lost: {why}")
             }
-            Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost_text(&not_stored)),
+            Err(why) => format!("{}: {why}; the final commit failed too ({commit_error}), so all changes since the last commit are lost", lost_text(&not_stored)),
         };
         eprintln!("[{}][FUSE] destroy: {failure}", ts());
         self.set_final_failure(failure);
@@ -7525,6 +7595,20 @@ fn busy_reason(limit: Duration) -> String {
     format!("the store is busy: it made no progress for {} (no pack upload ended)", limit_words(limit))
 }
 
+/// The words of the error `e` of a final commit that was not made, in the
+/// record of a lost end (no write log). A busy error gives the time with no
+/// pack upload: its stall limit, else `limit` (the limit of the final retry,
+/// `final_limit()`, at which the final thread hands back). It does not give
+/// the words of a busy error ("the store is busy; try the call again"): the
+/// unmount does not try again, and the end is not busy (exit 1). Any other
+/// error gives its own text.
+fn final_commit_error(e: &MetaError, limit: Duration) -> String {
+    match e {
+        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(stall.unwrap_or(limit))),
+        e => e.to_string(),
+    }
+}
+
 /// A limit as whole seconds ("60 s"), else as milliseconds ("150 ms").
 pub(crate) fn limit_words(limit: Duration) -> String {
     if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) }
@@ -7559,6 +7643,25 @@ mod tests {
     use std::time::Instant;
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
     use tempfile::TempDir;
+
+    /// Plan 73.1-09: a busy error of a final commit that was not made is not
+    /// a busy end (the unmount does not try again, and it exits 1). Its words
+    /// say that no pack upload ended for the limit (the limit of the wait,
+    /// else the limit of the final retry), not "the store is busy; try the
+    /// call again". Any other error keeps its text.
+    #[test]
+    fn stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload() {
+        let bound = Duration::from_secs(1);
+        let hand_back = final_commit_error(&MetaError::busy_unknown(), bound);
+        assert_eq!(hand_back, "no pack upload ended for 1 s", "the hand-back at the bound");
+        let stall = final_commit_error(&MetaError::busy(Some(Duration::from_millis(150)), None), bound);
+        assert_eq!(stall, "no pack upload ended for 150 ms", "the stall of the wait");
+        for words in [&hand_back, &stall] {
+            assert!(!words.contains("busy") && !words.contains("try the call again"), "{words}");
+        }
+        let other = MetaError::Corrupted("commit: object sync failed".into());
+        assert_eq!(final_commit_error(&other, bound), other.to_string(), "another error keeps its text");
+    }
 
     #[test]
     fn manifest_cache_only_reuses_successful_singletons_by_digest() {

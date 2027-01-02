@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// - `slot_wait`: an engine put waited for a free upload slot and gave
 ///   `Busy`, at one of two exits: the stall (no upload of the store ended
-///   for `Tuning::slot_stall`) or the hand-back of a caller with a park
-///   (see `HandBack`).
+///   for `Tuning::slot_stall`) or the hand-back of a caller that tries
+///   again by itself: a park, or the final commit of an unmount (see
+///   `HandBack`).
 /// - `step_wait`: a wait for the step of another request saw no progress
 ///   of the store or of the step for `stall_limit`.
 /// - `step_tries`: counted only with `write.step_fallback = off`: `STEP_TRIES`
