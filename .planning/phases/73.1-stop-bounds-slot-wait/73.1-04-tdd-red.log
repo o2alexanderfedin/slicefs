@@ -86,3 +86,20 @@ RESULT M83 shape (by hand, plan 73.1-04): red
 # slicefs-cli: store_busy_tests 27, patient_waits 3, flusher_tests 28, busy_exit_codes 7, stress_harness 17: all passed
 # cargo +1.101.0 test -p slicefs --lib -- stop731_: 16 passed before the fence guard was added (17 with it)
 # clippy -p slicefs --all-targets -D warnings: clean; scripts/time-inventory.sh --gate: unclassified=0 fixed-wait=0 busy-wait=0
+
+# Follow-up (after the first SUMMARY, at HEAD ff390f1f): the finish site of the stop mapping in commit_timer::commit
+# stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits: the store is made busy at Pause::CommitGateReleased
+# (after a made cut); the finish waits for a slot; stop_process.
+# Red run: only the map_err(stop_or) of commit_cut_finish_outcome removed in the working tree, then restored (git checkout --; git diff --quiet HEAD: clean)
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_commit_stopped_in_its_finish --nocapture
+stop731 finish at the stop: Err(Io(Custom { kind: Other, error: "the call was stopped" })) at +0ns; uncommitted=true; released=Ok(()); committed=true; next mount: Ok((65536, true))
+test patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1012 filtered out; finished in 0.09s
+(the raw error of a stopped finish is a plain I/O error of kind Other, not the stop error; the data was safe: the dropped PreparedCommit gave the edits back)
+# Green (HEAD ff390f1f + the test):
+stop731 finish at the stop: Err(Io(Custom { kind: Interrupted, error: "the commit was not made: a stop signal came while the store was busy" })) at +0ns; uncommitted=true; released=Ok(()); committed=true; next mount: Ok((65536, true))
+# commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop (unit test of the private helper stop_or):
+GUARD commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop: new helper of this plan; a hand mutant (stop_or without the busy check) made it red:
+panicked at crates/slicefs/src/commit_timer.rs:636:9:
+a busy error keeps its type
+test result: FAILED. 0 passed; 1 failed (restored after the run)

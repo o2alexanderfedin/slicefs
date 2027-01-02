@@ -616,6 +616,28 @@ mod tests {
     /// (a busy error with no limit), and keeps the store error of the last
     /// try. A stop and a shut down are not busy: `Interrupted`, with a text
     /// that says why.
+    // Phase 73.1: `stop_or` gives the stop error only for a non-busy error of
+    // a thread in the stop rule (`StopEnds`) when the stop flag is set. A
+    // busy error keeps its type; with no stop, or out of the scope (the final
+    // commit), the error passes as it is.
+    #[test]
+    fn stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs_on_disk(dir.path());
+        let other = || MetaError::Corrupted("commit: object sync failed: the call was stopped".into());
+        let is_stop = |e: &MetaError| matches!(e, MetaError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted && io.to_string().contains(STOP_WHY));
+        {
+            let _scope = storage_engine::StopEnds::enter();
+            assert!(matches!(stop_or(&fs, other()), MetaError::Corrupted(_)), "no stop: the error passes");
+        }
+        fs.stop_flag().stop_process();
+        assert!(matches!(stop_or(&fs, other()), MetaError::Corrupted(_)), "out of the scope (the final commit): the error passes");
+        let _scope = storage_engine::StopEnds::enter();
+        assert!(matches!(stop_or(&fs, MetaError::busy_unknown()), MetaError::Busy { .. }), "a busy error keeps its type");
+        let e = stop_or(&fs, other());
+        assert!(is_stop(&e), "in the scope after a stop: the stop error, not {e:?}");
+    }
+
     #[test]
     fn a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy() {
         let dir = tempfile::tempdir().unwrap();

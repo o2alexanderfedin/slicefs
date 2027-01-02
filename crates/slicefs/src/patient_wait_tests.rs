@@ -8792,3 +8792,62 @@ fn stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_t
     assert!(committed, "the final commit must be made once the store makes progress: {failure:?}");
     assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
 }
+
+/// Rule 1 / Pitfall 8 of Phase 73.1, the finish of a commit: a commit in the
+/// stop rule whose cut is made and whose finish (the metadata nodes and the
+/// syncs, with the gate released) waits for an upload slot ends at the stop
+/// with the stop error of a commit, not `Corrupted`. The store is made busy
+/// at `Pause::CommitGateReleased` (after the cut). The dropped
+/// `PreparedCommit` gives the edits back, so the edits stay; the unmount
+/// commits and a new mount reads the file.
+#[test]
+fn stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits() {
+    const COMMIT: &str = "the stop731 finish";
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(7367, CHUNK);
+    let (ino, fh) = create_logged(&fs, "stopped-finish");
+    write_logged(&fs, fh, 0, &data);
+    let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateReleased));
+    let committer = {
+        let (fs, clock) = (Arc::clone(&fs), fs.clock());
+        std::thread::Builder::new()
+            .name(COMMIT.to_string())
+            .spawn(move || {
+                let _track = clock.track(COMMIT);
+                let _stop_ends = storage_engine::StopEnds::enter();
+                let r = crate::commit_timer::timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some());
+                (r, clock.now())
+            })
+            .unwrap()
+    };
+    // The finish waits by the stall rule: more than the short hand-back of
+    // the `fill_open_pack` put in the hook left.
+    // The clock moves through that hand-back (in steps of `LOOK`) and stops
+    // when the finish waits.
+    let waits = || seen.made() == 1 && clock_wait_left(&m, COMMIT).is_some_and(|l| l > RIG_HAND_BACK);
+    m.manual.advance_until(LOOK, REL03_STALL, || waits() || committer.is_finished());
+    assert!(waits(), "the finish ended with no wait for a slot: the test did not run the case (made cuts {})", seen.made());
+    let t0 = m.manual.now();
+    fs.stop_flag().stop_process();
+    rt::until_with("the finish ends at the stop with no move of the clock", || m.manual.describe(), || committer.is_finished());
+    let (r, at) = committer.join().expect("the commit thread");
+    fs.test_set_pause_hook(None);
+    stop731_gate_is_free(&fs);
+    let uncommitted = fs.meta().has_uncommitted_changes();
+    free_slot(&slot);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.try_read_back_to("stopped-finish", Arc::new(|_: &str| {}));
+    eprintln!("stop731 finish at the stop: {r:?} at +{:?}; uncommitted={uncommitted}; released={released:?}; committed={committed}; next mount: {:?}", at - t0, content.as_ref().map(|c| (c.len(), *c == data)));
+    let Err(e) = &r else { panic!("the commit whose finish waits at the stop gave {r:?}") };
+    assert!(stop731_is_stop_error(e), "a finish that the stop ends must give the stop error (Interrupted, the stop reason), not {e:?}");
+    assert_eq!(at, t0, "the finish ended after a move of the clock");
+    assert!(uncommitted, "the dropped PreparedCommit gives the edits back for the final commit");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+}
