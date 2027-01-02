@@ -195,3 +195,103 @@ RESULT M113: red
 # M107 note: of its two named tests only a_store_read_error_in_a_replayed_truncate_... failed; a_busy_truncate_in_a_replay_...
 #   stayed green, because its replay error is busy (is_busy_error is true), which M107 keeps. One red killer is enough.
 # M113 (the help sentence) is the mutant of the text; commands.md is made from the same text (docs-check commands).
+
+# ── Second round after the review: M105 changed two call sites with /g; only the files-not-stored site had a killer. M114 checks the other site alone. ──
+
+## M114 crates/slicefs/src/filesystem.rs: final_try, the all-stored branch only: the stall limit in place of final_limit()
+# the mutant (git diff -U0):
+#   -                format!("the final commit at the unmount failed ({}); the changes since the last commit are lost: {why}", final_commit_error(e, self.final_limit()))
+#   +                format!("the final commit at the unmount failed ({}); the changes since the last commit are lost: {why}", final_commit_error(e, self.stall_limit()))
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy patient_wait_tests::stop731_no_wal_
+test patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy ... ok
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.15s
+rc=0 secs=50
+RESULT M114: SURVIVED
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+# After 73137a44 (one site): M103-M106 run a second time on the new code, with the rel03 no-wal test among the named tests (the mutation proof of 0a8f7c82 too).
+
+## M103 (second run) crates/slicefs/src/filesystem.rs: final_commit_error: a busy error keeps the busy words (fix 1 undone)
+# the mutant (git diff -U0):
+#   -        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(stall.unwrap_or(limit))),
+#   +        MetaError::Busy { .. } => e.to_string(),
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... FAILED
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' (178675656) panicked at crates/slicefs/src/filesystem.rs:7656:9:
+thread 'patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy' (178675657) panicked at crates/slicefs/src/patient_wait_tests.rs:6636:5:
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' (178675658) panicked at crates/slicefs/src/patient_wait_tests.rs:9058:5:
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.44s
+error: test failed, to rerun pass `-p slicefs --lib`
+assertion `left == right` failed: the hand-back at the bound
+  left: "the store is busy; try the call again"
+the final commit at the unmount failed (the store is busy: it made no progress for 2 s (no pack upload ended); try the call again); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)
+
+no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (the store is busy; try the call again), so all changes since the last commit are l
+
+rc=101 secs=53
+RESULT M103 (second run): red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M104 (second run) crates/slicefs/src/filesystem.rs: final_commit_error: the stall limit of the wait is not used
+# the mutant (git diff -U0):
+#   -        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(stall.unwrap_or(limit))),
+#   +        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(limit)),
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... FAILED
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... ok
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' (178689440) panicked at crates/slicefs/src/filesystem.rs:7658:9:
+thread 'patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy' (178689441) panicked at crates/slicefs/src/patient_wait_tests.rs:6636:5:
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.17s
+error: test failed, to rerun pass `-p slicefs --lib`
+assertion `left == right` failed: the stall of the wait
+  left: "no pack upload ended for 1 s"
+the final commit at the unmount failed (no pack upload ended for 7 s); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)
+
+rc=101 secs=50
+RESULT M104 (second run): red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M105 (second run) crates/slicefs/src/filesystem.rs: final_try: the one site of the commit-error text gives the stall limit, not final_limit()
+# the mutant (git diff -U0):
+#   -        let commit_error = final_commit_error(e, self.final_limit());
+#   +        let commit_error = final_commit_error(e, self.stall_limit());
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... ok
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' (178698401) panicked at crates/slicefs/src/patient_wait_tests.rs:9058:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (no pack upload ended for 7 s), so all changes since the last commit are lost
+rc=101 secs=50
+RESULT M105 (second run): red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M106 (second run) crates/slicefs/src/filesystem.rs: final_commit_error: every error gets the no-upload words
+# the mutant (git diff -U0):
+#   -        e => e.to_string(),
+#   +        _ => "no pack upload ended".to_owned(),
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... ok
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' (178708750) panicked at crates/slicefs/src/filesystem.rs:7663:9:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+assertion `left == right` failed: another error keeps its text
+  left: "no pack upload ended"
+rc=101 secs=53
+RESULT M106 (second run): red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## Tally (final)
+# First round: M103-M113, 11 red. Second round: M114 SURVIVED on the two-site code (the all-stored branch alone; its test has a busy
+#   error with its own stall limit, so no test read the limit at that site). Fix 73137a44 (refactor, no behavior change): one site
+#   for the commit-error text. Then M103-M106 ran a second time on the one-site code with the rel03 no-wal test named: 4 red.
+#   M114 cannot be made on the new code (one site). Final: 12 mutants numbered M103-M114; every mutant of the final code is red;
+#   the one survivor (M114) was cured by the change of the code, not by a raised limit or a retry.
