@@ -33,12 +33,18 @@ GUARD stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit: pa
 GUARD stop731_a_shutdown_with_no_stop_keeps_the_stall_limit: passes at HEAD by design; mutant M78 of plan 73.1-07 proves it (took 7 s, yields 0)
 
 # Task 3 (D-01 with progress; research C): the bounded final commit with progress; a second try does not store the stored steps again
-# HEAD 79be0086 (+ the new tests, uncommitted)
-# run: cargo +1.101.0 test -p slicefs --lib -- stop731_ --nocapture
-test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... ok
-bounded final unit with progress: committed=true took=3s limit=3s slot_waits=1 busy_tries=1 failure=None; report=StopReport { temp: None, final_commit_failed: false, failure: None }; lease=None; next mount: 65536 bytes, equal=true replayed=[]
-test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... ok
-second final try: reference committed=true rebases=4; busy committed=true rebases=4 slot_waits=1 busy_tries=1; next mount: 262144 bytes, equal=true
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 995 filtered out; finished in 3.54s
-GUARD stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress: passes at HEAD by design (the bound came with Task 1; the test pins that the bound keeps the retry while the store makes progress); rig: rel03_mount(Some(SHORT_SLOT_STALL)) and bound 3 s, not rel03_mount(None) and 2 s (see the test doc: with the engine stall at the stall limit the hand-back exit lands at the end of the no-progress time of the retry, so no second try runs)
-GUARD stop731_a_second_final_try_does_not_store_the_stored_steps_again: passes at HEAD by design (research C: the finalize works on clones and installs a step only after success); measure: rebases of the destroy (test_rebase_count), because the destroy steps (rebase_step) do not count save_steps
+# The first version of both tests (commit 7042903e: engine stall 2 s, bound 3 s; store busy before the destroy) passed but did not take the hand-back exit
+# (the try ended at the older engine stall) and the busy try stored no step (it failed at its first put). Replaced by the rig below (overlay cell, engine
+# stall 7 s, bound 2 s, the store gets busy in the first rebase step after a sync of the store: progress in the first try, then the hand-back exit).
+# Red run (mutant M76 of plan 73.1-07, applied by hand and reverted): HEAD 7042903e + c1dfcbf3 + c9e09bde (+ the new rig, uncommitted), with the HandBack scope of final_unit removed
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_the_final_commit_retries stop731_a_second
+test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... FAILED
+test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... FAILED
+panicked at crates/slicefs/src/patient_wait_tests.rs:7839:5: the final commit made no second try after the hand-back: a busy try after progress must be tried again (0 busy tries)
+panicked at crates/slicefs/src/patient_wait_tests.rs:7868:5: the next try after the busy one must finalize and commit (0 busy tries, committed=true)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1000 filtered out; finished in 0.15s
+# Green (the scope back), 3 runs in a row, each:
+stop731 overlay destroy (busy=false): committed=true took=1s rebases=4 before_busy=None slot_waits=0 first_retry=None busy_tries=0 failure=None lease=None replayed=[]; next mount: 262144 bytes, equal=true
+stop731 overlay destroy (busy=true): committed=true took=3s rebases=4 before_busy=Some(1) slot_waits=2 first_retry=Some(2.17s) busy_tries=1 failure=None lease=None replayed=[]; next mount: 262144 bytes, equal=true
+GUARD stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress: passes at HEAD by design (the bound came with Task 1); mutant M76 of plan 73.1-07 (no HandBack scope in final_unit) kills it (run above); the 73.1-07 table names only the tracer test for M76, add this test there
+GUARD stop731_a_second_final_try_does_not_store_the_stored_steps_again: passes at HEAD by design (research C: the finalize works on clones and installs a step only after success); M76 kills it too (run above); no mutant of the 73.1-07 table makes a retry store a step again

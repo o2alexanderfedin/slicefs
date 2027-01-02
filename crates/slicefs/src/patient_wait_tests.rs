@@ -7703,79 +7703,57 @@ fn stop731_a_shutdown_with_no_stop_keeps_the_stall_limit() {
     assert!(busy, "the record stays busy: {failure:?}");
 }
 
-/// The unmount limit of the stop731 tests with progress. It is above the
-/// engine stall `SHORT_SLOT_STALL` (2 s) and below `REL03_STALL`: the busy
-/// try ends at its engine stall (2 s) before the retry limit (3 s) is over,
-/// so the retry pauses and tries again. (With the engine stall at the stall
-/// limit, a try ends at its hand-back exit, at the bound, which is also the
-/// end of the no-progress time of the retry: the retry then gives up with no
-/// second try; the tracer test shows that case.)
-const STOP731_PROGRESS_BOUND: Duration = Duration::from_secs(3);
-
-/// D-01 of Phase 73.1 with progress: the twin of
-/// `rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress`
-/// with the unmount limit `STOP731_PROGRESS_BOUND` on the file system. After
-/// the stop the final commit ends only when no upload ends for the bound:
-/// the store is free at the first retry (progress), so the retry goes on and
-/// the next try commits. No failure text, the lease is given back, and a new
-/// mount reads the file with nothing to replay.
-#[test]
-fn stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress() {
-    let m = rel03_mount(Some(SHORT_SLOT_STALL));
-    let started = m.start();
-    let fs = Arc::clone(&started.fs);
-    fs.set_unmount_limit(STOP731_PROGRESS_BOUND);
-    let data = seeded(735, CHUNK);
-    released_file(&fs, "progress", &data);
-    let slot = busy_store(&m, &fs, 735);
-    let slot_waits = fs.busy_counters().snapshot().slot_wait;
-    let retries = fs.store_busy_retries();
-    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
-    let t0 = m.manual.now();
-    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
-    let took = m.manual.now() - t0;
-    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
-    script.join();
-    let (limit, stopped) = (fs.final_limit(), fs.stop_flag().is_set());
-    let (waits, tries) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries);
-    let failure = fs.final_failure();
-    drop(fs);
-    let report = started.stop();
-    let lease = lease_of_the_branch(&m);
-    let (content, replayed) = read_back_replayed(&m, "progress");
-    eprintln!(
-        "bounded final unit with progress: committed={committed} took={took:?} limit={limit:?} slot_waits={waits} busy_tries={tries} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
-        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
-    );
-    assert!(stopped && limit == STOP731_PROGRESS_BOUND, "the test did not run the case: stop={stopped}, final limit {limit:?}");
-    assert!(waits >= 1 && tries >= 1, "the final commit met no busy store: the test did not run the case ({waits} slot waits, {tries} busy tries)");
-    assert!(committed, "after the stop the final commit must be tried again while the store makes progress, also under the unmount limit (took {took:?}): {failure:?}");
-    assert!(took < REL03_STALL, "the final commit took {took:?}");
-    assert_eq!(failure, None, "a final unit that succeeds has no failure text");
-    assert!(!report.final_commit_failed, "{report:?}");
-    assert_eq!(lease, None, "a final commit that is made gives the lease back");
-    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
-    assert!(replayed.is_empty(), "the final commit covers the write log: the next mount must replay nothing: {replayed:?}");
-}
-
-/// The patches of the live overlay cell of
-/// `stop731_a_second_final_try_does_not_store_the_stored_steps_again`:
+/// The patches of the live overlay cell of the stop731 tests with progress:
 /// offset and seed of each 4 KiB patch.
 const STOP731_PATCHES: [(u64, u64); 4] = [(0, 741), (64 << 10, 742), (128 << 10, 743), (192 << 10, 744)];
 
-/// One run of the overlay rig of
-/// `stop731_a_second_final_try_does_not_store_the_stored_steps_again`: a
-/// stored file of four chunks, opened again with four 4 KiB patches far
-/// apart and no release (a live overlay cell at the destroy), the step of the
-/// finalize at 4 KiB (so the finalize takes several rebase steps), and the
-/// unmount limit `STOP731_PROGRESS_BOUND`. With `busy` the store is busy at
-/// the destroy and free at the end of the first slot wait.
+/// What one run of [`stop731_overlay_destroy`] saw.
+struct Stop731OverlayRun {
+    /// The final commit was made.
+    committed: bool,
+    /// The clock time of the destroy.
+    took: Duration,
+    /// The rebase steps of the destroy.
+    rebases: u64,
+    /// The rebase steps of the destroy before the store was busy (`None`:
+    /// the store was not made busy).
+    before_busy: Option<u64>,
+    /// The slot waits that ended busy in the destroy (App-wide count).
+    waits: u64,
+    /// The clock time from the start of the destroy to the first busy retry
+    /// (`None`: no busy retry).
+    first_retry: Option<Duration>,
+    /// The busy tries of the destroy.
+    tries: u64,
+    /// The record of the final failure.
+    failure: Option<String>,
+    /// The lease of the branch after the stop of the mount.
+    lease: Option<String>,
+    /// What a new mount reads, and the `Replayed` lines of its start.
+    content: Result<Vec<u8>, String>,
+    replayed: Vec<String>,
+    /// The bytes that the file must hold.
+    model: Vec<u8>,
+}
+
+/// One run of the overlay rig of the stop731 tests with progress: a stored
+/// file of four chunks, opened again with four 4 KiB patches far apart and
+/// no release (a live overlay cell at the destroy), the step of the finalize
+/// at 4 KiB (so the finalize takes several rebase steps), the engine stall at
+/// the stall limit (`rel03_mount(None)`) and the unmount limit
+/// `STOP731_BOUND`. With `busy` the store gets busy in the first rebase step
+/// of the destroy (a hook on the final thread): first a sync of the store
+/// (its upload ends: progress within the first try), then helpers hold both
+/// upload slots and the open pack is at its object count. So the next step
+/// of the try waits for a slot and hands back at the bound; the retry saw
+/// progress, so it pauses, the store is free at its first retry, and the next
+/// try goes on. With `busy` false: the reference run on a free store.
 fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
-    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let m = rel03_mount(None);
     let started = m.start();
     let fs = Arc::clone(&started.fs);
     fs.test_pause_flusher(true);
-    fs.set_unmount_limit(STOP731_PROGRESS_BOUND);
+    fs.set_unmount_limit(STOP731_BOUND);
     let mut model = seeded(740, 4 * CHUNK);
     released_file(&fs, "overlay.bin", &model);
     let (ino, _) = fs.test_lookup(1, "overlay.bin").expect("the stored file");
@@ -7786,62 +7764,108 @@ fn stop731_overlay_destroy(busy: bool) -> Stop731OverlayRun {
         model[at as usize..at as usize + patch.len()].copy_from_slice(&patch);
     }
     fs.test_set_final_step(4 << 10);
-    let slot = busy.then(|| busy_store(&m, &fs, 740));
-    let (slot_waits, retries, rebases) = (fs.busy_counters().snapshot().slot_wait, fs.store_busy_retries(), fs.test_rebase_count());
-    let script = slot.as_ref().map(|s| free_at_count(&m, &fs, s, 2 * FIRST_RETRY_BOUND, |b| b.slot_wait));
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let armed_at: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    if busy {
+        let (h, at, slow, weak) = (Arc::clone(&slot), Arc::clone(&armed_at), Arc::clone(&m.slow), Arc::downgrade(&fs));
+        fs.test_set_rebase_hook(Some(Arc::new(move || {
+            let Some(fs) = weak.upgrade() else { return };
+            let mut at = at.lock().unwrap();
+            if at.is_some() {
+                return;
+            }
+            *at = Some(fs.test_rebase_count());
+            fs.content().sync().expect("the sync of the store before it is busy");
+            let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+            fill_open_pack(&fs, 745);
+            *h.lock().unwrap() = Some(helpers);
+        })));
+    }
+    let (retries, rebases, slot_waits) = (fs.store_busy_retries(), fs.test_rebase_count(), fs.busy_counters().snapshot().slot_wait);
+    let t0 = m.manual.now();
+    let retry_at: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
+    let script = busy.then(|| {
+        let (at, manual, f) = (Arc::clone(&retry_at), Arc::clone(&m.manual), Arc::clone(&fs));
+        free_at_first_retry(&m, &fs, &slot, Box::new(move || *at.lock().unwrap() = (f.store_busy_retries() != retries).then(|| manual.now() - t0)))
+    });
     let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
     if let Some(script) = script {
         m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
         script.join();
     }
-    let out = (fs.test_rebase_count() - rebases, fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries);
-    if let Some(s) = &slot {
-        free_slot(s);
-    }
+    fs.test_set_rebase_hook(None);
+    let before_busy = armed_at.lock().unwrap().map(|n| n - rebases);
+    let (rebases, waits, tries) = (fs.test_rebase_count() - rebases, fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries);
+    let first_retry = *retry_at.lock().unwrap();
+    let failure = fs.final_failure();
+    free_slot(&slot);
     drop(fs);
     let _ = started.stop();
-    let content = m.try_read_back("overlay.bin");
-    Stop731OverlayRun { committed, rebases: out.0, waits: out.1, tries: out.2, content, model }
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "overlay.bin");
+    let run = Stop731OverlayRun { committed, took, rebases, before_busy, waits, first_retry, tries, failure, lease, content, replayed, model };
+    eprintln!(
+        "stop731 overlay destroy (busy={busy}): committed={} took={:?} rebases={} before_busy={:?} slot_waits={} first_retry={:?} busy_tries={} failure={:?} lease={:?} replayed={:?}; next mount: {}",
+        run.committed,
+        run.took,
+        run.rebases,
+        run.before_busy,
+        run.waits,
+        run.first_retry,
+        run.tries,
+        run.failure,
+        run.lease,
+        run.replayed,
+        match &run.content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == run.model), Err(e) => e.clone() }
+    );
+    run
 }
 
-/// What one run of [`stop731_overlay_destroy`] saw.
-struct Stop731OverlayRun {
-    /// The final commit was made.
-    committed: bool,
-    /// The rebase steps of the destroy.
-    rebases: u64,
-    /// The slot waits of the destroy.
-    waits: u64,
-    /// The busy tries of the destroy.
-    tries: u64,
-    /// What a new mount reads.
-    content: Result<Vec<u8>, String>,
-    /// The bytes that the file must hold.
-    model: Vec<u8>,
+/// D-01 of Phase 73.1 with progress: after the stop the final commit ends
+/// only when no upload ends for the unmount limit. In the first try an
+/// upload ends (the sync of the busy hook), then a put waits for a slot and
+/// hands back at the bound (the hand-back exit: the first busy retry comes
+/// at the bound, far below the engine stall of 7 s; the put is on a writer of
+/// the splice, so `slot_yields` of the main writer does not see it). The retry saw progress, so
+/// it pauses and tries again; the store is free at its first retry, and the
+/// next try finalizes the cell and commits. No failure text, the lease is
+/// given back, and a new mount reads the file with nothing to replay.
+#[test]
+fn stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress() {
+    let run = stop731_overlay_destroy(true);
+    assert!(run.before_busy.is_some(), "the busy hook did not run: the test did not run the case");
+    assert!(run.waits >= 1, "no slot wait of the final commit ended busy: the test did not run the case ({} slot waits)", run.waits);
+    assert!(run.tries >= 1, "the final commit made no second try after the hand-back: a busy try after progress must be tried again ({} busy tries)", run.tries);
+    let first_retry = run.first_retry.expect("no busy retry");
+    assert!(first_retry >= STOP731_BOUND && first_retry <= STOP731_BOUND + STEP, "the busy try must end at the hand-back exit at the bound {STOP731_BOUND:?} (the engine stall is {REL03_STALL:?}), not at {first_retry:?}");
+    assert!(run.committed, "after the stop the final commit must be tried again while the store makes progress, also under the unmount limit (took {:?}): {:?}", run.took, run.failure);
+    assert!(run.took < REL03_STALL, "the final commit took {:?}", run.took);
+    assert_eq!(run.failure, None, "a final unit that succeeds has no failure text");
+    assert_eq!(run.lease, None, "a final commit that is made gives the lease back");
+    assert!(run.content.as_ref().is_ok_and(|c| *c == run.model), "a new mount reads the file equal to the model: {:?}", run.content.as_ref().map(Vec::len));
+    assert!(run.replayed.is_empty(), "the final commit covers the write log: the next mount must replay nothing: {:?}", run.replayed);
 }
 
 /// Research C of Phase 73.1: a busy try of the bounded final commit does not
 /// store again what an earlier try stored. The finalize works on clones and
 /// installs a step only after it succeeded, so a new try goes on from the
-/// stored steps. Rig: a live overlay cell with several rebase steps (the
-/// `save_steps` count does not see the steps of the destroy, which are not
-/// counted steps, so the test counts the rebases of the destroy); the store
-/// is busy at the destroy and free at the end of the first slot wait, and
-/// the next try finalizes and commits. The rebases of the destroy equal
-/// those of a reference run on a free store with the same seeds and tuning,
-/// and a new mount reads the file equal to the model.
+/// stored steps. The rig of
+/// `stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress`:
+/// the store gets busy after the first rebase step of the destroy is stored,
+/// so the busy try stored at least one step. The test counts the rebases of
+/// the destroy (`test_rebase_count`; the destroy steps do not count
+/// `save_steps`). They equal those of a reference run on a free store with
+/// the same seeds and tuning.
 #[test]
 fn stop731_a_second_final_try_does_not_store_the_stored_steps_again() {
-    let Stop731OverlayRun { committed: ref_committed, rebases: ref_rebases, content: ref_content, model, .. } = stop731_overlay_destroy(false);
-    let Stop731OverlayRun { committed, rebases, waits, tries, content, .. } = stop731_overlay_destroy(true);
-    eprintln!(
-        "second final try: reference committed={ref_committed} rebases={ref_rebases}; busy committed={committed} rebases={rebases} slot_waits={waits} busy_tries={tries}; next mount: {}",
-        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == model), Err(e) => e.clone() }
-    );
-    assert!(ref_committed && ref_rebases >= 2, "the reference run must commit with several rebase steps (committed={ref_committed}, {ref_rebases} rebases)");
-    assert!(ref_content.as_ref().is_ok_and(|c| *c == model), "the reference run reads back the model");
-    assert!(waits >= 1 && tries >= 1, "the finalize met no busy store: the test did not run the case ({waits} slot waits, {tries} busy tries)");
-    assert!(committed, "the next try after the busy one must finalize and commit");
-    assert_eq!(rebases, ref_rebases, "a new try stored a step again (or left one out): {rebases} rebases, the reference has {ref_rebases}");
-    assert!(content.as_ref().is_ok_and(|c| *c == model), "a new mount reads the file equal to the model: {:?}", content.as_ref().map(Vec::len));
+    let reference = stop731_overlay_destroy(false);
+    let run = stop731_overlay_destroy(true);
+    assert!(reference.committed && reference.rebases >= 2, "the reference run must commit with several rebase steps (committed={}, {} rebases)", reference.committed, reference.rebases);
+    assert!(reference.content.as_ref().is_ok_and(|c| *c == reference.model), "the reference run reads back the model");
+    let before = run.before_busy.expect("the busy hook did not run: the test did not run the case");
+    assert!(before >= 1, "the store got busy before a rebase step of the destroy was stored ({before}): the test did not run the case");
+    assert!(run.tries >= 1 && run.committed, "the next try after the busy one must finalize and commit ({} busy tries, committed={})", run.tries, run.committed);
+    assert_eq!(run.rebases, reference.rebases, "a new try stored a step again (or left one out): {} rebases, {before} before the busy try ended, the reference has {}", run.rebases, reference.rebases);
+    assert!(run.content.as_ref().is_ok_and(|c| *c == run.model), "a new mount reads the file equal to the model: {:?}", run.content.as_ref().map(Vec::len));
 }
