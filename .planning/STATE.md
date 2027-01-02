@@ -4,17 +4,17 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: "73.1"
 current_phase_name: A stop bounds every slot wait
-status: executing (4 of 8 plans done)
-stopped_at: Completed 73.1-04-PLAN.md
-last_updated: "2027-01-02T05:31:46.531Z"
+status: executing (5 of 8 plans done)
+stopped_at: Completed 73.1-05-PLAN.md
+last_updated: "2027-01-02T07:01:16.233Z"
 last_activity: 2027-01-02
-last_activity_desc: "73.1-04 complete: the flusher, the commit timer and root commit run in StopEnds; FlushStep::Stopped counts nowhere; a stopped commit gives the stop error, not Corrupted; wr01 changed; fence guard; owner finding W17 (replay of a joined mount after the first signal)"
-state_head: e5e0203032a1b71f4e22e6a6dc863cfc26825ea0
+last_activity_desc: "73.1-05 complete: the D-10 give-up matrix for flush-on-fsync, periodic (log kept, no defect) and no-wal; the store close bound; D-08 two mounts and two stores; item A commit path with progress; item B: the replay of a joined root runs in StopEnds (W17 option a); item C: the collector round has no slot wait, no change (owner item)"
+state_head: 9b6fdb087d43f43268ef838f98b6fc3fbbc09357
 progress:
   total_phases: 8
   completed_phases: 7
   total_plans: 63
-  completed_plans: 59
+  completed_plans: 60
   percent: 88
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5, 9be62a71): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound). 73.1-03 done (cc8c04f8, caeec4d7, bf5e6e87): request jobs and parked attempts end their slot wait at the stop with EIO (D-06; StopEnds in request_scope and run_attempt, RequestScope unchanged); the triage sweep changed no test. 73.1-04 done (7dda6124, e9e92fa2, e5e02030, b0089b34): the flusher, the commit timer and root commit end their slot wait at the stop (FlushStep::Stopped counts nowhere; a stopped commit gives the stop error, not Corrupted; wr01 counts hand-backs from its arm); owner finding W17: the replay of a joined mount after the first signal keeps the stall rule and the process exit waits for it (log safe); next 73.1-05.
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5, 9be62a71): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound). 73.1-03 done (cc8c04f8, caeec4d7, bf5e6e87): request jobs and parked attempts end their slot wait at the stop with EIO (D-06; StopEnds in request_scope and run_attempt, RequestScope unchanged); the triage sweep changed no test. 73.1-04 done (7dda6124, e9e92fa2, e5e02030, b0089b34): the flusher, the commit timer and root commit end their slot wait at the stop (FlushStep::Stopped counts nowhere; a stopped commit gives the stop error, not Corrupted; wr01 counts hand-backs from its arm); owner finding W17: the replay of a joined mount after the first signal keeps the stall rule and the process exit waits for it (log safe). 73.1-05 done (1ba21088, bf4a5fc2, 0b241913, 1533c638, 66134d91, 9b6fdb08): the D-10 give-up matrix for flush-on-fsync, periodic (log kept, busy, replay works: no defect) and no-wal ((N + 2) bounds, exit 1); the store close at the unmount ends at the bound; D-08 tests (two mounts, two stores); the commit path with progress; W17 option (a): start_in runs the replay of a joined root in StopEnds; the collector round has no slot wait, so no change (owner item: a slow backend call of the collector can delay the exit); next 73.1-06.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
@@ -177,6 +177,7 @@ Last activity: 2027-01-01 — 73-06 complete (one af:plain comment on #170; reco
 | Phase 73.1 P01 | 45min | 3 tasks | 7 files |
 | Phase 73.1 P02 | 55min | 3 tasks | 8 files |
 | Phase 73.1 P04 | 55min | 3 tasks | 6 files |
+| Phase 73.1 P05 | 70min | 5 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -399,6 +400,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 73.1]: 73.1-03: D-06 entered only in request_scope and run_attempt (StopEnds next to the deadline scope); the public RequestScope is unchanged, so direct RequestScope::enter callers outside slicefs keep the old behavior
 - [Phase 73.1]: 73.1-04: the stop classification (FlushStep::Stopped, the stop error of commit_timer::commit) needs the stop flag AND StopEnds::current(), so the final commit and the first commit of a mount start keep their error types
 - [Phase 73.1]: 73.1-04: StopEnds for the whole flusher and commit timer threads (they never run the final commit) and around commit_retrying only in ctl::commit; the fence cut of file_fence gets no stop mapping (file_fence drops the error to EIO)
+- [Phase 73.1]: 73.1-05: W17 option (a): start_in runs recover_pending of a joined root (HostRole::Joined) in StopEnds; the first root keeps its rule (it replays before its signal handler)
+- [Phase 73.1]: 73.1-05: no StopEnds for the collector: a round has no slot wait (one-thread writer, copies in ordinary packs uploaded by the round thread); its exit delay is a backend call in flight (owner item)
 
 ### Pending Todos
 
