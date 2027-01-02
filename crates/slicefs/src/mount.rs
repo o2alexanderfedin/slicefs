@@ -347,7 +347,7 @@ pub(crate) fn recover_pending(
             // joined root runs in `StopEnds`) names the stop with the words
             // of the stop error of a commit, not the errno of the stopped
             // store call. A busy give-up keeps its text.
-            let why = if !crate::is_busy_error(&e) && crate::commit_timer::ended_by_stop(&fs) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+            let why = if crate::commit_timer::stopped_not_busy(&fs, &e) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
             let text = format!("write log replay failed: {why}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS);
             return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }

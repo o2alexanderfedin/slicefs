@@ -53,3 +53,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 100 filtered out
 # change: cli.rs mount doc comment (af:plain final text of plan 09, item 4)
 # green: cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests : 58 passed, 0 failed
 # docs: cargo +1.101.0 build -p slicefs-cli --bin slicefs; docs-check.py commands --write target/debug/slicefs (27 command paths); docs-check.py commands target/debug/slicefs: ok
+
+# Fix 2 follow-up (GUARD, no behavior change): the condition of the replay text is the private helper
+#   commit_timer::stopped_not_busy(fs, e) (pub(crate)), so its busy check has a unit test
+#   (commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error). No red run: the
+#   behavior came with 53df9e2f; the mutation check (M110) shows that the test sees a break of the busy check.
+# green: cargo +1.101.0 test -p slicefs --lib -- commit_timer:: mount::tests::stop731_a_joined_ mount::tests::recover_pending : 13 passed, 0 failed

@@ -188,6 +188,15 @@ pub(crate) fn ended_by_stop(fs: &SliceFsFilesystem) -> bool {
     fs.stop_flag().is_set() && storage_engine::StopEnds::current()
 }
 
+/// True when the error `e` (not busy: no `MetaError::Busy` in its chain) of
+/// a store call of this thread can be the end of an upload wait at the stop
+/// ([`ended_by_stop`]). The replay of a joined root (`mount::recover_pending`,
+/// plan 73.1-09) then names the stop ([`STOP_WHY`]) in place of the error of
+/// the stopped call. A busy give-up keeps its text and its busy type.
+pub(crate) fn stopped_not_busy(fs: &SliceFsFilesystem, e: &(dyn std::error::Error + 'static)) -> bool {
+    !crate::is_busy_error(e) && ended_by_stop(fs)
+}
+
 /// `e`, or the stop error of a commit when a stop ended an upload wait of the
 /// commit ([`ended_by_stop`]). The engine gives a stopped wait as a plain
 /// I/O error, which the cut and the finish give as `MetaError::Corrupted`;
@@ -646,6 +655,26 @@ mod tests {
         assert!(matches!(stop_or(&fs, MetaError::busy_unknown()), MetaError::Busy { .. }), "a busy error keeps its type");
         let e = stop_or(&fs, other());
         assert!(is_stop(&e), "in the scope after a stop: the stop error, not {e:?}");
+    }
+
+    // Plan 73.1-09: the replay of a joined root names the stop only for a
+    // non-busy error of a thread in the stop rule after a stop; a busy error
+    // (also in the chain of another error) keeps its text.
+    #[test]
+    fn stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs_on_disk(dir.path());
+        let plain = std::io::Error::other("errno 5");
+        let busy = std::io::Error::other(MetaError::busy(Some(Duration::from_secs(7)), None));
+        {
+            let _scope = storage_engine::StopEnds::enter();
+            assert!(!stopped_not_busy(&fs, &plain), "no stop");
+        }
+        fs.stop_flag().stop_process();
+        assert!(!stopped_not_busy(&fs, &plain), "out of the scope");
+        let _scope = storage_engine::StopEnds::enter();
+        assert!(stopped_not_busy(&fs, &plain), "in the scope after a stop");
+        assert!(!stopped_not_busy(&fs, &busy), "a busy error in the chain keeps its text");
     }
 
     #[test]
