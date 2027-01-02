@@ -71,9 +71,10 @@ Exit status:
   1    the command failed
   2    the command line is wrong
   75   the store is busy: no pack upload ended for the time of the
-       stall limit. Nothing is lost; run the command again later. A
-       mount that exits 75 keeps its write log, and the next mount
-       replays it";
+       stall limit. After a stop, the final commit of a mount uses
+       mount.unmount_limit when it is less. Nothing is lost; run the
+       command again later. A mount that exits 75 keeps its write
+       log, and the next mount replays it";
 
 /// The exit status block of `store create`. It has no 75: the command
 /// never waits on a busy store (plan 71-16). It puts one object, and its
