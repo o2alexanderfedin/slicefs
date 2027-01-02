@@ -59,3 +59,13 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 100 filtered out
 #   (commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error). No red run: the
 #   behavior came with 53df9e2f; the mutation check (M110) shows that the test sees a break of the busy check.
 # green: cargo +1.101.0 test -p slicefs --lib -- commit_timer:: mount::tests::stop731_a_joined_ mount::tests::recover_pending : 13 passed, 0 failed
+
+# Fix 1 follow-up: the full slicefs lib run found one older test that pinned the old words of the other lost-end branch
+# run: cargo +1.101.0 test -p slicefs --lib (the local checks)
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... FAILED
+thread 'patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy' panicked at crates/slicefs/src/patient_wait_tests.rs:6635:5:
+test result: FAILED. 1024 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+# the text on the code of d43e10f7: "the final commit at the unmount failed (no pack upload ended for 2 s); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)"
+#   (the stall of its wait, SHORT_SLOT_STALL 2 s; no stop). The test asserted "the final commit at the unmount failed (the store is busy".
+# change (test only): the assertion names the new words with the stall limit and asserts no "try the call again"; the doc comment says so
+# green: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::rel03_with_no_write_log : 1 passed

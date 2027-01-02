@@ -6609,8 +6609,9 @@ fn rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok() {
 /// The give-up of the final unit with no usable write log (`no-wal`): the
 /// rule of #850 (the commit is the only copy of the changes; a give-up of
 /// it loses them). The record is not busy: a new try cannot give the lost
-/// changes back (exit code 1, not 75). The text names the busy error of the
-/// commit and the mode, and promises no replay. The lease is given back.
+/// changes back (exit code 1, not 75). The text names the time with no
+/// pack upload (plan 73.1-09: not the busy words "try the call again") and
+/// the mode, and promises no replay. The lease is given back.
 #[test]
 fn rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy() {
     let m = rel03_mount(Some(SHORT_SLOT_STALL));
@@ -6632,7 +6633,8 @@ fn rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy() {
     assert!(took >= REL03_STALL, "the retry gives up at the stall limit, not at {took:?}");
     assert!(!busy, "no usable log: the record is not busy (a new try cannot give the changes back)");
     let text = failure.expect("the failure text");
-    assert!(text.contains("the final commit at the unmount failed (the store is busy") && text.contains("no-wal"), "{text}");
+    assert!(text.contains(&format!("the final commit at the unmount failed (no pack upload ended for {}); the changes since the last commit are lost", crate::filesystem::limit_words(SHORT_SLOT_STALL))) && text.contains("no-wal"), "{text}");
+    assert!(!text.contains("try the call again"), "no-wal: the end is not busy: {text}");
     assert!(!text.contains("replay") && !text.contains(crate::filesystem::LEASE_STAYS), "no write log: no replay and no kept lease: {text}");
     assert!(report.final_commit_failed && report.failure.as_deref() == Some(text.as_str()), "{report:?}");
     assert_eq!(lease, None, "no usable log stays: the drop gives the lease back");
