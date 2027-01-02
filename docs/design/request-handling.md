@@ -298,12 +298,13 @@ error at the hand-back. The hand-back comes after 10 s
 (`storage_engine::HandBack`). `retry_or_park` enters this scope around the
 first attempt and around each parked attempt. A release also has a park
 (see below). Only these four requests have a park. They and the cut of
-`root commit` hand back. The cut of the first try of `root commit` hands
-back at once, and the cut of each later try waits longer (D-15, see
-[the commit retry](#the-deadline-of-a-request)). These other callers
-have no hand-back: the flusher, a commit of the timer, the
+`root commit` hand back. The cut of each try of `root commit` hands back
+at once (D-15, see [the commit retry](#the-deadline-of-a-request)). These
+other callers have no hand-back: the flusher, a commit of the timer, the
 commit after the replay, a `setattr` with a truncate,
-the replay of the write log, the seed and the collector. Their slot wait ends when a slot is free.
+the replay of the write log and the seed. Their slot wait ends when a slot is free.
+A collector round has no slot wait: its writer has one thread, and that
+thread uploads each pack of the round itself.
 It ends with a busy error when no pack upload of the store ends for
 `Tuning::slot_stall` (60 s; on a mount, the value of `stall_limit`).
 After a stop, the flusher, the commit timer and the recovery of a joined
