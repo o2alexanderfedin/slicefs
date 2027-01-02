@@ -350,6 +350,45 @@
 ### Cost Observations
 - Notable: no cost figures were recorded for this milestone.
 
+## Milestone: v2.10 — Writes do not fail under load
+
+**Completed:** 2027-01-02 (in `develop`; no release and no tag yet)
+**Phases:** 8 (67 to 73, and the inserted 73.1) | **Plans:** 63 PLAN files, 65 SUMMARY files
+
+### What Was Built
+- Busy counters for each source of EIO or `Busy` on the write path, shown by `slicefs stats` (Phase 67).
+- One stall rule (`Patience`, one store-wide progress count, `mount.stall_limit`): a wait ends with an error only after the stall limit with no store progress, or at a stop (Phases 68, 69).
+- The engine slot wait on the stall rule, with a 10 s hand-back to the retry park for a write, a flush and an fsync; `Tuning::slot_stall` replaces `Tuning::slot_wait` (Phase 70, #734).
+- Release, write-log replay and commit wait and try again on a busy store; `MetaError::Busy`; a busy give-up exits 75 (Phase 71, #422).
+- A locked-step fallback after dropped step tries (`write.step_fallback`) (Phase 72, #655).
+- Docs of the wait rule and of how to leave a stuck store; #170 closed (Phase 73).
+- After the first stop signal, background slot waits end at once, and the final commit ends at `mount.unmount_limit` (Phase 73.1, owner decision 2027-01-01).
+
+### What Worked
+- Evidence first: Phase 67 counted each busy source before any behavior changed, so each later phase had a named cause.
+- Red tests on virtual time before each fix, and a mutation check on each phase, found weak tests before the merge.
+- One primitive (`Patience`) for all waits kept the rule the same in the mount, the engine and the CLI.
+
+### What Was Inefficient
+- Phase 71 grew to 17 plans. Its first verification had gaps, and two overrides closed them.
+- Many load flakes on a busy host or Linux VM (#842, #843, #864, #897, #899, #901, #902, #903) took debug time. Most causes were in test rigs that moved the manual clock while real disk work ran.
+- The owner decision on the stop rule came after Phase 73, so Phase 73.1 was inserted and reopened STALL-04.
+- The local gates of Phase 73.1 did not run `scripts/safety/model.sh`; the Safety job found a loom compile break, fixed in `7e6d07a3`.
+- Three SUMMARY files have frontmatter that is not valid YAML, and 6 of 8 phases have no validated Nyquist report.
+
+### Patterns Established
+- A test rig holds the manual clock while real work runs on other threads (a clock track), so virtual time does not move past real work.
+- A design limit that the owner must decide is recorded as an owner note, not as a gap.
+- An override records who accepted it: the owner, or the orchestrator for a reversible test-record choice.
+
+### Key Lessons
+- Put `scripts/safety/model.sh` in the local gates of each phase that adds tests to a module with `--cfg loom` users.
+- Ask the owner about stop and shutdown rules before the docs phase, so no phase must be inserted after it.
+- Split a phase when its plan count goes above about 10.
+
+### Cost Observations
+- Notable: no cost figures were recorded for this milestone.
+
 ## Cross-Milestone Trends
 
 | Milestone | Phases | Plans | Requirements superseded |
@@ -365,3 +404,4 @@
 | v2.7 | 5 | 39 | 0/14 (READ-01 partly met, accepted) |
 | v2.8 | 6 | 46 | 0/24 (BOPEN-05 partly met, accepted) |
 | v2.9 | 4 | 6 | 0/12 (REL-04 with a caveat) |
+| v2.10 | 8 (73.1 inserted) | 63 (+2 follow-ups) | 0/23 (STALL-04 changed by an owner decision) |

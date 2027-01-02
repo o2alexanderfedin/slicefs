@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "GitHub issue #907: snapshot_tags_tests: all 13 tests ran over 60 s and the watchdog stopped them (Linux Docker, once), branch gsd/phase-71-busy-store at b61701cc"
 created: 2026-12-30T19:15:00Z
 updated: 2026-12-30T19:55:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

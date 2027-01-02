@@ -1,3 +1,10 @@
+---
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: unknown
+---
+
 # v2.9.2 backport of #846, #847, #849
 
 The fix of these three data-loss bugs comes from the branch

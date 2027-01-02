@@ -3,6 +3,10 @@ status: diagnosed
 trigger: "pack_list test a_commit_with_one_new_pack_writes_at_most_three_list_objects wrote 4 list objects (Linux CI PR #835, seen once); did Phase 68 cause it?"
 created: 2026-12-24T00:00:00Z
 updated: 2026-12-24T21:00:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: diagnosed
 ---
 
 ## Current Focus

@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "PR #893 (gsd/phase-71-busy-store, 49e4cbbf), safety.yml coverage job run 52655441301: busy_exit_codes::seed_on_a_busy_store_exits_75 failed at line 547: the seed gave up after 14.85s, not at the stall limit 7s (exit 75; bound STALL <= took <= 2*STALL on the ManualClock)."
 created: 2026-12-29T18:00:00Z
 updated: 2026-12-29T21:30:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

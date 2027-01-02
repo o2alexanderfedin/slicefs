@@ -10,7 +10,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Done:** v2.9 Release v2.8 and two operator fixes (completed 2026-12-23; release `v2.8.0` published 2026-12-23 from `main`). Earlier: v2.8 (2026-12-22, released as `v2.8.0` through v2.9), v2.7 (2026-12-17, release `v2.7.0`), v2.6 (2026-12-15, releases `v2.6.0` and `v2.6.1`), v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1, v2.7.0, v2.8.0. Release tags come only from `release.yml` on `main`.
+**Done:** v2.10 Writes do not fail under load (completed 2027-01-02; in `develop`, no release and no tag yet). Earlier: v2.9 (2026-12-23, release `v2.8.0` published 2026-12-23 from `main`), v2.8 (2026-12-22, released as `v2.8.0` through v2.9), v2.7 (2026-12-17, release `v2.7.0`), v2.6 (2026-12-15, releases `v2.6.0` and `v2.6.1`), v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1, v2.7.0, v2.8.0. Release tags come only from `release.yml` on `main`.
 
 - Store format 11 (v2.6.0) is frozen: each later release reads store format 11 and later, or converts it (#156). A fixture store made by `v2.6.0` is read in CI on each PR; a build that cannot read it fails CI.
 - `seed` always makes a tag with a required `--name`; a repeat with the same name and tree changes nothing; `seed` into a path with no store is refused (`slicefs store create` makes a store).
@@ -25,25 +25,18 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Branch open (v2.8): an optional store index (`sindex/`, built by GC) makes `mount --branch` a fixed number of requests at any pack count; `root create` is bounded. Stores without the index use the full read; v2.6.0 and v2.7.0 read an indexed store.
 - Several mounts (v2.8): one store process per store hosts every mount of that store on one machine (`Op::Mount` join through `ctl/`, schema 1), with a gate, a write log and a lock for each root. GC runs while several roots are mounted (one collector per store process). Each root replays its own log after a crash. `unmount <mountpoint>` stops one mount; a signal unmounts all. `root list` has a `MOUNT` column (JSON schema 2). For `s3://` stores `ctl/` is in the run folder (`run_dir`, `SLICEFS_RUN_DIR`).
 - User kit (v2.8): `slicefs report` (no paths) and GitHub issue forms; a user guide under `docs/user` checked against `--help` in CI.
-- Operator fixes (v2.9, in `v2.8.0`): `slicefs gc` exits with code 3 when its store-index step fails. At the first stop signal each unmount has a time limit (`mount.unmount_limit`, default 5 s); a late mount gets one line, the other mounts end with a final commit (#608 fixed). The limit does not bound the final commit (an `s3://` store needs a longer stop timeout; #760).
+- Operator fixes (v2.9, in `v2.8.0`): `slicefs gc` exits with code 3 when its store-index step fails. At the first stop signal each unmount has a time limit (`mount.unmount_limit`, default 5 s); a late mount gets one line, the other mounts end with a final commit (#608 fixed). Since v2.10 (Phase 73.1), the limit also bounds the slot wait of the final commit: it ends when no upload finishes for `mount.unmount_limit`. The limit does not bound the join of the upload threads at the close or the 120 s S3 call limit; an `s3://` store can need a longer stop timeout (#760).
 - Snapshot page cache (v2.9, in `develop`, not in `v2.8.0`): `SnapFile` pages are dropped least recently used first (#573).
+- Writes under load (v2.10, in `develop`, not released): a write, a release, a write-log replay and a commit wait while the store makes progress. A wait ends with an error only after `mount.stall_limit` (default 60 s) with no store progress, or at a stop. A write step falls back to a locked step after dropped tries (`write.step_fallback`). A busy give-up of `mount`, `root commit` and `gc` exits 75 (`EX_TEMPFAIL`). After the first stop signal, background slot waits end at once, and the final commit ends when no upload finishes for `mount.unmount_limit`. Issues #170, #422, #655 and #734 are closed.
 - Programs built on SliceFS: slicecache (a peer-to-peer build cache) and an undisclosed build delivery system.
-
-## Current Milestone: v2.10 Writes do not fail under load
-
-**Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for a set time (a stuck disk or a lost link), so no call hangs forever.
-
-**Target features:**
-- #170: find the source of each EIO and each flusher error in the S7 run (4 writers x 2 GiB, seed `1795492903707110156`), and why one commit takes 45.6 s; fix the cause.
-- #655: the write step gets a pessimistic fallback, so contention on one file never fails a write (no EIO after `STEP_TRIES` or `STEP_WAIT_MAX`).
-- #422: a busy store makes release, write-log replay and commit wait and try again, as write, flush and fsync do.
-- #734: a put of a pack of many objects does not fail with `Busy` after the 10 s slot wait on a slow disk or link.
-- Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
 
 ## Next Milestone Goals
 
-Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
+Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.10 and v2.9:
 
+- v2.10 follow-ups: #919 (no end-to-end test from a busy replay at mount start to exit 75), #900 (tracked limit of the locked step), test quality #914, #915, load flakes #842, #843, #864, #897, #899, #901, #902, #903.
+- v2.10 owner notes (Phase 73.1 design limits): a program that calls `mount::start` directly gets no unmount-limit bound (a fix needs a new public name); with `no-wal` the worst case is about (N + 2) x the bound; the 5 s default needs about 6.4 MiB/s of uploads; the collector can delay the process exit; `mount.unmount_limit` does not bound the join of the upload threads at the close or the 120 s S3 call limit; a write that meets full slots at or after the stop gets EIO at once (D-06).
+- v2.10 records: 6 of 8 phases have no validated Nyquist report; three SUMMARY files (67-01, 73-04, 73-05) have frontmatter that is not valid YAML.
 - v2.9 follow-ups: #779 part 2 (parallel crash-test rounds; part 1 merged in #780), #760 (measure the final commit at a stop on an S3 store, document a stop timeout), #768 (GC on an S3 store sends one request at a time), #771 (check source files for home-folder paths before the release run), #778 and #776 (cut the work and set a time budget of the coverage job; the 15-minute limit is an owner exception), flake #764.
 - v2.9 tech debt (audit): on macOS the unmount worker still checks the mount table by `getfsstat` only (use the fsid rule there too); the slab LRU of `snap_file.rs` is a near copy of `index::Pages`; the docs edits of Phase 66 did not go through af:plain.
 - Owner decisions still open: #685 (spike: weak index with a strong CLOCK tail), #110 (chunk index layout, examine again).
@@ -57,6 +50,8 @@ Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
+
+**v2.10:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed (#170, #422, #655, #734). Phases 67 to 73 and the inserted 73.1. Completed 2027-01-02; 23/23 requirements, audit tech_debt accepted at the close.
 
 **v2.9:** Fix two operator faults (`slicefs gc` exit code, a time limit for each unmount at the first signal), then publish the v2.8 work as release `v2.8.0`; LRU snapshot page cache (#573) added after the release. Completed 2026-12-23; 12/12 requirements (REL-04 with a caveat), audit tech_debt accepted by the owner.
 
@@ -184,9 +179,18 @@ Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
 - ✓ Release `v2.8.0` from `main` through `release.yml`, Homebrew formula and README after it, slicecache told (REL-04 with a caveat: no reply) — v2.9
 - ✓ LRU page cache for snapshot files: the dictionary page stays in the cache (#784, #573) — v2.9 (in `develop`, next release)
 
+### Validated (v2.10)
+
+- ✓ Each source of EIO or `Busy` on the write path counts itself; `slicefs stats` shows the counts (EVID-01..04) — v2.10
+- ✓ One stall rule: a wait ends with an error only after `mount.stall_limit` with no store progress, or at a stop; after a stop, slot waits end at once or at `mount.unmount_limit` (STALL-01..04) — v2.10
+- ✓ Step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (WAIT-01..03, #655, #422) — v2.10
+- ✓ The engine slot wait follows the stall rule; a put of a pack of many objects does not fail after 10 s (ENG-01..03, #734) — v2.10
+- ✓ Release, write-log replay and commit wait and try again on a busy store, with no data loss; a busy give-up exits 75 (REL-01..03, #422) — v2.10
+- ✓ A write step falls back to a locked step after dropped tries (`write.step_fallback`) (STEP-01..03, #655) — v2.10
+- ✓ S7 and a slow disk give no EIO; `docs/user/limits.md` tells what a wait is and how to leave a stuck store (DOC-01..03, #170) — v2.10
+
 ### Active
 
-- [ ] Contention and a busy store never fail a valid write, release, replay or commit (#170, #655, #422, #734) — v2.10
 - [ ] Cold reads: about 24-32 syscalls and about 1 ms of daemon CPU per MiB (#657) — rest of READ-01
 - [ ] Write path W0: fewer copies per byte written (#654)
 - [ ] Migration path between store formats (#155) — deferred until users need it
@@ -207,7 +211,7 @@ Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
 - FUSE-T is the macOS FUSE implementation (kext-free, uses NFS under the hood)
 - The `fuser` Rust crate provides cross-platform FUSE bindings
 - Rust workspace with a vendored, patched fuser; CI runs Linux tests in Docker (with pjdfstest, 4 workers) and macOS tests with FSKit mounts
-- About 198,000 lines of Rust in `crates/` after v2.9 (v2.9 changed 32 files in `crates/`: about 2,200 lines added, 230 removed). About 171,000 lines after v2.7 (v2.7 changed 165 files in `crates/`: about 15,300 lines added, 2,600 removed). About 159,000 lines after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
+- About 238,000 lines of Rust in `crates/` after v2.10 (v2.10 changed 153 files in `crates/`: about 41,800 lines added, 1,900 removed). About 198,000 lines after v2.9 (v2.9 changed 32 files in `crates/`: about 2,200 lines added, 230 removed). About 171,000 lines after v2.7 (v2.7 changed 165 files in `crates/`: about 15,300 lines added, 2,600 removed). About 159,000 lines after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
 - The architecture should anticipate distributed use but not build for it yet — clean interfaces at storage and metadata boundaries are the preparation
 
 ## Constraints
@@ -273,9 +277,14 @@ Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
 | READ-01 accepted as partly met at the v2.7 close (owner, 2026-12-17) | One plan for each READ is in place; the syscall target needs readahead | — Pending; #657 |
 | VT-03 leftovers fixed before the release: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; stress harness A/B (owner, 2026-12-17) | Tests must not wait real time; a slower harness needs a cause | ✓ Done (PRs #693, #695; median pair ratio 0.976) |
 | `slicefs gc` exit code 3 for a failed store-index step (owner, 2026-12-22) | A code of its own, so scripts can tell it from code 1 (data damage); the collector of a mount does not change | ✓ Done (Phase 63, #755) |
-| A time limit for each unmount at the first stop signal, default 5 s, from the config (owner, 2026-12-22) | One stuck unmount must not block the other mounts or the exit | ✓ Done (Phase 64, #759); the limit does not bound the final commit (#760) |
+| A time limit for each unmount at the first stop signal, default 5 s, from the config (owner, 2026-12-22) | One stuck unmount must not block the other mounts or the exit | ✓ Done (Phase 64, #759); since v2.10 (Phase 73.1) it also bounds the slot wait of the final commit; the upload-thread join and the S3 call limit stay open (#760) |
 | Coverage job limit raised from 10 to 15 min (owner exception, 2026-12-22) | The release run went over the limit while the coverage floor passed | — Pending; #776 and #778 cut the work and set a reliable budget |
 | The fixes come before the release, so `v2.8.0` has them; the LRU cache (#573) was added to v2.9 after the release (owner, 2026-12-22) | Operators get the fixes in the first release with several mounts | ✓ Done; #573 ships in the next release |
+| One stall rule for each wait of the write path: an error only after `mount.stall_limit` with no store progress, or at a stop (v2.10) | No timeout is raised and no retry hides a cause; a stuck store still ends each call | ✓ Good |
+| A busy give-up of `mount`, `root commit` and `gc` exits 75 (`EX_TEMPFAIL`); a `no-wal` final commit give-up exits 1; gc exit 3 wins over 75 (owner, 2027-01-01) | Scripts can tell a busy store from data damage | ✓ Good |
+| No typed busy field in `StopReport` now (owner, 2027-01-01) | It can be added later with no break | — Pending |
+| After the first stop signal, background slot waits end at once; the final commit and unmount upload waits end at `mount.unmount_limit` (owner, 2027-01-01; replaces Phase 70 D-04) | A stop must not wait up to the stall limit for a slot | ✓ Done (Phase 73.1); design limits are owner notes |
+| `Tuning::slot_stall` replaces `Tuning::slot_wait`, with no alias (owner, 2026-12-25) | One name for the stall rule of the slot wait | ✓ Done |
 
 ## Evolution
 
@@ -296,4 +305,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-23 after start of milestone v2.10*
+*Last updated: 2027-01-02 after v2.10 milestone*

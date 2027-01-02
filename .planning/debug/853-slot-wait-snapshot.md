@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "PR #850 head 1a4d631a, CI macOS (run 52116119067, job 161149996449): storage-engine --test seal, test a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_stall ran > 60 s and the binary died with SIGABRT; 30 other seal tests passed. Pre-existing on develop (Phase 70). Also audit the Phase 70 rigs for the class: the clock moves before an engine-side effect is visible."
 created: 2026-12-27
 updated: 2026-12-27T23:40:00Z
+audit_acknowledged:
+  milestone: v2.10
+  at: 2027-01-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

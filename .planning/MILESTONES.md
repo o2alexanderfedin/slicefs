@@ -1,5 +1,30 @@
 # Milestones
 
+## v2.10 Writes do not fail under load (Completed: 2027-01-02)
+
+**Delivered:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. A wait ends with an error only when the store makes no progress for `mount.stall_limit` (default 60 s), or at a stop. The work is in `develop`. It has no release and no tag yet.
+
+**Phases completed:** 8 phases (67 to 73, and the inserted 73.1), 63 PLAN files and 65 SUMMARY files (73.1-09 and 73.1-10 have no PLAN file), 53 tasks.
+**Requirements:** 23 of 23 met.
+**Audit:** `.planning/milestones/v2.10-MILESTONE-AUDIT.md` (status tech_debt, phases 8/8, integration 7/7, flows 6/6; the tech debt is accepted at the close). Phase 71 has 2 overrides (M31 accepted by the orchestrator as a reversible test-record choice; the `no-wal` exit 1 accepted by the owner). Phase 73.1 has 1 override (accepted by the orchestrator as a reversible test-record choice).
+**Git:** 935 commits (837 with no merges) from `de7225ee` (start of v2.10) to `75991ed8` (merge of PR #921). `crates/`: 153 files changed, about 41,800 lines added, 1,900 removed. About 238,000 lines of Rust in `crates/`. Timeline: 2026-12-22 to 2027-01-02.
+**Issues closed:** #170, #422, #655, #734.
+
+**Key accomplishments:**
+- Evidence (Phase 67): each source of EIO or `Busy` on the write path counts itself, and `slicefs stats` shows the counts. One S7 run on current code (4 writers x 2 GiB) gave no EIO and no flusher error.
+- One stall rule (Phases 68 and 69): `Patience` and one store-wide progress count. The step wait, the request deadline, the commit gate and the parked-queue space wait while the store makes progress. The fixed limits `STEP_WAIT_MAX`, `STORE_WAIT` and `REQUEST_MAX` are gone.
+- Engine slot wait (Phase 70, #734): a put of a pack of many objects waits for upload slots while uploads finish. `Tuning::slot_stall` replaces `Tuning::slot_wait`, with no alias. A write, a flush and an fsync of a mount hand back at 10 s to the retry park.
+- Busy store (Phase 71, #422): release, write-log replay and commit wait and try again, with no data loss. `MetaError::Busy` is one typed error. A busy give-up of `mount`, `root commit` and `gc` exits 75 (`EX_TEMPFAIL`).
+- Step fallback (Phase 72, #655): after dropped tries, a write runs its step with the cell locked and finishes (`write.step_fallback`, `live.steps_dropped`, `live.step_fallbacks`).
+- Docs and #170 (Phase 73): S7 and a slow disk give no EIO. `docs/user/limits.md` tells what a wait is and how to leave a stuck store.
+- Stop rule (Phase 73.1, owner decision 2027-01-01): after the first stop signal, background slot waits end at once and leave their data dirty for the final commit. The final commit and the unmount upload waits end when no upload finishes for `mount.unmount_limit` (default 5 s).
+
+**Known verification overrides:** 22 newly acknowledged (17 acknowledged, 5 table rows of D70-04-1 marked `done`), 46 carried forward from a prior close (see STATE.md Deferred Items).
+**Closeout type:** override_closeout (the GSD tool reads Phases 67 to 73 as `stale`; all 8 reports pass).
+**Open for the owner:** the Phase 73.1 design limits (a) to (f) in the audit. Open follow-up: #919 (no end-to-end test from a busy replay at mount start to exit 75).
+
+---
+
 ## v2.9 Release v2.8 and two operator fixes (Shipped: 2026-12-23)
 
 **Delivered:** Two operator fixes, then the v2.8 work as release `v2.8.0` from `main` through `release.yml`. After the release, an LRU page cache for snapshot files (in `develop`, ships in the next release).

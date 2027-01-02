@@ -13,7 +13,7 @@
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
 - ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, release `v2.8.0` on 2026-12-23 through v2.9; [archive](milestones/v2.8-ROADMAP.md))
 - ✅ **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (completed 2026-12-23, release `v2.8.0`; [archive](milestones/v2.9-ROADMAP.md))
-- 🚧 **v2.10 Writes do not fail under load** - Phases 67-73 (in progress)
+- ✅ **v2.10 Writes do not fail under load** - Phases 67-73.1 (completed 2027-01-02, in `develop`, not released; [archive](milestones/v2.10-ROADMAP.md))
 
 ## Phases
 
@@ -288,253 +288,21 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 
 </details>
 
-### 🚧 v2.10 Writes do not fail under load (In Progress)
+<details>
+<summary>✅ v2.10 Writes do not fail under load (Phases 67-73.1) - COMPLETED 2027-01-02</summary>
 
-**Milestone Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for the stall limit (default 60 s), so no call hangs forever. Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
+- [x] Phase 67: Evidence, counters and red tests (5/5 plans) — completed 2026-12-24 (#170)
+- [x] Phase 68: Stall primitive and progress sources (4/4 plans) — completed 2026-12-24
+- [x] Phase 69: Patient waiters in the mount (6/6 plans) — completed 2026-12-25 (#655, #422)
+- [x] Phase 70: Engine slot wait (7/7 plans) — completed 2026-12-26 (#734)
+- [x] Phase 71: Release, replay and commit on a busy store (17/17 plans) — completed 2026-12-29 (#422, PR #893)
+- [x] Phase 72: Pessimistic step fallback (10/10 plans) — completed 2027-01-01 (#655, PR #911)
+- [x] Phase 73: Close #170 and docs (6/6 plans) — completed 2027-01-01 (#170, PR #917)
+- [x] Phase 73.1: A stop bounds every slot wait (INSERTED) (8/8 plans, and the follow-ups 73.1-09 and 73.1-10) — completed 2027-01-02 (PR #921)
 
-- [x] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170) (completed 2026-12-24)
-- [x] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag (completed 2026-12-24)
-- [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
-- [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
-- [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
-- [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
-- [x] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store (completed 2027-01-01)
-- [x] **Phase 73.1: A stop bounds every slot wait (INSERTED)** - after the first stop signal, background slot waits end at once; the final commit and unmount upload waits end when no upload finishes for `mount.unmount_limit` (owner decision 2027-01-01, supersedes Phase 70 D-04; STALL-04) (verified 2027-01-02, not merged)
+In `develop`, no release and no tag yet (a release needs the owner OK and `release.yml` on `main`). Audit: tech_debt, 23/23 requirements, phases 8/8, integration 7/7, flows 6/6; the tech debt is accepted at the close. Full details: [`.planning/milestones/v2.10-ROADMAP.md`](milestones/v2.10-ROADMAP.md). Audit: [`.planning/milestones/v2.10-MILESTONE-AUDIT.md`](milestones/v2.10-MILESTONE-AUDIT.md).
 
-### Phase 67: Evidence, counters and red tests
-
-**Goal**: The owner and each later phase know, from one run on current code, which wait or error produced each EIO and each flusher error of S7 and where the 45.6 s commit went, and each source of EIO or `Busy` on the write path counts itself. No behavior changes in this phase.
-**Depends on**: Nothing (first phase of v2.10; v2.9 ended at Phase 66)
-**Requirements**: EVID-01, EVID-02, EVID-03, EVID-04
-**Success Criteria** (what must be TRUE):
-  1. `slicefs stats` shows an always-on counter for each of the seven sources of EIO or `Busy` on the write, flusher, release, replay and commit paths: slot wait, step wait, step tries, request deadline, gate deadline, parked-queue space and the 60 s busy limit (`busy_limit`). A test on virtual time forces each source once and sees its counter go up by one (EVID-01).
-  2. One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux) is recorded in `.planning/debug/170-eio-under-load.md` with its stderr and counters. It names the source of each EIO and each flusher error (or says that none was seen), and it splits the time of the slowest commit into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`) (EVID-02).
-  3. A test makes the final release of a write-log replay meet a busy store and shows whether data is lost after the next mount. The result is recorded; if data is lost, a separate bug issue is open (EVID-03).
-  4. A test makes a manifest-page put meet a busy store and shows whether a ZERO digest is installed. The result is recorded; if it is installed, a separate bug issue is open (EVID-04).
-**Plans**: 5/5 plans complete
-
-Plans:
-**Wave 1**
-- [x] 67-01-PLAN.md — tracer: `BusyCounters` through `App`, ctl `stats` op, `slicefs stats` live section and `--json` `live` (wave 1)
-- [x] 67-02-PLAN.md — EVID-03 confirmed; EVID-04 ZERO-digest red test, owner gate if red (wave 1)
-
-**Wave 2** *(blocked on Wave 1 completion)*
-- [x] 67-03-PLAN.md — count sites: slot wait, step wait, step tries, request deadline in the step wait (wave 2)
-- [x] 67-04-PLAN.md — count sites: parked-queue space, busy-retry deadline, `busy_limit`; mount park wiring (wave 2)
-
-**Wave 3** *(blocked on Wave 2 completion)*
-- [x] 67-05-PLAN.md — EVID-02: S7 prints, commit finish split, the run and the record (wave 3)
-
-### Phase 68: Stall primitive and progress sources
-
-**Goal**: One no-progress detector and one store-wide progress count exist on the injected clock, so each later wait can end by "no progress for the stall limit" and not by a fixed time. This phase only adds them; the waits move onto them in Phases 69-72.
-**Depends on**: Phase 67
-**Requirements**: STALL-01, STALL-02, STALL-03, STALL-04
-**Success Criteria** (what must be TRUE):
-  1. On a manual clock, `Stall` reports "no progress" at exactly `stall_limit` after the last progress and not before, and each progress step starts the count again; the test uses no real time (STALL-01).
-  2. The store-wide progress count goes up by one at each finished pack upload, and a thread that did not start the upload can read it (STALL-01).
-  3. `stall_limit` can be set by flag, environment variable and TOML, with the default 60 s. A start check refuses a value that breaks `SUBMIT_WAIT > 3 x stall_limit`, with a message that names the bound (STALL-02).
-  4. The busy mark is set where the store wait ends: for an error of any type at that point, a caller on the same thread (the commit) can still tell "busy" from a real error (STALL-03).
-  5. A stop flag is set at the first stop signal and at the entry of `destroy`; a wait that uses `Stall` and sees the flag ends at once, with no advance of the clock (STALL-04).
-**Plans**: 4/4 plans complete
-
-Plans:
-**Wave 1**
-- [x] 68-01-PLAN.md — tracer: `Stall`, `StopFlag`, progress count on `Store` (+1 per upload end), `ChunkStore::progress`, `App::stop_flag` (wave 1)
-- [x] 68-02-PLAN.md — `mount.stall_limit` (flag, env, TOML), 1..=66 check against `SUBMIT_WAIT`, store-wide row, docs (wave 1)
-- [x] 68-03-PLAN.md — busy mark moves into chunk-store, set at `timed_out`; commit keeps the mark (wave 1)
-
-**Wave 2** *(blocked on Wave 1 completion)*
-- [x] 68-04-PLAN.md — stop flag set at the first signal (`signal_stop`) and at `destroy` entry (wave 2)
-
-### Phase 69: Patient waiters in the mount
-
-**Goal**: A writer that waits for another writer, a request with its deadline, a commit that waits for the gate and a parked item that waits for queue space wait while the store makes progress, and end with an error only after the stall limit with no progress. This phase comes before the engine change, so a longer engine wait cannot give a false EIO to a waiter of a live holder.
-**Depends on**: Phase 68
-**Requirements**: WAIT-01, WAIT-02, WAIT-03
-**Success Criteria** (what must be TRUE):
-  1. On a manual clock, a writer that waits for another writer's step while the holder's pack upload takes 40 s (more than 15 s) gets no EIO and finishes after the upload; with no progress it gets EIO at the stall limit. `STEP_WAIT_MAX` no longer exists. The test fails before the change (WAIT-01).
-  2. The request deadline, the commit-gate wait and the parked-queue space wait: with a finished upload every 59 s for several rounds, none of them ends in EIO; with no progress, each ends at the stall limit. The tests fail before the change (WAIT-02).
-  3. Replay, commit and the test harness use one blocking busy-retry on `Stall`: it waits while uploads finish, gives the typed busy error at the stall limit, and each progress step ticks the pool watchdog, so the daemon is not stopped while a progressing store is waited on (WAIT-03). The new release and commit cases of Phase 71 use the same retry.
-  4. The stop flag of Phase 68 ends each of these waits at once, tested on a manual clock with no advance of the clock.
-**Plans**: 6/6 plans complete
-
-Plans:
-- [x] 69-01-PLAN.md — Wave 0: the criterion tests, red on the phase base (logs saved, committed ignored), and the SlowBackend end-to-end spike
-- [x] 69-02-PLAN.md — Patience, wait_on_until, pause_watch, stall_limit through the App to every fs, wait_step on Patience, Started::stop sets the own flag (WAIT-01)
-- [x] 69-03-PLAN.md — sliding request deadline of stall_limit (no fixed 120 s), the commit-gate wait on Patience (WAIT-02)
-- [x] 69-04-PLAN.md — retry_busy with Retried/GiveUp; the two loops, handle_flush and the S7 harness write and commit on it (WAIT-03)
-- [x] 69-05-PLAN.md — the park on Patience (item, space wait, retry thread, first attempt); the fixed busy window removed (WAIT-02)
-- [x] 69-06-PLAN.md — user and design text (af:plain), phase gate and the tally of 31 mutations
-
-### Phase 70: Engine slot wait (#734)
-
-**Goal**: A put of a pack of many objects waits for an upload slot while uploads finish and fails with `Busy` only when no upload ends for the stall limit, also on a slow disk or link.
-**Depends on**: Phase 69 (the waiters above the engine are patient first)
-**Requirements**: ENG-01, ENG-02, ENG-03
-**Success Criteria** (what must be TRUE):
-  1. On a fake backend and a manual clock, with an upload that ends every 59 s for 10 rounds, a put of a pack of many objects does not fail with `Busy`; with no upload ending, it fails with `Busy` at exactly the stall limit. This holds for all three cases of `store_in`. The tests fail before the change (the 10 s `slot_wait`) (ENG-01).
-  2. A waiting put wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Each wake-up is tested by its event, with no advance of the clock (ENG-02).
-  3. While a put waits, the lease is renewed, `close()` returns, and another thread can take the global `WINDOW` lock (ENG-02).
-  4. With the mount's 10 s `slot_yield`, a waiting request goes to the retry queue, its thread is free, and the call does not fail: it finishes when a slot is free. A put on the engine alone, with the engine default, has no hand-back (ENG-03).
-**Plans**: 7/7 plans complete
-
-Plans:
-- [x] 70-01-PLAN.md — Wave 0: the criterion tests of SC1-SC4, red on the phase base (logs saved, committed ignored), and the guards
-- [x] 70-02-PLAN.md — the hand-back thread scope; the mount park gives 10 s (`SLOT_YIELD`) to each attempt; the rigs move from a short slot wait to a short hand-back (ENG-03 wiring)
-- [x] 70-03-PLAN.md — one wait turn for the three cases of `store_in` on the stall rule; `Tuning::slot_stall` (owner O1: variant A) set from `mount.stall_limit`; the injected wake cap; the engine tests of the old rule rewritten (ENG-01)
-- [x] 70-04-PLAN.md — the front, mount and CLI tests green (a big-chunk write parks and reads back); the last old-rule tests moved; `Tuning::slot_wait` removed (ENG-01, ENG-03)
-- [x] 70-05-PLAN.md — the event counter; the wakes at a lost lease and at `close()`, also on a mount; renewal not blocked (ENG-02)
-- [x] 70-06-PLAN.md — the `WINDOW` retry loop (`try_put`, the wait outside the lock); the Linux memory bound (ENG-02)
-- [x] 70-07-PLAN.md — user and design text (af:plain), the release note of the rename, both request bounds, the final gate (Linux suite, docs check), the tally of 44 mutations, the coverage gate of the Safety workflow
-
-### Phase 71: Release, replay and commit on a busy store (#422)
-
-**Goal**: A release, the write-log replay at mount and each commit (`root commit`, the commit after replay, the final commit at unmount) wait on a busy store and try again, as write, flush and fsync do, and no data is lost on the way.
-**Depends on**: Phase 70 (and Phase 69 for the stop rule and the shared retry)
-**Requirements**: REL-01, REL-02, REL-03
-**Conditional**: if the EVID-04 test shows that a busy manifest-page put installs a ZERO digest, its fix goes into this phase before the retry work. It has no requirement ID and is tracked by the bug issue that EVID-04 opens.
-**Success Criteria** (what must be TRUE):
-  1. A `release` on a busy store frees its handle once, keeps its dirty data, returns with no request deadline and finishes later through the retry queue. A store that is busy for several tries and then free gives the full file content, and releases of one inode finish in order. The test fails before the change (REL-01).
-  2. Replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed; after the store is free, or after a crash and a new mount, the content is complete. If the EVID-03 test showed a loss, it now passes (REL-02).
-  3. `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate: readers and writers of the mount are not blocked while the retry waits. A store that is busy for several stall-limit periods but makes progress gives success; with no progress the caller gets the typed busy error and not `Corrupted` (REL-03).
-  4. A test in the in-process crash suite (`crash_inproc/fault.rs`) shows that a whole-commit retry after a made cut loses no acknowledged data and leaves no damaged commit (REL-03).
-  5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
-  6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
-  7. The `g839` gate-wait test does not fail under load: the cause of its `Err(Timeout)` and "no event" failures with 6 module processes in parallel is found and fixed, and a loop of at least 120 module runs at 6 in parallel is green (#842).
-**Plans**: 17/17 plans complete
-
-Plans:
-**Wave 1**
-- [x] 71-01-PLAN.md — Wave 1: precondition (the D-28 fix of `fix/destroy-busy-finalize` is in HEAD), the phase base, and the replay red tests (D-10 truncate and setattr arms, REL-02, WR-05)
-- [x] 71-02-PLAN.md — Wave 1: SC7 debug session of `g839` under load (#842): base loop, falsification arms, the cure, a guard test, 120 runs at 6 in parallel
-
-**Wave 2** *(blocked on Wave 1 completion)*
-- [x] 71-03-PLAN.md — the engine bound of every upload wait (`Writer::flush`, `sync`, `close`) by `Tuning::slot_stall` (owner answer Q3)
-
-**Wave 3** *(blocked on Wave 2 completion)*
-- [x] 71-04-PLAN.md — `MetaError::Busy` and `#[non_exhaustive]`, one mapping function at the metadata boundary, errno `EIO` (owner answer Q1)
-
-**Wave 4** *(blocked on Wave 3 completion)*
-- [x] 71-05-PLAN.md — the release split (`release_detach`, `finalize_released`) and the release and releasedir gate wait on the stall rule (SC5)
-
-**Wave 5** *(blocked on Wave 4 completion)*
-- [x] 71-06-PLAN.md — a busy release replies at once and finishes in the retry park; a release hands back (REL-01, SC1)
-- [x] 71-07-PLAN.md — write-log replay on the shared retry; the strict truncate arm; a give-up keeps the log (REL-02, SC2)
-
-**Wave 6** *(blocked on Wave 5 completion)*
-- [x] 71-08-PLAN.md — `commit_retrying` for `root commit` and the commit after replay, outside the gate; the D-15 hand-back decided by the sustained-writes test (REL-03, SC3)
-
-**Wave 7** *(blocked on Wave 6 completion)*
-- [x] 71-09-PLAN.md — the final commit at unmount as one retried unit on top of the D-28 fix (D-17); the stress-harness final commit moves the clock (SC6)
-- [x] 71-10-PLAN.md — the crash-suite proof of a whole-commit retry after a made cut (SC4)
-
-**Wave 8** *(blocked on Wave 7 completion)*
-- [x] 71-11-PLAN.md — exit code 75: `exit_code`, the typed busy reply on the control socket, typed replay and `recover_pending` errors (owner answer Q2)
-
-**Wave 9** *(blocked on Wave 8 completion)*
-- [x] 71-12-PLAN.md — exit code 75 for the mount start and end, joined mounts and every other command; the help text and `commands.md`
-
-**Wave 10** *(blocked on Wave 9 completion)*
-- [x] 71-13-PLAN.md — the docs and the release note through af:plain (D-25)
-
-**Wave 11** *(blocked on Wave 10 completion)*
-- [x] 71-14-PLAN.md — the final gate, the Linux suite, the SC7 loop on the final head, push, and the Safety coverage gate
-
-**Wave 12** *(review fixes)*
-- [x] 71-15-PLAN.md — the review fixes (CR-01, CR-02, WR-01 to WR-03), the busy replay at the mount start, the final gate
-
-**Wave 13** *(owner decision on D-15)*
-- [x] 71-16-PLAN.md — a slot reservation for the cut of `root commit` in place of the growing hand-back; `store create` has no exit 75; the final gate on one head
-
-**Wave 14** *(owner decision: cure the multi-wait give-up in the engine)*
-- [x] 71-18-PLAN.md — after a give-up with no store progress, a later wait on the same store ends at once; the final commit at the unmount keeps its own stall; a returned pack write is progress (the gap of #851); loom models of the slot reservation
-
-### Phase 72: Pessimistic step fallback (#655)
-
-**Goal**: Contention on one file never fails a write: after K dropped steps the write runs its step with the cell locked and finishes, unless the store has a real error.
-**Depends on**: Phase 67 (the counters) and Phase 69 (the wait case). It does not depend on Phases 70 and 71 and can run in parallel with Phase 71.
-**Requirements**: STEP-01, STEP-02, STEP-03
-**Success Criteria** (what must be TRUE):
-  1. With `test_drop_steps` set to drop 15, 16, 17 and 1000 steps, the write returns success at all four sites that use `STEP_TRIES` (`write_in_cell`, `drain_lined_up`, the post-apply loop and `setattr_size_open`); a real store error still gives its honest errno. The tests fail before the change (STEP-01).
-  2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
-  3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
-  4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
-**Plans**: 10/10 plans executed
-
-Plans:
-**Wave 1**
-- [x] 72-01-PLAN.md — tracer: `StepPolicy` (`Off`, `After`), `Tries`, the two counters, the locked in-order stream step of `write_in_cell` (red first); D-02 spike part (b)
-
-**Wave 2** *(blocked on Wave 1 completion)*
-- [x] 72-02-PLAN.md — `write.step_fallback` in `Config` -> `App` (`AppBuilder::step_policy`) -> the mount and recovery file systems; D-02 spike part (a) on a slow mount
-
-**Wave 3** *(blocked on Wave 2 completion)*
-- [x] 72-03-PLAN.md — flag `--step-fallback`, variable, TOML row, parse, whole-store option, binary checks, `config.md` and `commands.md`
-
-**Wave 4** *(blocked on Wave 3 completion)*
-- [x] 72-04-PLAN.md — site A complete: locked `to_overlay`, locked cap step with its accounting, gap fill, append size read, content check; the interim exit goes
-
-**Wave 5** *(blocked on Wave 4 completion)*
-- [x] 72-05-PLAN.md — sites B (`drain_lined_up`), C (post-apply loop, probe first) and D (`setattr_size_open`); stress cases `drop_every` 1 and 3
-
-**Wave 6** *(blocked on Wave 5 completion)*
-- [x] 72-06-PLAN.md — `slicefs stats` live keys and rows, `steps:` line, store-host end-to-end test, README and release note
-
-**Wave 7** *(blocked on Wave 6 completion)*
-- [x] 72-07-PLAN.md — real fsync inside a step (test seams), errno through the locked twins, `AlwaysLocked` broad regression, long stress and deadlock runs
-
-**Wave 8** *(blocked on Wave 7 completion)*
-- [x] 72-08-PLAN.md — final gate: every target under `timeout 590`, clippy, loom, inventories, docs, Linux `run.sh all`, coverage 95.00, mutation tally (45 red records)
-
-**Wave 9**
-- [x] 72-09-PLAN.md — gap closure of the review and the verification: CR-01 (a read error is an errno), WR-01 (no stripe held while a cell is awaited), WR-02, WR-04, IN-03, IN-06, the concurrent SC4 case, docs
-
-**Wave 10**
-- [x] 72-10-PLAN.md — after the rebase onto develop (Phase 71 merged): `#[non_exhaustive]` on `StepFallback` and `StepDecision`, a stop ends the slot wait of a locked step, the unmount note in whats-new, gates on the final head
-
-### Phase 73: Close #170 and docs
-
-**Goal**: S7 and a slow disk give no EIO, and a user can read what a wait is, what can still fail, and how to leave a stuck store.
-**Depends on**: Phase 71 and Phase 72 (and with them Phases 69 and 70)
-**Requirements**: DOC-01, DOC-02, DOC-03
-**Conditional**: COND-01 (`CreditGate`, a byte reservation against the dirty budget) is built only if the EVID-02 run or the DOC-01 run shows that the per-file hard cap does not bound memory well enough. It may fail with EIO only at a true stall (owner decision 2026-12-23). If it is not needed, the evidence and the decision "not needed" are recorded in the phase.
-**Success Criteria** (what must be TRUE):
-  1. An S7 run after the fixes (same seed and settings as the EVID-02 run) and a by-hand check on a slow disk (throttled device or Docker volume, not in CI) give no EIO and no flusher error. Both results are recorded in #170 (DOC-01).
-  2. `docs/user/limits.md`, written through af:plain, says: a wait lasts while the store makes progress; what can still fail and with which errno; that no errno means "busy"; the floor for a slow link (one whole pack within the stall limit); and the ways out of a stuck store (the stop signal, `umount -f`, the FUSE connection abort, and the pool watchdog that ends the daemon with `ENOTCONN`). The docs checks pass (DOC-02).
-  3. No comment cites the removed `STORE_WAIT`, and a test fails if the write path maps the busy mark to EIO (DOC-03).
-  4. No wait on the write path ends in EIO or `Busy` by a fixed time while the store makes progress: a list of each wait of the write path shows that it goes through `Stall`. This is the closing check of "the only time rule" of STALL-01, which Phase 68 builds and Phases 69-72 apply.
-**Plans**: 6/6 plans executed
-- [x] 73-01-PLAN.md — dead S7 store wait variable removed, `RIG_HAND_BACK`, opt-in throttle knobs of `run.sh harness`
-- [x] 73-02-PLAN.md — the waits list `73-WAITS.md` and the section Waits under load in `limits.md`
-- [x] 73-03-PLAN.md — mutation proof of the busy-mark consumers
-- [x] 73-04-PLAN.md — gates on the final code head H
-- [x] 73-05-PLAN.md — S7 runs (fast and 40 MiB/s disk) on H, COND-01 not needed
-- [x] 73-06-PLAN.md — the #170 comment, phase summary and records
-
-### Phase 73.1: A stop bounds every slot wait (INSERTED)
-
-**Goal**: After the first stop signal (SIGTERM, SIGINT, SIGHUP, or `destroy`/unmount), no wait for a free upload slot lasts up to the stall limit (`slot_stall`, 60 s). Background slot waits end at once and leave their data dirty for the final commit. The final commit's slot wait and the unmount's upload waits end when no upload finishes for `mount.unmount_limit` (default 5 s). Owner decision 2027-01-01 ("Use mount.unmount_limit"); it supersedes Phase 70 decision D-04.
-**Depends on**: Phase 73
-**Requirements**: STALL-04
-**Success Criteria** (what must be TRUE):
-  1. After the first stop signal, the flusher, the timer commit and every other background slot wait end at once; their data stays dirty and the final commit stores it.
-  2. The final commit's slot wait and the unmount's upload waits (store `sync`/`flush`/`close`, the store of open files at unmount) end when no upload finishes for `mount.unmount_limit`, not for the stall limit. The existing give-up paths then apply: write log kept and exit 75 (per-op, flush-on-fsync, periodic), exit 1 with no-wal.
-  3. A write, flush or fsync that is in a slot wait at the stop does not wait longer than that bound.
-  4. No new config key, env variable, flag or public Rust name.
-  5. Tests at every level in virtual time (unit, integration, regression, end to end: a mount stopped with all upload slots full ends its unmount within about `mount.unmount_limit`, keeps the write log and exits 75; with progress, the data is stored), each behavior change red first, and a mutation check.
-  6. `docs/user/config.md`, `docs/user/limits.md`, the design docs that describe D-04, and `docs/releases/whats-new.md` give the new rule (through af:plain).
-**Plans**: 8/8 plans executed, plus the follow-ups 73.1-09 and 73.1-10 (one per wave; the waves are a chain: one worktree, and the slicefs tests build the engine)
-- [x] 73.1-01-PLAN.md — engine: `flush_turn` reads the stop rule (D-03) and, after a stop, the hand-back (D-01); engine docs
-- [x] 73.1-02-PLAN.md — tracer of D-01: the final commit after a stop ends at `mount.unmount_limit` with no progress; Route A wiring; D-04 controls; D-05 lines; progress case
-- [x] 73.1-03-PLAN.md — request jobs and parked attempts end their slot wait at the stop (D-06); triage sweep; Pitfall 1 guard
-- [x] 73.1-04-PLAN.md — flusher (`FlushStep::Stopped`), timer commit and `root commit` end their slot wait at the stop; the stop error; `wr01`
-- [x] 73.1-05-PLAN.md — e2e matrix (flush-on-fsync, periodic, no-wal), store close bound, two mounts (D-08)
-- [x] 73.1-06-PLAN.md — docs through af:plain, whats-new, `73.1-WAITS-DELTA.md`, comment sweep
-- [x] 73.1-07-PLAN.md — mutation check M72-M98 (27 red; M99-M102 of the gaps in 73.1-08: 29 first-order red)
-- [x] 73.1-08-PLAN.md — gates on the final head, Linux `run.sh all` and coverage 95.00, STALL-04 complete
-- [x] 73.1-09 (follow-up, no PLAN file: the orchestrator prompt) — text and docs fixes of owner notes (g), (h): no-wal give-up text, stopped joined replay text, mount --help bound, no collector slot wait in the docs; M103-M114 (M114 cured by one site, 73137a44)
-- [x] 73.1-10 (follow-up, no PLAN file) — all gates again on the code head 73137a44: 51 local gates, Linux `run.sh all` exit 0 (4052 tests), coverage 95.63 (3912 tests)
+</details>
 
 ## Progress
 
@@ -551,4 +319,4 @@ Plans:
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (release v2.8.0, through v2.9) | 2026-12-22 |
 | v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | Complete (release v2.8.0; Phase 66 in the next release) | 2026-12-23 |
-| v2.10 Writes do not fail under load | 67-73.1 | 65 | In progress (Phase 73 executed, not merged; Phase 73.1 verified, not merged) | - |
+| v2.10 Writes do not fail under load | 67-73.1 | 63 (+2 follow-ups) | Complete (in develop, no release yet) | 2027-01-02 |
