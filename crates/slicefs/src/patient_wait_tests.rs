@@ -8851,3 +8851,144 @@ fn stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edi
     assert!(committed, "the unmount commits");
     assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
 }
+
+// ── Phase 73.1 D-10 (rule 2): the give-up of the final commit for each WAL strategy ──
+
+/// The rig of the per-op tracer
+/// (`stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log`)
+/// with the WAL strategy `wal`: a file written, fsynced (the buffered log of
+/// flush-on-fsync and periodic goes to the journal and is synced: the result
+/// does not depend on the timer of periodic, which runs on real time) and
+/// released; the engine stall at the stall limit (`rel03_mount(None)`), the
+/// unmount limit `STOP731_BOUND` and a store with no progress (free from the
+/// give-up on). The destroy (the own stop flag first) gives up at the bound.
+/// It checks each assertion of the tracer: no commit, a busy record that
+/// names the bound, the replay and `LEASE_STAYS`, took in [bound, bound +
+/// bound + STEP], one hand-back exit at least, a busy end result (link 1 of
+/// exit 75), the lease kept, and a new mount that replays and reads the file.
+fn stop731_busy_give_up_with_wal(wal: &str, seed: u64) {
+    let m = rel03_mount(None);
+    let args = crate::mount::StartArgs { wal_strategy: Some(wal.into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let data = seeded(seed, CHUNK);
+    let (ino, fh) = create_logged(&fs, "bounded");
+    write_logged(&fs, fh, 0, &data);
+    assert!(matches!(crate::handlers::handle_fsync(&fs, ino, fh), EmptyResult::Ok), "the fsync of bounded ({wal})");
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "the release of bounded ({wal})");
+    let head = fs.meta().head_commit();
+    let slot = busy_store(&m, &fs, seed);
+    let (slot_waits, yields) = (fs.busy_counters().snapshot().slot_wait, fs.content().slot_yields());
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let (waits, yielded) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.content().slot_yields() - yields);
+    let (busy_record, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "bounded");
+    eprintln!(
+        "stop731 bounded give-up ({wal}): committed={committed} took={took:?} slot_waits={waits} yields={yielded} busy={busy_record} head_moved={moved} failure={failure:?}; report={report:?}; end={end:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(!committed && waits >= 1, "{wal}: the final commit must fail on a store with no progress ({waits} slot waits)");
+    assert!(busy_record, "{wal}: the record of the final failure must be busy after a give-up on a busy store: {failure:?}");
+    let text = failure.expect("a busy give-up keeps a failure text");
+    let reason = format!("made no progress for {} (no pack upload ended)", crate::filesystem::limit_words(STOP731_BOUND));
+    assert!(text.contains(&reason), "{wal}: the text names the unmount limit that applied ({reason}): {text}");
+    assert!(text.contains("the next mount replays a write log that the mount left"), "{wal}: {text}");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{wal}: {text}");
+    assert!(took >= STOP731_BOUND && took <= STOP731_BOUND + STOP731_BOUND + STEP, "{wal}: after the stop the final commit must end at the unmount limit {STOP731_BOUND:?}, not at {took:?} (stall limit {REL03_STALL:?})");
+    assert!(yielded >= 1, "{wal}: the final commit must end its slot wait with the hand-back exit ({yielded} hand-backs)");
+    assert!(!moved, "{wal}: no final commit after a give-up: the head moved");
+    assert!(busy, "{wal}: the stop must give the busy kind: {report:?}");
+    let e = end.expect_err("a busy give-up ends the mount with an error");
+    assert!(crate::is_busy_error(&*e), "{wal}: the end result of a busy give-up has no busy type (exit 75 needs it): {e:?}");
+    assert!(lease.is_some(), "{wal}: a give-up that leaves the write log must keep the lease of the branch");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "{wal}: a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "{wal}: the next mount must replay the write log that the give-up left");
+}
+
+/// D-10 rule 2 of Phase 73.1 for `--wal-strategy flush-on-fsync`: a mount
+/// stopped while all upload slots are full ends its unmount at about
+/// `mount.unmount_limit`, keeps the write log and the lease, and ends busy
+/// (exit 75); a new mount replays and reads the file.
+#[test]
+fn stop731_flush_on_fsync_a_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log() {
+    stop731_busy_give_up_with_wal("flush-on-fsync", 7501);
+}
+
+/// D-10 rule 2 of Phase 73.1 for `--wal-strategy periodic` (the first
+/// destroy test of periodic): the same as flush-on-fsync. The log is synced
+/// by the fsync before the stop; the destroy syncs it too (D-28).
+#[test]
+fn stop731_periodic_a_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log() {
+    stop731_busy_give_up_with_wal("periodic", 7502);
+}
+
+/// The unmount limit of the no-wal test: 1 s, so (N + 2) bounds with N = 1
+/// plus one more hand-back turn and one step stay below `REL03_STALL`.
+const STOP731_NO_WAL_BOUND: Duration = Duration::from_secs(1);
+
+/// D-10 / D-09 of Phase 73.1 for `--wal-strategy no-wal`: `kept.bin` is
+/// written and released (stored), `open.bin` is still open at the unmount
+/// (N = 1: its bytes cannot be stored on the full store). The destroy (the
+/// own stop flag first) with the unmount limit 1 s: the finalize of
+/// `open.bin` hands back at the bound, the retry gives up at the bound, and
+/// the no-wal branch (`OwnStall`) commits what is stored, each wait with its
+/// own bound (the store is free from the give-up on, so the commit is made).
+/// The whole final commit ends within (N + 2) x bound plus one more hand-back
+/// turn and one step, below the stall limit. It is not busy (exit 1): no
+/// write log can give the bytes back. The text names the file that was not
+/// stored; a new mount reads `kept.bin`.
+#[test]
+fn stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy() {
+    let m = rel03_mount(None);
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    fs.set_unmount_limit(STOP731_NO_WAL_BOUND);
+    let kept = seeded(7503, CHUNK);
+    released_file(&fs, "kept.bin", &kept);
+    let (open_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &seeded(7504, CHUNK));
+    let slot = busy_store(&m, &fs, 7505);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let waits = fs.busy_counters().snapshot().slot_wait - slot_waits;
+    let (busy_record, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let kept_back = m.try_read_back("kept.bin");
+    eprintln!(
+        "stop731 bounded no-wal: committed={committed} took={took:?} slot_waits={waits} busy_record={busy_record} busy={busy} failure={failure:?}; report={report:?}; end={end:?}; next mount: kept.bin: {}",
+        match &kept_back { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == kept), Err(e) => e.clone() }
+    );
+    let n = 1u32;
+    let upper = STOP731_NO_WAL_BOUND * (n + 2) + STOP731_NO_WAL_BOUND + STEP;
+    assert!(waits >= 1, "no wait of the final commit met the full store: the test did not run the case ({waits} slot waits)");
+    assert!(took <= upper && upper < REL03_STALL, "no-wal: the final commit must end within (N + 2) x {STOP731_NO_WAL_BOUND:?} plus one hand-back turn and one step ({upper:?}), below the stall limit {REL03_STALL:?}, not at {took:?}");
+    assert!(!busy_record && !busy, "no-wal: no write log can give the bytes back, so the end is not busy (exit 1): record busy {busy_record}, stop busy {busy}");
+    let e = end.expect_err("a file whose bytes were not stored is an error of the mount");
+    assert!(!crate::is_busy_error(&*e), "no-wal: the end result must not be busy (exit 1, not 75): {e:?}");
+    let text = failure.expect("the failure text");
+    assert!(text.contains(&format!("inode {open_ino}")) && text.contains("no-wal"), "no-wal: the text must name the file that was not stored and the mode: {text}");
+    assert!(!text.contains("replay"), "no-wal keeps no write log: no replay: {text}");
+    assert!(kept_back.as_ref().is_ok_and(|c| *c == kept), "no-wal: the final commit keeps the stored file: {}", match &kept_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+}
