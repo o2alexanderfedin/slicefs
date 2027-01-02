@@ -8992,3 +8992,78 @@ fn stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_
     assert!(!text.contains("replay"), "no-wal keeps no write log: no replay: {text}");
     assert!(kept_back.as_ref().is_ok_and(|c| *c == kept), "no-wal: the final commit keeps the stored file: {}", match &kept_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
 }
+
+// ── Phase 73.1 rule 2: a store close at the unmount ends at the bound (W7) ──
+
+/// [`busy_close_at_commit_made`] that also keeps the hand-back count of the
+/// main writer after the hook's own put (so a hand-back of that put does not
+/// count for the close).
+fn stop731_busy_close_at_commit_made(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> (HelperSlot, Arc<Mutex<Option<u64>>>) {
+    use crate::filesystem::Pause;
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let armed_yields: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let (h, y, slow, weak) = (Arc::clone(&slot), Arc::clone(&armed_yields), Arc::clone(&m.slow), Arc::downgrade(fs));
+    let armed = AtomicBool::new(false);
+    fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        if p != Pause::FinalCommitMade || armed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(fs) = weak.upgrade() else { return };
+        let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+        {
+            let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+            let _ = fs.content().put(&seeded(9402, 4 << 10));
+        }
+        *y.lock().unwrap() = Some(fs.content().slot_yields());
+        *h.lock().unwrap() = Some(helpers);
+    })));
+    (slot, armed_yields)
+}
+
+/// Rule 2 of Phase 73.1 for the store waits of the unmount (W7 on the final
+/// path): the final commit is made, then the close of the chunk store (its
+/// `Writer::flush`) meets full upload slots with no progress. After the stop
+/// the flush hands back when no upload ends for the unmount limit (the
+/// `flush_turn` hand-back of plan 73.1-01, on the final thread in the
+/// `HandBack` scope of plan 73.1-02). The uploads of the final commit are
+/// progress in the first try, so the retry runs the close once more (one more
+/// hand-back turn) and then gives up at the bound: the destroy ends within
+/// bound + bound + STEP, not at the 7 s stall. The
+/// final commit is made, so `final_commit_ok` stays true and the record has
+/// no failure (a close that did not end loses nothing). A new mount reads the
+/// file with nothing to replay.
+#[test]
+fn stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let data = seeded(7511, CHUNK);
+    released_file(&fs, "closed-bounded", &data);
+    let head = fs.meta().head_commit();
+    let (slot, armed_yields) = stop731_busy_close_at_commit_made(&m, &fs);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    fs.test_set_pause_hook(None);
+    let yields = armed_yields.lock().unwrap().map(|a| fs.content().slot_yields().saturating_sub(a));
+    let (ok, busy, failure) = (fs.final_commit_ok(), fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let report = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "closed-bounded");
+    eprintln!(
+        "stop731 busy close at the unmount: committed={committed} took={took:?} yields={yields:?} ok={ok} busy={busy} head_moved={moved} failure={failure:?}; report={report:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    let yields = yields.expect("the close hook did not run: the test did not run the case");
+    assert!(committed && ok, "the final commit is made: a close that gives up after it must keep final_commit_ok");
+    assert!(moved, "the head must move to the final commit");
+    assert!(took <= STOP731_BOUND + STOP731_BOUND + STEP, "after the stop the close must end at the unmount limit {STOP731_BOUND:?}, not at {took:?} (engine stall {REL03_STALL:?})");
+    assert!(yields >= 1, "the flush of the close must end with the hand-back exit on the final thread ({yields} hand-backs)");
+    assert!(!busy && failure.is_none(), "a close that did not end after the final commit is not a final failure: {failure:?}");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
+}

@@ -19,3 +19,17 @@ test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1014 filtered ou
 (each give-up came at the stall limit: took 8 s, text "7 s", 0 hand-backs; no-wal took 8 s against the (N + 2) bound of 5 s)
 # restored: git checkout -- crates/slicefs/src/filesystem.rs
 # Green (HEAD code): 3 passed; flush-on-fsync and periodic took 3 s, 1 hand-back, busy, lease kept, replay of 4 requests reads the file; no-wal took 2 s, not busy, names inode 4, kept.bin read back
+
+# Task 2 (rule 2, W7 on the final path): a store close at the unmount ends at the bound
+# HEAD 1ba21088ff77e9de5ac092e640f162e3297daa85 + the new test stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit and its hook helper (uncommitted)
+# revert: crates/storage-engine/src/writer.rs: the hand-back branch of flush_turn after a stop removed (the close's flush waits by the stall rule only)
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit --nocapture
+stop731 busy close at the unmount: committed=true took=10s yields=Some(0) ok=true busy=false head_moved=true failure=None; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: 65536 bytes, equal=true replayed=[]
+thread 'patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit' panicked at crates/slicefs/src/patient_wait_tests.rs:9063:5:
+after the stop the close must end at the unmount limit 2s, not at 10s (engine stall 7s)
+test patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1017 filtered out; finished in 0.11s
+error: test failed, to rerun pass `-p slicefs --lib`
+(the flush of the close waited for the engine stall of 7 s, 0 hand-backs; the retry then ended the close at 10 s)
+# restored: git checkout -- crates/storage-engine/src/writer.rs
+# Green (HEAD code): took 5 s (the close hands back at 2 s; the uploads of the final commit were progress in the first try, so the retry ran the close once more: 2 hand-backs), final_commit_ok true, no failure, the file read back, nothing replayed
