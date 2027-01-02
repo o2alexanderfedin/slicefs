@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 73.1
-current_phase_name: "A stop bounds every slot wait"
+current_phase: "73.1"
+current_phase_name: A stop bounds every slot wait
 status: planned (8 plans), ready to execute
-stopped_at: Completed 73-06-PLAN.md
-last_updated: "2027-01-02T01:08:32.539Z"
+stopped_at: Completed 73.1-01-PLAN.md
+last_updated: "2027-01-02T02:53:09.477Z"
 last_activity: 2027-01-01
 last_activity_desc: "73-06 complete: one comment on #170 (issue stays open), phase 73 executed, branch pushed, no PR"
-state_head: 666497eb9a01f5446d703f57af74beb0ee4785e7
+state_head: 218b7ce7e6c4cc932ed8330b294e6c34b2ad8470
 progress:
   total_phases: 8
   completed_phases: 7
-  total_plans: 55
-  completed_plans: 55
+  total_plans: 63
+  completed_plans: 56
   percent: 88
 ---
 
@@ -174,6 +174,7 @@ Last activity: 2027-01-01 — 73-06 complete (one af:plain comment on #170; reco
 | Phase 73 P04 | 75min | 2 tasks | 2 files |
 | Phase 73 P05 | 20min | 3 tasks | 7 files |
 | Phase 73 P06 | 20min | 2 tasks | 6 files |
+| Phase 73.1 P01 | 45min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -390,6 +391,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 73]: 73-04: H = 02543a3b (head of 73-03); 28 local gates, run.sh all exit 0, coverage floor 95.00 ok (workspace 95.61); no flake, no fix commit
 - [Phase 73]: 73-06: one comment on #170 after COMMENT=allowed, #170 left open for the owner; REQUIREMENTS DOC-01..03 complete, COND-01 not needed; owner options slot_yields stats key and WINDOW process global not done
 - [Phase 73]: 73-05: FAST=PASS and SLOW=PASS on H (no EIO, flusher_errors=0, every busy counter 0); the first two probes failed by a method fault (control on the same file), fixed; COND-01 not needed (max_dirty 66 of ceiling 152); COMMENT=allowed for 73-06
+- [Phase 73.1]: 73.1-01: flush_turn reads StopEnds+stop (Stopped) after the lost lease, and the thread hand-back only after a stop (Busy(y), slot_wait+1, slot_yields+1, no give-up); stall keeps priority
 
 ### Pending Todos
 
@@ -485,8 +487,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-01T14:21:02.465Z
-Stopped at: Completed 73-06-PLAN.md
+Last session: 2027-01-02T02:53:07.679Z
+Stopped at: Completed 73.1-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

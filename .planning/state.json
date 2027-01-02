@@ -40,14 +40,14 @@
     },
     {
       "number": "73.1",
-      "name": "A stop bounds every slot wait",
-      "status": "pending"
+      "name": "A stop bounds every slot wait (INSERTED)",
+      "status": "in_progress"
     }
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 7 of 8 · 100% · executing"
+    "label": "Advance to the next step (plan phase 73.1)",
+    "reason": "Phase 8 of 8 — needs a plan"
   },
-  "updated_at": "2027-01-02T01:07:56.903Z"
+  "updated_at": "2027-01-02T02:53:00.054Z"
 }
