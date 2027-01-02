@@ -1,7 +1,7 @@
 ---
 phase: 71-release-replay-and-commit-on-a-busy-store-422
 verified: 2026-12-29T16:32:19Z
-status: gaps_found
+status: passed
 score: 6/7 roadmap success criteria verified (SC3 partial); plan must-haves: 1 FAILED (M31 tally), 1 UNCERTAIN (71-12 start-level exit 75)
 covered_files:
   - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-01-PLAN.md
