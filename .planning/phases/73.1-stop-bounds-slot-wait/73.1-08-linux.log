@@ -19,6 +19,7 @@ COVERAGE merged workspace=95.64 fuse_callbacks=84.98
 # driver done rc_all=0 rc_cov=0
 # the stop731 count is 0 because neither run prints the names of tests that pass: run.sh all runs 'cargo test -q' (dots), and the coverage run of nextest has '--status-level fail --final-status-level slow' (scripts/docker-linux-test/coverage.sh:69)
 # proof of this tree (T-73.1-18) by the test count: the coverage run of 73-04 (H=02543a3b) ran 3871 tests; this run ran 3909 = 3871 + 38, and git diff -U0 02543a3b 176764c707d1ccffe2d2ec30001e694c49643037 -- crates adds 38 '#[test]' lines and removes 0
+# the target volume slicefs-target-4026934643 did not exist before this run (docker volume ls before the lock showed no slicefs-target volume), so run.sh all built this tree into a new volume
 # the touch of 437 files under crates/ at the start and before coverage made cargo build this tree
 # H 176764c707d1ccffe2d2ec30001e694c49643037 (the HEAD line above, ed11c876, adds only the gates log to H: git diff --quiet H HEAD -- crates scripts docs Cargo.lock exits 0)
 # VERDICT H=176764c707d1ccffe2d2ec30001e694c49643037 local=ok linux=ok coverage=ok

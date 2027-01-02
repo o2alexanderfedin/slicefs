@@ -72,6 +72,7 @@ test patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.10s
 rc=0 secs=85
 RESULT M101: survived (no named test failed)
+# note (written after the tally): this first M101 run named only the guard test, which stays green because the rig waits in slot_turn; the second M101 run at the end of this log runs the killers of its two halves, and both are red (RESULT M101: red)
 # restored with git checkout -- crates/slicefs/src/filesystem.rs crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
 
 ## M102 crates/slicefs/src/filesystem.rs + crates/storage-engine/src/writer.rs: higher-order mutant M77 + the tie of slot_turn (stop_bound <= in place of <, and the put wait hands back before the stall check)
@@ -106,22 +107,53 @@ RESULT M102: red
 #   (slot_turn) checks the stall first (the tie rule), so the wait ends at the stall, with no hand-back exit and the same record.
 # M77 is killed by stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall (73.1-07, RESULT M77: red).
 # The guard test turns red only when the tie rule breaks as well:
-#   M101 (M77 + the tie of flush_turn, M94) survived: the final commit of this rig waits in the put wait (slot_turn), not in a
-#     flush wait; M94 alone is killed by stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall (73.1-07).
+#   M101 (M77 + the tie of flush_turn, M94) leaves the guard test green: the final commit of this rig waits in the put wait (slot_turn), not in a
+#     flush wait; M94 alone is killed by stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall (73.1-07); under M101 both half killers are red (second M101 run at the end of this log).
 #   M102 (M77 + the tie of slot_turn) is red: "no hand-back exit with no bound". The tie of slot_turn alone is older code
 #     (Phase 71); eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall guards it.
 # Ruling: M77 is an equivalent mutant for the guard test, and no first-order mutant of this phase turns the guard test red.
 #   The guard test stays: it is the end-to-end check of the combination (the strict < and the tie rule of the put wait), and M102
 #   shows that it sees a break of that combination. M101 is a higher-order mutant of a path that the rig does not use, not a
-#   gap of a first-order rule (each half has its own red killer), so no sharper test is added for it.
+#   gap of a first-order rule (each half has its own red killer, red under M101 too), so no sharper test is added for it.
 
 ## TALLY
 # first-order mutants of the phase: M72-M98 (73.1-07, 27 red) and M99, M100 (this log, 2 red): 29 mutants, 29 red, 0 survived
-# higher-order mutants (this log, for the M77 guard): M101 survived (a path the rig does not use, see the ruling), M102 red
+# higher-order mutants (this log, for the M77 guard): M101 red by the killers of its halves (the guard test stays green: a path the rig does not use, see the ruling), M102 red by the guard test
 # tally: 29 first-order mutants M72-M100, 29 red, 0 survived
 | M | file | break | red test |
 |---|------|-------|----------|
 | M99 | crates/storage-engine/src/stall.rs | stop_own: also sets the process part (D-08) | stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store; store_host::tests::stop731_a_stop_of_one_mount_leaves_the_stop_bound_of_another_mount |
 | M100 | crates/chunk-store/src/engine.rs | map_err: Stopped in a StopEnds scope maps to busy (D-07) | store_busy_tests::stop731_a_stopped_call_in_a_scope_of_the_stop_rule_is_not_busy |
-| M101 | filesystem.rs + writer.rs | higher-order: M77 + M94 (flush_turn tie) | none (survived; the rig waits in slot_turn; ruling above) |
+| M101 | filesystem.rs + writer.rs | higher-order: M77 + M94 (flush_turn tie) | stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall; patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall (the guard test stays green: the rig waits in slot_turn) |
 | M102 | filesystem.rs + writer.rs | higher-order: M77 + the slot_turn tie | patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit |
+
+## M101 (second run of M101) crates/slicefs/src/filesystem.rs + crates/storage-engine/src/writer.rs: M77 + M94 against the killers of its two halves; the first M101 run above named only the guard test, which stays green (the rig waits in slot_turn)
+# the mutant (git diff -U0):
+#   -        self.unmount_limit().filter(|u| *u < self.stall_limit())
+#   +        self.unmount_limit().filter(|u| *u <= self.stall_limit())
+#   -        if stall.observe(progress, now) {
+#   -            self.store.note_give_up(progress);
+#   -            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+#   -            return Err(Error::Busy(limit));
+#   -        }
+#   +        if stall.observe(progress, now) {
+#   +            self.store.note_give_up(progress);
+#   +            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+#   +            return Err(Error::Busy(limit));
+#   +        }
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall
+test stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall ... FAILED
+thread 'stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall' (177569534) panicked at crates/storage-engine/tests/upload_slots.rs:2744:5:
+assertion `left == right` failed: the tie went to the hand-back
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=4
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall
+test patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall ... FAILED
+thread 'patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall' (177571013) panicked at crates/slicefs/src/patient_wait_tests.rs:7632:5:
+assertion `left == right` failed: a limit equal to the stall limit: no bound
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+rc=101 secs=9
+RESULT M101: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
