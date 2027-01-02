@@ -431,7 +431,7 @@ None.
 - v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
 - v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
 - Phase 57 (57-10): owner decisions open. (1) BOPEN-01: the branch open is flat, `root create` is bounded but not equal at about 100 and 5,000 packs (accept, or first make the hit proof read cheaper, F2). (2) F1: the index does not name packs of a writer with no delta (v2.6.0/v2.7.0 or `store_index` off) after a gc that says "up to date"; rebuild in that case, or keep D7.
-- v2.10 close (2027-01-02): `override_closeout`. 22 items acknowledged (table below). The GSD tool reads Phases 67-73 as `stale`; all 8 reports pass (71 with 2 overrides, 73.1 with 1). Owner notes of Phase 73.1 stay open (see the v2.10 audit). No tag: the release needs the owner OK and `release.yml` on `main`.
+- v2.10 close (2027-01-02): `override_closeout`. 22 items acknowledged (table below: 17 acknowledged, 5 table rows marked `done`). The GSD tool reads Phases 67-73 as `stale`; all 8 reports pass (71 with 2 overrides, 73.1 with 1). Owner notes of Phase 73.1 stay open (see the v2.10 audit). No tag: the release needs the owner OK and `release.yml` on `main`.
 - (resolved) 57-11 coverage gate: #712 fixed by #732; the slot wait of large uploads fixed by e7c9b7b0; the gate passed at 95.53
 
 ### Roadmap Evolution
@@ -519,8 +519,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-02T10:55:00.000Z
-Stopped at: Completed 73.1-10 (all gates again on the code head 73137a44)
+Last session: 2027-01-02
+Stopped at: Milestone v2.10 completed and archived (no tag)
 Resume file: None
 
 ## Operator Next Steps

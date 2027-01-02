@@ -19,7 +19,7 @@
 - Docs and #170 (Phase 73): S7 and a slow disk give no EIO. `docs/user/limits.md` tells what a wait is and how to leave a stuck store.
 - Stop rule (Phase 73.1, owner decision 2027-01-01): after the first stop signal, background slot waits end at once and leave their data dirty for the final commit. The final commit and the unmount upload waits end when no upload finishes for `mount.unmount_limit` (default 5 s).
 
-**Known verification overrides:** 22 newly acknowledged, 46 carried forward from a prior close (see STATE.md Deferred Items).
+**Known verification overrides:** 22 newly acknowledged (17 acknowledged, 5 table rows of D70-04-1 marked `done`), 46 carried forward from a prior close (see STATE.md Deferred Items).
 **Closeout type:** override_closeout (the GSD tool reads Phases 67 to 73 as `stale`; all 8 reports pass).
 **Open for the owner:** the Phase 73.1 design limits (a) to (f) in the audit. Open follow-up: #919 (no end-to-end test from a busy replay at mount start to exit 75).
 
