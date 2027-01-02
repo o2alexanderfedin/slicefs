@@ -524,7 +524,7 @@ Plans:
   4. No new config key, env variable, flag or public Rust name.
   5. Tests at every level in virtual time (unit, integration, regression, end to end: a mount stopped with all upload slots full ends its unmount within about `mount.unmount_limit`, keeps the write log and exits 75; with progress, the data is stored), each behavior change red first, and a mutation check.
   6. `docs/user/config.md`, `docs/user/limits.md`, the design docs that describe D-04, and `docs/releases/whats-new.md` give the new rule (through af:plain).
-**Plans**: 8/8 plans executed (one per wave; the waves are a chain: one worktree, and the slicefs tests build the engine)
+**Plans**: 8/8 plans executed, plus the follow-up 73.1-09 (one per wave; the waves are a chain: one worktree, and the slicefs tests build the engine)
 - [x] 73.1-01-PLAN.md — engine: `flush_turn` reads the stop rule (D-03) and, after a stop, the hand-back (D-01); engine docs
 - [x] 73.1-02-PLAN.md — tracer of D-01: the final commit after a stop ends at `mount.unmount_limit` with no progress; Route A wiring; D-04 controls; D-05 lines; progress case
 - [x] 73.1-03-PLAN.md — request jobs and parked attempts end their slot wait at the stop (D-06); triage sweep; Pitfall 1 guard
@@ -533,6 +533,7 @@ Plans:
 - [x] 73.1-06-PLAN.md — docs through af:plain, whats-new, `73.1-WAITS-DELTA.md`, comment sweep
 - [x] 73.1-07-PLAN.md — mutation check M72-M98 (27 red; M99-M102 of the gaps in 73.1-08: 29 first-order red)
 - [x] 73.1-08-PLAN.md — gates on the final head, Linux `run.sh all` and coverage 95.00, STALL-04 complete
+- [x] 73.1-09 (follow-up, no PLAN file: the orchestrator prompt) — text and docs fixes of owner notes (g), (h): no-wal give-up text, stopped joined replay text, mount --help bound, no collector slot wait in the docs; M103-M113 all red
 
 ## Progress
 
