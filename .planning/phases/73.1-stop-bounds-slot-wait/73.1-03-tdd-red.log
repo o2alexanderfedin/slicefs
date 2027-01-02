@@ -11,3 +11,41 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1002 filtered ou
 # Green (request_scope returns (RequestScope, StopEnds); run_attempt enters StopEnds):
 stop731 write at the stop: first Some((Error(5), 0ns)); second Some((Error(5), 0ns)); at the stop (parked, busy retries, slot waits) (0, 0, 0); after (0, 0, 0); clock 0ns after the stop
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1002 filtered out
+
+# Task 3 (rule 3 / D-06 / D-07, Pitfall 1): flush, fsync, parked and release attempts at the stop; earlier dirty data; a destroy on the job thread
+# Red run (the revert method): HEAD caeec4d7 (+ the four new tests and the helpers flush_parked_on / clock_wait_left, uncommitted),
+# with the two scope lines of Task 1 reverted in the working tree (request_scope returns only the RequestScope; no StopEnds in run_attempt),
+# then restored with git checkout -- crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/retry.rs (git diff --quiet HEAD on both: clean)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_flush_and_an_fsync stop731_a_parked_attempt stop731_a_write_that_ends stop731_a_destroy_on_the_thread
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... ok
+test patient_wait_tests::stop731_a_write_that_ends_at_the_stop_keeps_the_earlier_dirty_data_for_the_final_commit ... FAILED
+test patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio ... FAILED
+test patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell ... FAILED
+panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: write B ends at the stop with no move of the clock
+panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the flush and the fsync end at the stop with no move of the clock
+panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the parked attempt ends at the stop with no move of the clock
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 1003 filtered out; finished in 10.64s
+(each request or attempt was seen in its slot wait on the clock before the stop and kept waiting after it; the parked-attempt test
+failed in its first case, the parked write; the parked release case runs the same retry-thread path)
+
+# stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy is green with and without the Task 1 scope lines (it is a guard):
+GUARD stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy: passes at HEAD by design; mutants M91, M92 of plan 73.1-07 prove it
+# Hand mutant (the StopEnds of the job stays on the thread, the shape of M91/M92): the job scope of the test kept alive across the destroy
+# (the block "{ let _scope = request_scope(&fs); write_logged(..); }" made flat, so _scope lives to the end of the test), then restored
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_destroy_on_the_thread --nocapture
+stop731 destroy on the job thread: committed=false took=1s busy=false failure=Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; ...")
+panicked at crates/slicefs/src/patient_wait_tests.rs:8337:5:
+the final commit on the thread that ran a job must end with the busy give-up, not a plain failure (a StopEnds scope left on the thread): Some("the store of open file inode 3 failed at the unmount (errno 5); ...")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 0.21s
+
+# Green (HEAD caeec4d7 + the new tests), run: cargo +1.101.0 test -p slicefs --lib -- stop731_ --nocapture
+stop731 flush and fsync at the stop: flush Some((Error(5), 0ns)); fsync Some((Error(5), 0ns)); (parked, busy retries, slot waits) (0, 0, 0); cells (Some(CellView { write_handles: 1, dirty: true }), Some(CellView { write_handles: 1, dirty: true })); clock 0ns after the stop
+stop731 parked Write at the stop: slot wait left Some(19.05s); reply Some((Error(5), 0ns)); (busy retries, slot waits, clock) (1, 0, 0ns); cell Some(CellView { write_handles: 1, dirty: true }); release records []
+stop731 parked Release at the stop: slot wait left Some(19.05s); reply None; (busy retries, slot waits, clock) (1, 0, 0ns); cell Some(CellView { write_handles: 0, dirty: true }); release records []
+stop731 earlier dirty data: acknowledged cell Some(CellView { write_handles: 1, dirty: true }); B Some((Error(5), 0ns)); cell after B Some(CellView { write_handles: 1, dirty: true }); committed=true failure=None; next mount: 65536 bytes, A equal=true replayed=[]
+stop731 destroy on the job thread: committed=false took=3s busy=true failure=Some("the store is busy: it made no progress for 2 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); ..."); lease=Some(..); next mount: 65536 bytes, equal=true replayed=["Replayed 2 request(s) from the write log of the branch <host> (0 skipped)."]
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 995 filtered out; finished in 3.28s
+(slot wait left 19.05 s > 2 x PAUSE_MAX: the retry thread was in its slot wait, not in its pause, at the stop)

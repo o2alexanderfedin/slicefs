@@ -7999,3 +7999,347 @@ fn stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio() {
     assert_eq!(after, (0, 0, 0), "the write after the stop is not parked, counts no store_busy retry and no slot_wait");
     assert_eq!(drained, Ok(()), "the park drained");
 }
+
+/// A flush request (`fsync` false, the shape of `fuse_callbacks::flush_request`)
+/// or an fsync request (`fsync` true, the shape of
+/// `fuse_callbacks::fsync_request`: after a flush that succeeded, the
+/// durability step `fsync_wal` with one gate hold) of `fh` (inode `ino`)
+/// through the park `park`, on a new thread named `name` that the clock
+/// tracks. The thread ends when the first attempt ended; it gives the reply
+/// channel (the result and the clock time at the reply).
+fn flush_parked_on(name: &str, fs: &Arc<SliceFsFilesystem>, park: &Arc<RetryPark>, ino: u64, fh: u64, fsync: bool) -> JoinHandle<Timed<EmptyResult>> {
+    let (fs, park, clock, track) = (Arc::clone(fs), Arc::clone(park), fs.clock(), name.to_string());
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _track = clock.track(&track);
+            let (tx, rx) = channel();
+            let _scope = crate::fuse_callbacks::request_scope(&fs);
+            let (done_fs, attempt_fs) = (Arc::clone(&fs), Arc::clone(&fs));
+            let attempt = move |fs: &SliceFsFilesystem| {
+                let _op = fs.gate_shared();
+                crate::handlers::flush_once(fs, ino, fh)
+            };
+            retry_or_park(
+                &fs,
+                &park,
+                if fsync { "fsync" } else { "flush" },
+                ino,
+                0,
+                || attempt(&fs),
+                move || Box::new(move || attempt(&attempt_fs)),
+                move |r| {
+                    let r = match r {
+                        EmptyResult::Ok if fsync => {
+                            let _op = done_fs.gate_shared();
+                            crate::handlers::fsync_wal(&done_fs)
+                        }
+                        r => r,
+                    };
+                    tx.send((r, done_fs.clock().now())).ok();
+                },
+            );
+            rx
+        })
+        .unwrap()
+}
+
+/// The time that the clock wait of the thread `name` has left, from the
+/// `describe` text of `m` (its slice wait or sleep "`name` until <time>"):
+/// `None` when the thread does not wait on the clock.
+fn clock_wait_left(m: &SlowMount, name: &str) -> Option<Duration> {
+    let text = m.manual.describe();
+    let key = format!("{name} until ");
+    let rest = &text[text.find(&key)? + key.len()..];
+    let value = &rest[..rest.find([';', ']']).unwrap_or(rest.len())];
+    let (number, unit) = value.split_at(value.find(|c: char| !(c.is_ascii_digit() || c == '.'))?);
+    let scale = match unit {
+        "s" => 1.0,
+        "ms" => 1e-3,
+        "µs" => 1e-6,
+        "ns" => 1e-9,
+        _ => return None,
+    };
+    let at = Duration::from_secs_f64(number.parse::<f64>().ok()? * scale);
+    Some(at.saturating_sub(m.manual.now()))
+}
+
+/// Rule 3 / D-06 of Phase 73.1: a flush and an fsync of request jobs that
+/// wait for an upload slot when the stop flag is set end at their next wait
+/// turn with EIO, with no move of the clock. On a busy store (helpers hold
+/// both upload slots, the open pack is at its object count) the flush of a
+/// dirty file and the fsync of another dirty file (each a request scope and
+/// the park of the mount, with the hand-back `SLOT_YIELD`) wait on the
+/// clock. The first stop signal of the process comes. Both reply EIO at
+/// once: not parked, no `store_busy` retry, no `slot_wait`. The dirty cells
+/// stay for the final commit. Before D-06 both waited until the hand-back
+/// and then parked.
+#[test]
+fn stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio() {
+    const FLUSH: &str = "the stop731 flush";
+    const FSYNC: &str = "the stop731 fsync";
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino_f, fh_f) = create_logged(&fs, "flushed-at-the-stop");
+    let (ino_s, fh_s) = create_logged(&fs, "fsynced-at-the-stop");
+    write_logged(&fs, fh_f, 0, &seeded(7321, 16 << 10));
+    write_logged(&fs, fh_s, 0, &seeded(7322, 16 << 10));
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 732));
+    let flush = flush_parked_on(FLUSH, &fs, &park, ino_f, fh_f, false);
+    let fsync = flush_parked_on(FSYNC, &fs, &park, ino_s, fh_s, true);
+    let waits = |name: &str| m.manual.describe().contains(&format!("{name} until"));
+    rt::until_with("the flush and the fsync wait for a slot on the clock", || m.manual.describe(), || (waits(FLUSH) || flush.is_finished()) && (waits(FSYNC) || fsync.is_finished()));
+    assert!(waits(FLUSH) && waits(FSYNC), "the flush or the fsync returned with no wait for a slot: the test did not run the case");
+    let (t0, before, retries) = (m.manual.now(), fs.busy_counters().snapshot(), fs.store_busy_retries());
+    // The first stop signal of the process, while both wait. The clock does
+    // not move from here.
+    fs.stop_flag().stop_process();
+    rt::until("the flush and the fsync end at the stop with no move of the clock", || flush.is_finished() && fsync.is_finished());
+    let flushed = flush.join().expect("the flush thread").try_recv().ok();
+    let fsynced = fsync.join().expect("the fsync thread").try_recv().ok();
+    let at_stop = (park.len(), fs.store_busy_retries() - retries, fs.busy_counters().snapshot().slot_wait - before.slot_wait);
+    let cells = {
+        let _op = fs.gate_shared();
+        (fs.test_cell_of(ino_f), fs.test_cell_of(ino_s))
+    };
+    eprintln!("stop731 flush and fsync at the stop: flush {:?}; fsync {:?}; (parked, busy retries, slot waits) {at_stop:?}; cells {cells:?}; clock {:?} after the stop", flushed.as_ref().map(|(r, at)| (r, *at - t0)), fsynced.as_ref().map(|(r, at)| (r, *at - t0)), m.manual.now() - t0);
+    helpers.free();
+    let drained = park.close_and_drain(LIMIT);
+    let _ = fs.test_release(ino_f, fh_f);
+    let _ = fs.test_release(ino_s, fh_s);
+    drop(park);
+    drop(fs);
+    let _ = m.unmount(started);
+    for (what, got) in [("flush", flushed), ("fsync", fsynced)] {
+        let (r, at) = got.unwrap_or_else(|| panic!("the {what} did not reply at the stop: it was parked"));
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the {what} in a slot wait at the stop must reply EIO: {r:?}");
+        assert_eq!(at, t0, "the {what} ended after a move of the clock");
+    }
+    assert_eq!(at_stop, (0, 0, 0), "a flush and an fsync at the stop are not parked, count no store_busy retry and no slot_wait (parked, busy retries, slot waits)");
+    let dirty = Some(crate::filesystem::CellView { write_handles: 1, dirty: true });
+    assert_eq!(cells, (dirty, dirty), "the dirty cells stay for the final commit");
+    assert_eq!(drained, Ok(()), "the park drained");
+}
+
+/// The hand-back of the park of the stop731 tests of a parked attempt: far
+/// above `PAUSE_MAX`, so a clock wait of the retry thread with more than
+/// `PAUSE_MAX` left is its slot wait, not its pause.
+const STOP731_PARK_HAND_BACK: Duration = Duration::from_secs(20);
+
+/// What a parked attempt of the stop731 tests does: a write, or the finalize
+/// of a release.
+#[derive(Clone, Copy, Debug)]
+enum Stop731Parked {
+    Write,
+    Release,
+}
+
+/// One run of the rig of
+/// `stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell`:
+/// on a busy store the first attempt of the request `kind` hands back at
+/// `STOP731_PARK_HAND_BACK` and parks; the clock moves until the next
+/// attempt on the retry thread waits in its slot wait; then the first stop
+/// signal of the process comes, and the clock does not move. It asserts the
+/// outcome of `kind` (see the test).
+fn stop731_parked_attempt_at_the_stop(kind: Stop731Parked, seed: u64) {
+    const RETRY_THREAD: &str = "slicefs-retry-0";
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(STOP731_PARK_HAND_BACK)));
+    let (ino, fh) = create_logged(&fs, "parked-at-the-stop");
+    let data = seeded(seed, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, seed));
+    let retries = fs.store_busy_retries();
+    let reply = match kind {
+        Stop731Parked::Write => Some(m.manual.drive(STEP, 2 * STOP731_PARK_HAND_BACK, || write_parked(&fs, &park, ino, fh, CHUNK as u64, seeded(seed + 1, CHUNK)))),
+        Stop731Parked::Release => {
+            let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+            assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+            None
+        }
+    };
+    let parked = (park.len(), fs.store_busy_retries() - retries, reply.as_ref().is_some_and(|r| r.try_recv().is_err()));
+    assert_eq!(parked, (1, 1, matches!(kind, Stop731Parked::Write)), "{kind:?}: the first attempt must hand back and park (parked, busy retries, no reply): the test did not run the case");
+    let in_slot_wait = || clock_wait_left(&m, RETRY_THREAD).is_some_and(|left| left > 2 * PAUSE_MAX);
+    m.manual.advance_until(STEP, STOP731_PARK_HAND_BACK, in_slot_wait);
+    let (t0, before) = (m.manual.now(), fs.busy_counters().snapshot());
+    let left = clock_wait_left(&m, RETRY_THREAD);
+    // The first stop signal of the process, while the attempt on the retry
+    // thread waits for a slot. The clock does not move from here.
+    fs.stop_flag().stop_process();
+    rt::until("the parked attempt ends at the stop with no move of the clock", || park.is_empty());
+    let got = reply.as_ref().map(|r| rt::within(r).expect("the parked write replies"));
+    let at_stop = (fs.store_busy_retries() - retries, fs.busy_counters().snapshot().slot_wait - before.slot_wait, m.manual.now() - t0);
+    let cell = {
+        let _op = fs.gate_shared();
+        fs.test_cell_of(ino)
+    };
+    let records = release_times(&fs, ino);
+    eprintln!("stop731 parked {kind:?} at the stop: slot wait left {left:?}; reply {:?}; (busy retries, slot waits, clock) {at_stop:?}; cell {cell:?}; release records {records:?}", got.as_ref().map(|(r, at)| (r, *at - t0)));
+    helpers.free();
+    let drained = park.close_and_drain(LIMIT);
+    if matches!(kind, Stop731Parked::Write) {
+        let _ = fs.test_release(ino, fh);
+    }
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("parked-at-the-stop");
+    assert!(left.is_some_and(|l| l > 2 * PAUSE_MAX), "{kind:?}: the retry thread did not wait in its slot wait before the stop ({left:?} left)");
+    assert_eq!(at_stop, (1, 0, Duration::ZERO), "{kind:?}: the attempt at the stop counts no new store_busy retry and no slot_wait, and ends with no move of the clock (busy retries, slot waits, clock)");
+    match kind {
+        Stop731Parked::Write => {
+            let (r, at) = got.expect("a write has a reply");
+            assert!(matches!(r, WriteResult::Error(libc::EIO)), "the parked write at the stop must reply EIO (not acknowledged): {r:?}");
+            assert_eq!(at, t0, "the parked write ended after a move of the clock");
+            assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), "the dirty cell of the earlier write stays");
+        }
+        Stop731Parked::Release => {
+            assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), "the parked release ended with no finalize: its dirty cell stays");
+            assert_eq!(records, Vec::new(), "the parked release at the stop writes no Release record");
+        }
+    }
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "{kind:?}: the unmount commits");
+    assert!(content[..CHUNK] == data[..], "{kind:?}: the unmount stored the dirty cell of the earlier write, and a new mount reads it back");
+}
+
+/// Rule 3 / D-06 / D-07 of Phase 73.1: a parked attempt (on the retry
+/// thread) that waits for an upload slot when the stop flag is set ends at
+/// its next wait turn, with no move of the clock. A parked write replies EIO
+/// (its data is not acknowledged); a parked release ends with no finalize
+/// and no `Release` record. In both cases the dirty cell of the earlier
+/// write stays, and the unmount stores it. Before D-06 the attempt waited
+/// until its hand-back.
+#[test]
+fn stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell() {
+    stop731_parked_attempt_at_the_stop(Stop731Parked::Write, 7331);
+    stop731_parked_attempt_at_the_stop(Stop731Parked::Release, 7333);
+}
+
+/// D-06 / D-07 of Phase 73.1: a write that ends at the stop does not take
+/// the earlier acknowledged data with it. Write A of a file is acknowledged
+/// and stays dirty in the cell (not stored). On a busy store write B of the
+/// same file waits for a slot; the first stop signal of the process comes,
+/// and B replies EIO with no move of the clock. Then the destroy of the
+/// mount (unmount limit `STOP731_BOUND`) runs its final commit; the helpers
+/// free the slots one second into its first try (an upload end: progress),
+/// so the final commit is made. A new mount reads A's bytes at A's range.
+#[test]
+fn stop731_a_write_that_ends_at_the_stop_keeps_the_earlier_dirty_data_for_the_final_commit() {
+    const WRITER: &str = "the stop731 writer of B";
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino, fh) = create_logged(&fs, "earlier");
+    let a = seeded(7341, CHUNK);
+    write_logged(&fs, fh, 0, &a);
+    let acknowledged = {
+        let _op = fs.gate_shared();
+        fs.test_cell_of(ino)
+    };
+    let slot = busy_store(&m, &fs, 734);
+    let writer = write_parked_on(WRITER, &fs, &park, ino, fh, CHUNK as u64, seeded(7342, CHUNK));
+    let waits = || m.manual.describe().contains(&format!("{WRITER} until"));
+    rt::until_with("write B waits for a slot on the clock", || m.manual.describe(), || waits() || writer.is_finished());
+    assert!(waits(), "write B returned with no wait for a slot: the test did not run the case");
+    let t0 = m.manual.now();
+    fs.stop_flag().stop_process();
+    rt::until("write B ends at the stop with no move of the clock", || writer.is_finished());
+    let b = writer.join().expect("the writer thread").try_recv().ok();
+    let after_b = {
+        let _op = fs.gate_shared();
+        fs.test_cell_of(ino)
+    };
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    // The helpers free the slots one second into the first try of the final
+    // commit (its put waits for a slot then; the bound is two seconds).
+    let free = {
+        let slot = Arc::clone(&slot);
+        script_on(&m.manual, vec![(m.manual.now() + STEP, Box::new(move || free_slot(&slot)) as Box<dyn FnOnce() + Send>)])
+    };
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || free.ended());
+    free.join();
+    let failure = fs.final_failure();
+    free_slot(&slot);
+    drop(fs);
+    let _ = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "earlier");
+    eprintln!(
+        "stop731 earlier dirty data: acknowledged cell {acknowledged:?}; B {:?}; cell after B {after_b:?}; committed={committed} failure={failure:?}; next mount: {} replayed={replayed:?}",
+        b.as_ref().map(|(r, at)| (r, *at - t0)),
+        match &content { Ok(c) => format!("{} bytes, A equal={}", c.len(), c.len() >= CHUNK && c[..CHUNK] == a[..]), Err(e) => e.clone() }
+    );
+    let dirty = Some(crate::filesystem::CellView { write_handles: 1, dirty: true });
+    assert_eq!(acknowledged, dirty, "write A is acknowledged and stays dirty in the cell");
+    let (r, at) = b.expect("write B did not reply at the stop: it was parked");
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "write B at the stop must reply EIO: {r:?}");
+    assert_eq!(at, t0, "write B ended after a move of the clock");
+    assert_eq!(after_b, dirty, "the dirty cell of write A stays after B ended at the stop");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the final commit must be made once the store makes progress: {failure:?}");
+    let content = content.expect("a new mount reads the file");
+    assert!(content.len() >= CHUNK && content[..CHUNK] == a[..], "a new mount must read A's bytes at A's range ({} bytes)", content.len());
+    assert_eq!(content.len(), CHUNK, "B's bytes are not in the file: B was not acknowledged");
+}
+
+/// Pitfall 1 of Phase 73.1 (T-73.1-07): the stop rule of a request job does
+/// not stay on the thread that ran the job. With no pool the reader thread
+/// runs the jobs and later `destroy`. The test emulates that on one thread
+/// (`ManualClock::drive` runs its closure on the calling thread): a job
+/// scope (`request_scope`) around a write of a file that stays open, then,
+/// after the scope ended, a busy store, the unmount limit `STOP731_BOUND` and
+/// the destroy. The final commit ends with the busy give-up (busy record,
+/// the write log kept, a new mount replays it), not with the plain failure
+/// of a `StopEnds` exit.
+#[test]
+fn stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let data = seeded(7351, CHUNK);
+    let (_ino, fh) = create_logged(&fs, "job-thread");
+    {
+        let _scope = crate::fuse_callbacks::request_scope(&fs);
+        write_logged(&fs, fh, 0, &data);
+    }
+    let slot = busy_store(&m, &fs, 735);
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let (busy_record, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "job-thread");
+    eprintln!(
+        "stop731 destroy on the job thread: committed={committed} took={took:?} busy={busy_record} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(!committed, "no final commit on a store with no progress");
+    assert!(busy_record, "the final commit on the thread that ran a job must end with the busy give-up, not a plain failure (a StopEnds scope left on the thread): {failure:?}");
+    assert!(busy, "the stop must give the busy kind: {report:?}");
+    assert!(took <= STOP731_BOUND + STOP731_BOUND + STEP, "the give-up came at {took:?}, not at the unmount limit {STOP731_BOUND:?}");
+    assert!(lease.is_some(), "a give-up that leaves the write log must keep the lease of the branch");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}
