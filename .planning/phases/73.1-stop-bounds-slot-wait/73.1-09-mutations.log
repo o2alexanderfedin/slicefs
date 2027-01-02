@@ -1,0 +1,197 @@
+# 73.1-09 mutations on code head b5811e98
+# date 2027-01-02T10:20Z, host load averages at start:  218.86 121.51 122.13 
+# one mutant for each new code change of 73.1-09 (fixes 1, 2 and 3a); numbers go on from M102
+# each mutant is a perl substitution on a committed file; the named tests run; the file is restored with git checkout
+# RESULT red: a named test FAILED in the runs of the mutant; a build error or no test run is not a kill
+
+## BASE (no mutation; every named test, one run)
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound mount::tests::stop731_a_joined_ mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... ok
+test commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error ... ok
+test commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop ... ok
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... ok
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... ok
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... ok
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1017 filtered out; finished in 3.27s
+rc=0
+$ cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop
+test cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 100 filtered out; finished in 0.01s
+rc=0
+# BASE: 9 passed, 0 failed (of 9)
+
+## M103 crates/slicefs/src/filesystem.rs: final_commit_error: a busy error keeps the busy words (fix 1 undone)
+# the mutant (git diff -U0):
+#   -        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(stall.unwrap_or(limit))),
+#   +        MetaError::Busy { .. } => e.to_string(),
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' (178185253) panicked at crates/slicefs/src/filesystem.rs:7657:9:
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' (178185254) panicked at crates/slicefs/src/patient_wait_tests.rs:9056:5:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1023 filtered out; finished in 0.14s
+error: test failed, to rerun pass `-p slicefs --lib`
+assertion `left == right` failed: the hand-back at the bound
+  left: "the store is busy; try the call again"
+no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (the store is busy; try the call again), so all changes since the last commit are l
+
+rc=101 secs=78
+RESULT M103: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M104 crates/slicefs/src/filesystem.rs: final_commit_error: the stall limit of the wait is not used, always the retry limit
+# the mutant (git diff -U0):
+#   -        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(stall.unwrap_or(limit))),
+#   +        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(limit)),
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' (178193263) panicked at crates/slicefs/src/filesystem.rs:7659:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+assertion `left == right` failed: the stall of the wait
+  left: "no pack upload ended for 1 s"
+rc=101 secs=79
+RESULT M104: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M105 crates/slicefs/src/filesystem.rs: final_try: the lost-end texts give the stall limit, not final_limit() (the bound after a stop)
+# the mutant (git diff -U0):
+#   -                format!("the final commit at the unmount failed ({}); the changes since the last commit are lost: {why}", final_commit_error(e, self.final_limit()))
+#   +                format!("the final commit at the unmount failed ({}); the changes since the last commit are lost: {why}", final_commit_error(e, self.stall_limit()))
+#   -                final_commit_error(e, self.final_limit())
+#   +                final_commit_error(e, self.stall_limit())
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' (178200954) panicked at crates/slicefs/src/patient_wait_tests.rs:9056:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.15s
+error: test failed, to rerun pass `-p slicefs --lib`
+no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (no pack upload ended for 7 s), so all changes since the last commit are lost
+rc=101 secs=69
+RESULT M105: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M106 crates/slicefs/src/filesystem.rs: final_commit_error: every error gets the no-upload words (another error loses its text)
+# the mutant (git diff -U0):
+#   -        e => e.to_string(),
+#   +        _ => "no pack upload ended".to_owned(),
+$ cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' (178207446) panicked at crates/slicefs/src/filesystem.rs:7664:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+assertion `left == right` failed: another error keeps its text
+  left: "no pack upload ended"
+rc=101 secs=74
+RESULT M106: red
+# restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
+
+## M107 crates/slicefs/src/mount.rs: recover_pending: the replay text names the stop for every non-busy error, also with no stop
+# the mutant (git diff -U0):
+#   -            let why = if crate::commit_timer::stopped_not_busy(&fs, &e) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+#   +            let why = if !crate::is_busy_error(&e) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (178214837) panicked at crates/slicefs/src/mount.rs:6740:9:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1023 filtered out; finished in 1.17s
+error: test failed, to rerun pass `-p slicefs --lib`
+truncate: write log replay failed: a stop signal came while the store was busy; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+rc=101 secs=82
+RESULT M107: red
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M108 crates/slicefs/src/mount.rs: recover_pending: the replay text does not name the stop (fix 2 undone for the replay)
+# the mutant (git diff -U0):
+#   -            let why = if crate::commit_timer::stopped_not_busy(&fs, &e) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+#   +            let why = if false { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+thread 'mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' (178223876) panicked at crates/slicefs/src/mount.rs:7487:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.62s
+error: test failed, to rerun pass `-p slicefs --lib`
+Replay: the error must name the stop (write log replay failed: a stop signal came while the store was busy; the write log stays as it was): write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the sa
+rc=101 secs=83
+RESULT M108: red
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M109 crates/slicefs/src/mount.rs: recover_pending: no stop mapping of the commit after the replay (fix 2 undone for the commit)
+# the mutant (git diff -U0):
+#   -            let e = crate::commit_timer::stop_or_unit(&fs, "commit after replay", e);
+#   +            let e = e;
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+thread 'mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' (178241965) panicked at crates/slicefs/src/mount.rs:7487:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.67s
+error: test failed, to rerun pass `-p slicefs --lib`
+CommitAfterReplay: the error must name the stop (commit after replay failed: I/O error: the commit after replay was not made: a stop signal came while the store was busy; ): commit after replay failed: I/O error: the call was stopped; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the l
+rc=101 secs=84
+RESULT M109: red
+# restored with git checkout -- crates/slicefs/src/mount.rs; git diff --quiet HEAD -- crates: clean
+
+## M110 crates/slicefs/src/commit_timer.rs: stop_or_unit: the stop error names the commit, not the unit what
+# the mutant (git diff -U0):
+#   -    if !matches!(e, MetaError::Busy { .. }) && ended_by_stop(fs) { stopped_error(what, STOP_WHY) } else { e }
+#   +    if !matches!(e, MetaError::Busy { .. }) && ended_by_stop(fs) { stopped_error("commit", STOP_WHY) } else { e }
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+thread 'mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' (178285666) panicked at crates/slicefs/src/mount.rs:7487:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.61s
+error: test failed, to rerun pass `-p slicefs --lib`
+CommitAfterReplay: the error must name the stop (commit after replay failed: I/O error: the commit after replay was not made: a stop signal came while the store was busy; ): commit after replay failed: I/O error: the commit was not made: a stop signal came while the store was busy; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local
+rc=101 secs=75
+RESULT M110: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M111 crates/slicefs/src/commit_timer.rs: stopped_not_busy: no busy check
+# the mutant (git diff -U0):
+#   -    !crate::is_busy_error(e) && ended_by_stop(fs)
+#   +    ended_by_stop(fs)
+$ cargo +1.101.0 test -p slicefs --lib -- commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error
+test commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error ... FAILED
+thread 'commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error' (178301066) panicked at crates/slicefs/src/commit_timer.rs:677:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.76s
+error: test failed, to rerun pass `-p slicefs --lib`
+a busy error in the chain keeps its text
+rc=101 secs=68
+RESULT M111: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M112 crates/slicefs/src/commit_timer.rs: stopped_not_busy: no stop check (the stop flag and the StopEnds scope are not read)
+# the mutant (git diff -U0):
+#   -    !crate::is_busy_error(e) && ended_by_stop(fs)
+#   +    !crate::is_busy_error(e)
+$ cargo +1.101.0 test -p slicefs --lib -- commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error
+test commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error ... FAILED
+thread 'commit_timer::tests::stopped_not_busy_needs_the_stop_the_scope_and_no_busy_error' (178314516) panicked at crates/slicefs/src/commit_timer.rs:671:13:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1024 filtered out; finished in 0.70s
+error: test failed, to rerun pass `-p slicefs --lib`
+no stop
+rc=101 secs=75
+RESULT M112: red
+# restored with git checkout -- crates/slicefs/src/commit_timer.rs; git diff --quiet HEAD -- crates: clean
+
+## M113 crates/slicefs-cli/src/cli.rs: mount help: the old sentence (fix 3a undone)
+# the mutant (git diff -U0):
+#   -    /// this wait. After a stop, the final commit gives up when no pack upload ends for
+#   -    /// that time, if that time is shorter than the stall limit. A second signal stops
+#   -    /// the process immediately. The mounts that still run get no final commit. Recorded writes
+#   +    /// the wait, not the final commit deadline. A second signal stops the process
+#   +    /// immediately. The mounts that still run get no final commit. Recorded writes
+$ cargo +1.101.0 test -p slicefs-cli --lib -- cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop
+test cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop ... FAILED
+thread 'cli::tests::mount_help_names_the_unmount_limit_of_the_final_commit_after_a_stop' (178316103) panicked at crates/slicefs-cli/src/cli.rs:1767:13:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 100 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+no "`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets this wait." in:
+Mount a SliceFS store at the given mountpoint.
+rc=101 secs=11
+RESULT M113: red
+# restored with git checkout -- crates/slicefs-cli/src/cli.rs; git diff --quiet HEAD -- crates: clean
+
+## Tally
+# 11 mutants M103-M113, 11 red, 0 survived, 0 build errors. After each, crates/ was clean (git diff --quiet HEAD -- crates).
+# M107 note: of its two named tests only a_store_read_error_in_a_replayed_truncate_... failed; a_busy_truncate_in_a_replay_...
+#   stayed green, because its replay error is busy (is_busy_error is true), which M107 keeps. One red killer is enough.
+# M113 (the help sentence) is the mutant of the text; commands.md is made from the same text (docs-check commands).
