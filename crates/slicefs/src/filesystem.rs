@@ -1668,6 +1668,11 @@ pub struct SliceFsFilesystem {
     /// The stall limit of the waits of this file system, in ms
     /// (`mount.stall_limit`; see `with_stall_limit`).
     stall_limit_ms: AtomicU64,
+    /// The `mount.unmount_limit` of the store process, in ms; `u64::MAX`: not
+    /// set (no bound). After a stop it bounds the waits of the final commit
+    /// when it is below the stall limit (see `stop_bound`; Route A of Phase
+    /// 73.1: `run_mount` and the joins of the store process set it).
+    unmount_limit_ms: AtomicU64,
     /// Write attempts that ended on a busy store and were tried again (for
     /// the S7 line and tests).
     store_busy_retries: AtomicU64,
@@ -1834,6 +1839,7 @@ impl SliceFsFilesystem {
             steps_seen: AtomicUsize::new(0),
             fail_steps: AtomicUsize::new(0),
             stall_limit_ms: AtomicU64::new(stall_limit.as_millis() as u64),
+            unmount_limit_ms: AtomicU64::new(u64::MAX),
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
@@ -1879,6 +1885,38 @@ impl SliceFsFilesystem {
     /// `with_stall_limit`; `new` gives `STALL_LIMIT_DEFAULT`).
     pub fn stall_limit(&self) -> Duration {
         Duration::from_millis(self.stall_limit_ms.load(Ordering::Relaxed))
+    }
+
+    /// Set the unmount limit (`mount.unmount_limit`) of this file system
+    /// (D-01 of Phase 73.1). A limit of `u64::MAX` ms or more is no bound.
+    pub(crate) fn set_unmount_limit(&self, limit: Duration) {
+        self.unmount_limit_ms.store(u64::try_from(limit.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The unmount limit of this file system; `None` when it is not set (a
+    /// file system that `mount::start` made, or `new`).
+    pub(crate) fn unmount_limit(&self) -> Option<Duration> {
+        let ms = self.unmount_limit_ms.load(Ordering::Relaxed);
+        (ms != u64::MAX).then(|| Duration::from_millis(ms))
+    }
+
+    /// The bound of the waits of the final commit after a stop (D-01, D-04 of
+    /// Phase 73.1): the unmount limit, only when the stop flag of the store is
+    /// set and the limit is set and below the stall limit. Else `None`: an
+    /// equal or larger limit, or no stop, keeps the stall exit (a bound equal
+    /// to the stall limit would give a stall exit the hand-back text).
+    pub(crate) fn stop_bound(&self) -> Option<Duration> {
+        if !self.stop_flag().is_set() {
+            return None;
+        }
+        self.unmount_limit().filter(|u| *u < self.stall_limit())
+    }
+
+    /// The limit of the final commit (D-05 of Phase 73.1): [`Self::stop_bound`]
+    /// after a stop, else the stall limit. The retry of the final commit and
+    /// the destroy lines use it.
+    pub(crate) fn final_limit(&self) -> Duration {
+        self.stop_bound().unwrap_or_else(|| self.stall_limit())
     }
 
     /// Test hook: the dirty-data values now in use.
@@ -4972,6 +5010,11 @@ impl SliceFsFilesystem {
         if self.read_only {
             return true;
         }
+        // D-01 of Phase 73.1: after a stop, each upload wait of the unit
+        // (also the waits of `final_gave_up`) hands back at the bound, and the
+        // retry decides. Never `StopEnds` here: `Stopped` is not busy, so the
+        // try would fail at once while uploads still end.
+        let _bound = self.stop_bound().map(|b| storage_engine::HandBack::enter(Some(b)));
         let mut done = FinalDone::default();
         let opts = crate::handlers::RetryOpts { heed_stop: false, heed_shutdown: false, busy_by_result: true, ..crate::handlers::RetryOpts::default() };
         let tried = crate::handlers::retry_busy_with(
@@ -5007,7 +5050,7 @@ impl SliceFsFilesystem {
             // busy reason first.
             let mut record = self.final_failure.lock();
             let base = record.take().map_or_else(|| format!("{FINAL_COMMIT_FAILED}; {LEASE_STAYS}"), |f| f.text);
-            let text = format!("{}; {base}", busy_reason(self.stall_limit()));
+            let text = format!("{}; {base}", busy_reason(self.final_limit()));
             eprintln!("[{}][FUSE] destroy: {text}", ts());
             *record = Some(FinalFailure { text, busy: true });
         }
@@ -7314,7 +7357,7 @@ impl SliceFsFilesystem {
             eprintln!(
                 "[{}][FUSE] destroy: the close of the chunk store did not end: the store made no progress for {}; the final commit is made",
                 ts(),
-                limit_words(self.stall_limit())
+                limit_words(self.final_limit())
             );
         } else if let Err(e) = self.content.close() {
             // Seal the active pack (sync, index), so the next open needs no

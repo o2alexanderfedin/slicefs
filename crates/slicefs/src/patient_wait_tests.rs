@@ -7531,3 +7531,75 @@ fn review72_a_stop_ends_the_slot_wait_of_a_locked_step_with_no_move_of_the_clock
     assert!(read.is_ok_and(|b| b == first), "the reader of A sees the first chunk");
     assert_eq!(after.slot_wait, before.slot_wait, "the stop exit of the slot wait counts no slot_wait");
 }
+
+// ── Phase 73.1 (STALL-04): a stop bounds the final commit ─────────────────────
+
+/// The `mount.unmount_limit` of the stop731 tests of the final commit. It is
+/// below `REL03_STALL` (the bound applies) and it is not the engine stall of
+/// `rel03_mount(None)` (that is `REL03_STALL`), so a hand-back exit and a
+/// stall exit have different limits (Pitfall 2 of Phase 73.1).
+const STOP731_BOUND: Duration = Duration::from_secs(2);
+
+/// D-01 / D-05 of Phase 73.1 (the tracer of Plan 73.1-02): the rig of
+/// `rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log`
+/// with the engine stall at the stall limit (`rel03_mount(None)`) and the
+/// unmount limit `STOP731_BOUND` on the file system. The destroy sets the own
+/// stop flag first, so the final commit ends when no upload ends for the
+/// unmount limit, not for the stall limit: its put hands back at the bound
+/// (the hand-back exit), and the retry gives up at the bound. The give-up
+/// path of #846 then runs: no commit, the record is busy and names the
+/// bound, the write log and the lease stay, the end result of the mount is
+/// busy (link 1 of exit 75; `exit_code_of_a_busy_mount_end_is_75` of
+/// slicefs-cli is link 2). A new mount replays the log and reads the file.
+#[test]
+fn stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let data = seeded(731, CHUNK);
+    released_file(&fs, "bounded", &data);
+    let head = fs.meta().head_commit();
+    let slot = busy_store(&m, &fs, 731);
+    let (slot_waits, yields, retries) = (fs.busy_counters().snapshot().slot_wait, fs.content().slot_yields(), fs.store_busy_retries());
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let waits = fs.busy_counters().snapshot().slot_wait - slot_waits;
+    let (yielded, tries) = (fs.content().slot_yields() - yields, fs.store_busy_retries() - retries);
+    let (busy_record, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "bounded");
+    eprintln!(
+        "bounded final unit with no progress: committed={committed} took={took:?} slot_waits={waits} yields={yielded} busy_tries={tries} busy={busy_record} head_moved={moved} failure={failure:?}; report={report:?}; end={end:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(!committed && waits >= 1, "the final commit must fail on a store with no progress ({waits} slot waits)");
+    assert!(busy_record, "the record of the final failure must be busy after a give-up on a busy store: {failure:?}");
+    let text = failure.expect("a busy give-up keeps a failure text");
+    let reason = format!("made no progress for {} (no pack upload ended)", crate::filesystem::limit_words(STOP731_BOUND));
+    assert!(text.contains(&reason), "the text names the unmount limit that applied ({reason}): {text}");
+    assert!(text.contains("the next mount replays a write log that the mount left"), "{text}");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{text}");
+    // The put hands back at the bound after its first wait turn and the
+    // retry gives up when no upload ended for the bound: at most one more
+    // hand-back turn and one step of the drive after the bound, far below
+    // the stall limit.
+    assert!(took >= STOP731_BOUND && took <= STOP731_BOUND + STOP731_BOUND + STEP, "after the stop the final commit must end at the unmount limit {STOP731_BOUND:?}, not at {took:?} (stall limit {REL03_STALL:?})");
+    assert!(yielded >= 1, "the final commit must end its slot wait with the hand-back exit ({yielded} hand-backs)");
+    assert!(!moved, "no final commit after a give-up: the head moved");
+    assert!(busy, "the stop must give the busy kind: {report:?}");
+    let e = end.expect_err("a busy give-up ends the mount with an error");
+    assert!(crate::is_busy_error(&*e), "the end result of a busy give-up has no busy type: {e:?}");
+    assert!(lease.is_some(), "a give-up that leaves the write log must keep the lease of the branch");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}

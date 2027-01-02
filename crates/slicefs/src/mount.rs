@@ -2007,9 +2007,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         own: wire(store_values(app, opts), false),
     });
     #[cfg(target_os = "macos")]
-    let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink())?;
+    let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink(), unmount_limit(config))?;
     #[cfg(not(target_os = "macos"))]
-    let first = start_first(app, store_path, args, None, joiner, &print_sink())?;
+    let first = start_first(app, store_path, args, None, joiner, &print_sink(), unmount_limit(config))?;
     // PD-13 (a): another first mount of the store took the `ctl/` locks
     // while this one started: join it, or say that it ends.
     let Some(mut started) = first else {
@@ -2457,10 +2457,13 @@ fn start_first<A: MountServices>(
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
     joiner: Arc<dyn Joiner>,
     out: &LineSink,
+    unmount_limit: Duration,
 ) -> Result<Option<Started>, Box<dyn std::error::Error>> {
     let (sink, held) = Held::new(out);
     match start_in(app, store, args, backend, HostRole::Own(Some(joiner)), &sink) {
         Ok(s) => {
+            // Route A of Phase 73.1: the bound of the final commit after a stop.
+            s.fs.set_unmount_limit(unmount_limit);
             held.release();
             Ok(Some(s))
         }
@@ -8031,12 +8034,12 @@ mod join_tests {
         let (sink, kept) = collect_sink();
         let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
         let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
-        let lost = start_first(&app, &store, &temp, None, joiner(), &sink).expect("no error");
+        let lost = start_first(&app, &store, &temp, None, joiner(), &sink, crate::store_host::UNMOUNT_LIMIT).expect("no error");
         assert!(lost.is_none(), "the start gave way to the store process");
         assert_eq!(take_lines(&kept), Vec::new(), "no line of the start that gave way");
         destroy(&a);
         a.stop();
-        let won = start_first(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, joiner(), &sink).expect("no error").expect("this start is the store process");
+        let won = start_first(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, joiner(), &sink, crate::store_host::UNMOUNT_LIMIT).expect("no error").expect("this start is the store process");
         assert_eq!(take_lines(&kept), vec![out("Compression of new data: zstd default level (the engine has no setting for none).")]);
         destroy(&won);
         won.stop();
