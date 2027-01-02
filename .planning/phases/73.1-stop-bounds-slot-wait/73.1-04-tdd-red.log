@@ -42,3 +42,47 @@ stop731 timer at the stop (Cut): uncommitted=true; clock moved 0ns; committed=fa
 stop731 timer at the stop (Sync): uncommitted=true; clock moved 0ns; committed=false took=3s busy=true failure=Some("the store is busy: it made no progress for 2 s (no pack upload ended); ..."); lease=Some(..); next mount: 65536 bytes, equal=true replayed=["Replayed 2 request(s) from the write log of the branch <host> (0 skipped)."]
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 1002 filtered out (with commit_timer::tests)
 # slicefs-cli --test flusher_tests: 28 passed; --test stress_harness: 17 passed
+
+# Task 3 (rule 1, research A, Pitfall 5): a root commit in a slot wait ends at the stop; stop_ctl does not wait
+# HEAD e9e92fa2 (+ the new test, the helper stop731_busy_destroy_within_the_bound and the timer test moved onto it, uncommitted; no StopEnds in ctl::commit)
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_root_commit patient_wait_tests::stop731_a_timer_commit --nocapture
+test patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop ... ok
+no event: the root commit ends at the stop with no move of the clock: clock at 1s; not settled: []; loops: [..; the stop731 root commit (thread the stop731 root commit) runs its pass]; sleeps: []; slice waits: [lease-renew until 2s; slicefs-flusher until 1.1s; the stop731 root commit until 8s]
+test patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 1009 filtered out; finished in 10.08s
+(the pre-gate sync of the root commit waited by the stall rule (until 8 s = 1 s + 7 s) after stop_own, with no move of the clock)
+# Green (StopEnds around commit_retrying in ctl::commit):
+stop731 root commit at the stop: Err("commit failed: I/O error: the commit was not made: a stop signal came while the store was busy") at +0ns; gate waits 0; ctl state before stop_ctl Some(Running); clock moved 0ns
+stop731 busy destroy (root commit): committed=false took=3s busy=true failure=Some("the store is busy: it made no progress for 2 s (no pack upload ended); ..."); report busy=true; lease=true; next mount: 65536 bytes, equal=true replayed=1
+test result: ok. 48 passed; 0 failed (with patient_wait_tests::wr01_ and ctl::tests)
+
+# wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot (changed, orchestrator resolution 3)
+# The plan expected the old test to fail on its hand-back count (yields >= 1) after the ctl scope. It did not: with the ctl scope the old
+# test passed (48 passed above), because the put of fill_open_pack in the pause hook hands back too (RIG_HAND_BACK), so slot_yields was
+# already 1 when the cut began. The changed test reads slot_yields in the hook after fill_open_pack (armed_yields) and asserts that the
+# cut did not hand back since then; it also asserts that the reply does not say Corrupted. Red run of the changed test without the ctl scope:
+# HEAD e9e92fa2 + Task 3 test changes; crates/slicefs/src/ctl.rs saved as a patch, reverted with git checkout --, applied again after the run
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::wr01_a_root_commit_stopped --nocapture
+panicked at crates/slicefs/src/patient_wait_tests.rs:5740:5:
+assertion `left == right` failed: the cut handed back after the stop: the stop rule must end its slot wait (Phase 73.1)
+  left: 2
+ right: 1
+test patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1010 filtered out; finished in 0.10s
+# Green with the ctl scope: passes (in the 48 above).
+
+# The fsync fence cut (the item handed over by plan 73.1-03): file_fence -> commit_cut under the exclusive gate, in the job scope
+GUARD stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits: passes at HEAD by design (the job scope of plan 73.1-03); mutant M83 of plan 73.1-07 proves it (applied by hand below: red)
+# Green at HEAD e9e92fa2 + the test:
+stop731 fence cut at the stop: Err("corrupted data: cut: flush of open file 3 failed: errno 5") at +0ns; uncommitted=true; cell Some(CellView { write_handles: 1, dirty: true }); committed=true failure=None; next mount: 65536 bytes, equal=true replayed=[]
+(the error of commit_cut is Corrupted; file_fence drops it (`fs.commit_cut().is_err()` -> EIO) and prints no line, so no user sees the text)
+# Hand mutant (the shape of M83: the StopEnds of request_scope dropped at once in the test thread), then restored:
+no event: the fence cut ends at the stop with no move of the clock: clock at 1s; ..; slice waits: [..; the stop731 fence cut until 8s]
+test patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits ... FAILED
+RESULT M83 shape (by hand, plan 73.1-04): red
+
+# Sweep (plan 73.1-03 set) after Task 3, at HEAD e9e92fa2 + the Task 3 changes:
+# cargo +1.101.0 test -p slicefs --lib: test result: ok. 1012 passed; 0 failed (1007 at the end of plan 73.1-03 + 5 new tests)
+# slicefs-cli: store_busy_tests 27, patient_waits 3, flusher_tests 28, busy_exit_codes 7, stress_harness 17: all passed
+# cargo +1.101.0 test -p slicefs --lib -- stop731_: 16 passed before the fence guard was added (17 with it)
+# clippy -p slicefs --all-targets -D warnings: clean; scripts/time-inventory.sh --gate: unclassified=0 fixed-wait=0 busy-wait=0

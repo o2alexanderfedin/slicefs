@@ -637,7 +637,13 @@ pub(crate) const ENDING: &str = "the mount is ending; its final commit holds the
 ///    write; else the commit of the commit timer and the unmount on the
 ///    busy retry ([`commit_timer::commit_retrying`]: a busy store makes it
 ///    try a whole commit again while the store makes progress), which
-///    returns after the sync. Another ref: its head, no write;
+///    returns after the sync. The commit runs in the stop rule
+///    (`storage_engine::StopEnds`, Phase 73.1): after a stop signal its
+///    upload waits end at their next turn, and the reply is the stop error
+///    ("the commit was not made: a stop signal came while the store was
+///    busy"). `shutdown` runs `stop_ctl`, which waits for this request,
+///    before the final commit, so the unmount does not wait behind a slot
+///    wait of this commit. Another ref: its head, no write;
 /// 5. `snapshot`: the tag at the commit of step 4, in the same request
 ///    (research F5). The expiry pass runs before step 2, and its notes go
 ///    with the reply (research F10).
@@ -684,7 +690,15 @@ fn commit(
         // (review WR-01, plan 71-16: `storage_engine::SlotReservation`), so
         // writers that fill the slots again cannot keep the commit busy.
         let hand_back = Some(std::time::Duration::ZERO);
-        match commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, hand_back, opts).map_err(CommitFailed)? {
+        // Rule 1 of Phase 73.1: the commit runs in the stop rule, so after a
+        // stop signal its upload waits end at their next turn and it gives
+        // the stop error. The scope covers this call only: the request
+        // thread serves other requests too.
+        let committed = {
+            let _stop_ends = storage_engine::StopEnds::enter();
+            commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, hand_back, opts)
+        };
+        match committed.map_err(CommitFailed)? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }
