@@ -1,0 +1,36 @@
+73.1-06 docs log (D-12, SC6). Scratch files stay outside the repository; only their base names are named here.
+
+## config.md
+
+Paragraphs: `mount.unmount_limit` (line 99) and the slot wait paragraph of `mount.stall_limit` (line 109). The keys table row stays.
+
+Steps:
+1. Old paragraphs saved as config-old.md. Draft config-draft.md made from the old text; only the stale sentences changed:
+   - removed: "The key limits only the time that SliceFS waits for programs to close their files. The final commit comes after this time, and the key does not limit the final commit."
+   - added: the key bounds the final commit waits (slot wait, store sync/flush/close, the store of open files at the unmount) when it is below `mount.stall_limit`; the give-up result per WAL strategy; the stop is two waits (unmount wait + 2 s, then the final commit); no-wal (N + 2) x the value; the waits the key does not bound (close join of upload threads, S3 call 120 s); 32 MiB pack, 5 s default = about 6.4 MiB/s.
+   - removed: "The stop signal does not end the wait for a free upload slot. There is one exception. ... That wait ends when an upload ends ..., or at this limit."
+   - added: the callers whose slot wait ends within one second at the stop (requests also in the retry queue, flusher, timer commit, root commit, the replay of a joined mount and its commit); EIO and no confirm for a request; earlier data stays for the final commit; no error count for flusher and timer; root commit gets the stop error; a stopped joined replay keeps log and lease, exit 1; the final commit waits use `mount.unmount_limit` when it is less.
+   - "within one second" and not "at once": a slot wait reads the stop flag at its next slice, and one slice is at most `SLOT_WAKE` = 1 s of real time (crates/storage-engine/src/writer.rs).
+2. af:plain skill invoked on config-draft.md (ASD-STE100 rules of writing-plainly); output saved as config-final.md (long sentences split, no -ing forms, no perfect tense).
+3. `python3 -I scripts/docs-check.py same-facts config-draft.md config-final.md`: same-facts: ok
+4. `python3 -I scripts/docs-check.py same-facts config-old.md config-final.md`: same-facts: ok (no span, link or number of the old text lost)
+5. Final text put into docs/user/config.md lines 99 and 109.
+
+Numbers and sources:
+- 5 s default of `mount.unmount_limit`: crates/slicefs/src/store_host.rs `UNMOUNT_LIMIT` = Duration::from_secs(5)
+- 2 s for the step after the limit: crates/slicefs/src/store_host.rs `FORCE_LIMIT` = Duration::from_secs(2)
+- 60 s stall limit default: crates/slicefs/src/config.rs `STALL_LIMIT_DEFAULT` = Duration::from_secs(60)
+- 10 s hand-back: crates/slicefs/src/retry.rs `SLOT_YIELD` = Duration::from_secs(10)
+- 32 MiB pack: crates/storage-engine/src/store.rs `pack_bytes: 32 << 20`; 2 upload slots: `seals_in_flight: 2`
+- 6.4 MiB/s = 32 MiB / 5 s
+- 120 s S3 call: crates/storage-s3/src/lib.rs `CALL_LIMIT` = Duration::from_secs(120)
+- bound = min(stall limit, unmount limit) only after a stop: crates/slicefs/src/filesystem.rs `stop_bound`, `final_limit` (73.1-02)
+- exit 75 / exit 1 give-up results: 73.1-05 tests `stop731_flush_on_fsync_...`, `stop731_periodic_...`, `stop731_no_wal_...`
+- (N + 2) x bound for no-wal: 73.1-RESEARCH.md section H, D-09; test `stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy`
+- joined replay exit 1, log and lease kept: 73.1-05 item B, tests `stop731_a_joined_replay_...`, `stop731_a_joined_commit_after_replay_...`
+
+Checks:
+- `python3 -I scripts/docs-check.py selftest`: SELFTEST ok
+- `python3 -I scripts/docs-check.py pages docs/user/config.md`: pages: ok
+- `grep -c "does not limit the final commit" docs/user/config.md`: 0
+- `grep -c "unmount_limit" docs/user/config.md`: 3
