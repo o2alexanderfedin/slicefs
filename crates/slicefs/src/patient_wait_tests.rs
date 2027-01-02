@@ -8438,3 +8438,190 @@ fn stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_s
     assert!(committed, "the final commit must be made once the store makes progress: {failure:?}");
     assert!(content.as_ref().is_ok_and(|c| *c == expect), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
 }
+
+/// The reason text of the stop error of a commit (`commit_timer`: "the
+/// commit was not made: <reason>", `ErrorKind::Interrupted`).
+const STOP731_STOP_WHY: &str = "a stop signal came while the store was busy";
+
+/// True when `e` is the stop error of a commit: an I/O error of kind
+/// `Interrupted` with the stop reason, not `Corrupted` and not busy.
+fn stop731_is_stop_error(e: &slicefs_traits::metadata::MetaError) -> bool {
+    matches!(e, slicefs_traits::metadata::MetaError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted && io.to_string().contains(STOP731_STOP_WHY))
+}
+
+/// A shared hold of the commit gate of `fs` on a new thread ends with no move
+/// of the clock: the exclusive gate is free.
+fn stop731_gate_is_free(fs: &Arc<SliceFsFilesystem>) {
+    let taker = {
+        let fs = Arc::clone(fs);
+        std::thread::spawn(move || drop(fs.gate_shared()))
+    };
+    rt::until("a shared hold of the gate ends with no move of the clock", || taker.is_finished());
+    taker.join().expect("the gate taker");
+}
+
+/// Rule 1 / Pitfall 8 of Phase 73.1: a commit in the stop rule
+/// (`storage_engine::StopEnds`) whose pre-gate sync waits for an upload slot
+/// (W7) ends at the stop with the existing stop error of a commit
+/// (`Interrupted`, "a stop signal came while the store was busy"), not with a
+/// `Corrupted` error and not busy. The test thread is in the scope (as the
+/// timer thread is after the plan). The stopped commit frees the gate and
+/// keeps the edits for the final commit, which stores them. Before the plan
+/// the stopped sync fell through to the exclusive gate and the cut, whose
+/// stopped put gave `Corrupted`.
+#[test]
+fn stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error() {
+    const COMMIT: &str = "the stop731 commit";
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(7362, CHUNK);
+    let (ino, fh) = create_logged(&fs, "stopped-commit");
+    write_logged(&fs, fh, 0, &data);
+    let slot = busy_store(&m, &fs, 737);
+    let committer = {
+        let (fs, clock) = (Arc::clone(&fs), fs.clock());
+        std::thread::Builder::new()
+            .name(COMMIT.to_string())
+            .spawn(move || {
+                let _track = clock.track(COMMIT);
+                let _stop_ends = storage_engine::StopEnds::enter();
+                let r = crate::commit_timer::timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some());
+                (r, clock.now())
+            })
+            .unwrap()
+    };
+    let waits = || m.manual.describe().contains(&format!("{COMMIT} until"));
+    rt::until_with("the commit waits for a slot on the clock", || m.manual.describe(), || waits() || committer.is_finished());
+    assert!(waits(), "the commit ended with no wait for a slot: the test did not run the case");
+    let t0 = m.manual.now();
+    fs.stop_flag().stop_process();
+    rt::until_with("the commit ends at the stop with no move of the clock", || m.manual.describe(), || committer.is_finished());
+    let (r, at) = committer.join().expect("the commit thread");
+    stop731_gate_is_free(&fs);
+    let uncommitted = fs.meta().has_uncommitted_changes();
+    let cell = {
+        let _op = fs.gate_shared();
+        fs.test_cell_of(ino)
+    };
+    free_slot(&slot);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.try_read_back_to("stopped-commit", Arc::new(|_: &str| {}));
+    eprintln!("stop731 commit at the stop: {r:?} at +{:?}; uncommitted={uncommitted}; cell {cell:?}; committed={committed}", at - t0);
+    let Err(e) = &r else { panic!("the commit in a slot wait at the stop gave {r:?}") };
+    assert!(stop731_is_stop_error(e), "a commit that the stop ends must give the stop error (Interrupted, the stop reason), not {e:?}");
+    assert_eq!(at, t0, "the commit ended after a move of the clock");
+    assert!(uncommitted, "the stopped commit keeps the edits for the final commit");
+    assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), "the open file keeps its dirty data");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+}
+
+/// Where the timer commit of [`stop731_timer_at_the_stop`] waits for a slot.
+#[derive(Clone, Copy, Debug)]
+enum Stop731TimerWait {
+    /// The pre-gate sync (W7): the store is busy before the commit.
+    Sync,
+    /// The cut under the exclusive gate (W6): the store is made busy at the
+    /// gate wait of the commit (`Pause::CommitGateWait`).
+    Cut,
+}
+
+/// One case of `stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop`: a
+/// commit timer (`spawn_commit_timer`, interval 30 s, on the clock of the
+/// mount) starts a commit that waits for a slot at `wait`. The first stop
+/// signal of the process comes. With no move of the clock the timer pass ends
+/// (the timer is back in its interval wait) and the exclusive gate is free.
+/// Then the destroy (unmount limit `STOP731_BOUND`) on the busy store gives up
+/// busy within the bound, not at the stall limit; the write log stays and a
+/// new mount replays it and reads the file.
+fn stop731_timer_at_the_stop(wait: Stop731TimerWait, seed: u64) {
+    const TIMER: &str = "slicefs-commit";
+    const INTERVAL: Duration = Duration::from_secs(crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS);
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(seed, CHUNK);
+    let (_ino, fh) = create_logged(&fs, "timer");
+    write_logged(&fs, fh, 0, &data);
+    let (seen, slot) = match wait {
+        Stop731TimerWait::Sync => (None, busy_store(&m, &fs, seed)),
+        Stop731TimerWait::Cut => {
+            let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+            (Some(seen), slot)
+        }
+    };
+    let shutdown = crate::stop::StopSignal::with_clock(fs.clock());
+    let timer = crate::commit_timer::spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), INTERVAL, Arc::clone(&shutdown));
+    let start = m.manual.now();
+    // In the commit: the interval has passed, and the clock wait of the timer
+    // thread is a slot wait by the stall rule (at most the slot stall left),
+    // not its next interval wait and not the short hand-back wait of the put
+    // of `fill_open_pack` that the pause hook of the `Cut` case runs on the
+    // timer thread (`RIG_HAND_BACK`).
+    let in_wait = || m.manual.now() >= start + INTERVAL && clock_wait_left(&m, TIMER).is_some_and(|l| l > RIG_HAND_BACK && l <= REL03_STALL);
+    m.manual.advance_until(STEP, INTERVAL + REL03_STALL, in_wait);
+    assert!(in_wait(), "{wait:?}: the timer commit did not wait for a slot: the test did not run the case ({})", m.manual.describe());
+    if let Some(seen) = &seen {
+        assert_eq!((seen.gate_waits(), seen.made()), (1, 0), "{wait:?}: the timer commit waits in its cut (gate waits, made cuts)");
+    }
+    let t0 = m.manual.now();
+    fs.stop_flag().stop_process();
+    // The pass ended: the timer is in its next interval wait (the clock did
+    // not move, so it has the whole interval left).
+    rt::until_with(
+        &format!("{wait:?}: the timer pass ends at the stop with no move of the clock"),
+        || m.manual.describe(),
+        || clock_wait_left(&m, TIMER) == Some(INTERVAL),
+    );
+    stop731_gate_is_free(&fs);
+    let uncommitted = fs.meta().has_uncommitted_changes();
+    let moved = m.manual.now() - t0;
+    fs.test_set_pause_hook(None);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t1 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t1;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let (busy_record, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    free_slot(&slot);
+    shutdown.stop();
+    rt::until("the timer thread ends at the stop of its signal", || timer.is_finished());
+    timer.join().expect("the timer thread");
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "timer");
+    eprintln!(
+        "stop731 timer at the stop ({wait:?}): uncommitted={uncommitted}; clock moved {moved:?}; committed={committed} took={took:?} busy={busy_record} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(uncommitted, "{wait:?}: the stopped timer commit keeps the edits");
+    assert_eq!(moved, Duration::ZERO, "{wait:?}: the timer pass ended after a move of the clock");
+    assert!(!committed, "{wait:?}: no final commit on a store with no progress");
+    assert!(busy_record && busy, "{wait:?}: the destroy gives up busy: {failure:?} {report:?}");
+    assert!(took <= STOP731_BOUND + STOP731_BOUND + STEP, "{wait:?}: the unmount ended at {took:?}, not within the unmount limit {STOP731_BOUND:?}");
+    assert!(lease.is_some(), "{wait:?}: a give-up that leaves the write log keeps the lease");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "{wait:?}: a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "{wait:?}: the next mount replays the write log");
+}
+
+/// Rule 1 / Pitfall 4 of Phase 73.1: a commit of the timer thread that waits
+/// for an upload slot ends at the stop with no move of the clock, in the
+/// pre-gate sync (W7) and in the cut under the exclusive gate (W6). The gate
+/// is free after it, the edits stay, and the unmount ends within the unmount
+/// limit (see [`stop731_timer_at_the_stop`]). Before the plan the timer
+/// commit waited for its stall limit (and in the cut it held the exclusive
+/// gate, so the final commit waited behind it).
+#[test]
+fn stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop() {
+    stop731_timer_at_the_stop(Stop731TimerWait::Cut, 7364);
+    stop731_timer_at_the_stop(Stop731TimerWait::Sync, 7363);
+}
