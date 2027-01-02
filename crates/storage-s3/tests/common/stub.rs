@@ -6,6 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MIN_PART: usize = 5 << 20;
 
@@ -358,11 +359,23 @@ fn read_request(input: &mut BufReader<TcpStream>) -> Option<Request> {
     })
 }
 
-fn serve(conn: TcpStream, store: &Mutex<Store>) {
+fn serve(
+    conn: TcpStream, store: &Mutex<Store>, part_hook: &dyn Fn(),
+    active: &AtomicUsize, peak: &AtomicUsize, abort_while_active: &AtomicBool,
+) {
     let mut input = BufReader::new(conn);
     let Some(r) = read_request(&mut input) else {
         return;
     };
+    let part = r.method == "PUT" && r.query.contains_key("uploadId");
+    if part {
+        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(count, Ordering::SeqCst);
+        part_hook();
+    }
+    if r.method == "DELETE" && r.query.contains_key("uploadId") && active.load(Ordering::SeqCst) != 0 {
+        abort_while_active.store(true, Ordering::SeqCst);
+    }
     let answer = {
         let mut s = store.lock().unwrap();
         let what = format!("{} {}", r.method, r.key);
@@ -375,6 +388,9 @@ fn serve(conn: TcpStream, store: &Mutex<Store>) {
             None => Some(s.answer(&r)),
         }
     };
+    if part {
+        active.fetch_sub(1, Ordering::SeqCst);
+    }
     let Some(answer) = answer else { return };
     let mut head = format!("HTTP/1.1 {}\r\nconnection: close\r\n", answer.status);
     if !answer.headers.iter().any(|h| h.0 == "content-length") {
@@ -397,17 +413,35 @@ pub struct Stub {
 
 impl Stub {
     pub fn start() -> Stub {
+        Self::start_with_part_hook(|| {}).0
+    }
+
+    /// Observe or coordinate part arrivals outside the store lock. The ordinary
+    /// server does not wait; a dedicated benchmark may supply synthetic latency.
+    pub fn start_with_part_hook(
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> (Stub, Arc<AtomicUsize>, Arc<AtomicBool>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let store = Arc::new(Mutex::new(Store::default()));
         let shared = store.clone();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_shared = peak.clone();
+        let abort_while_active = Arc::new(AtomicBool::new(false));
+        let abort_shared = abort_while_active.clone();
+        let hook = Arc::new(hook);
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let store = shared.clone();
-                std::thread::spawn(move || serve(conn.unwrap(), &store));
+                let active = active.clone();
+                let peak = peak_shared.clone();
+                let hook = hook.clone();
+                let abort = abort_shared.clone();
+                std::thread::spawn(move || serve(conn.unwrap(), &store, &*hook, &active, &peak, &abort));
             }
         });
-        Stub { url, store }
+        (Stub { url, store }, peak, abort_while_active)
     }
 
     /// The next request whose `method key` starts with `what` goes wrong.

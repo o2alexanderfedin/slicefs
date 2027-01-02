@@ -390,3 +390,31 @@ fn fixed_commit_one_get() {
     assert_eq!(table, 0, "no GET of a pack table");
     r.close().unwrap();
 }
+
+/// Same timed upload on a real S3-compatible endpoint. Fixture, readback
+/// and cleanup are deliberately outside the measured interval.
+#[test]
+fn s3_multipart_real_ab() {
+    use std::io::Write;
+    let cfg = server();
+    let store = S3Store::connect(cfg).unwrap();
+    let mib = std::env::var("SLICEFS_S3_AB_MIB").ok()
+        .map(|v| v.parse::<usize>().unwrap()).unwrap_or(40);
+    assert!((17..=128).contains(&mib));
+    let data: Vec<u8> = (0..(mib << 20)).map(|i| {
+        ((i as u64 / 7) ^ ((i as u64) >> 17)).wrapping_mul(31) as u8
+    }).collect();
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(&data).unwrap();
+    let name = SnapName { key: c::test_key(501, b"backend-ab"), len: data.len() as u64 };
+    let start = Instant::now();
+    store.snap_write(name, &f).unwrap();
+    let elapsed = start.elapsed();
+    let mut buf = vec![0; 1 << 20];
+    for (i, expected) in data.chunks(1 << 20).enumerate() {
+        let n = store.snap_read(name, (i << 20) as u64, &mut buf).unwrap();
+        assert_eq!(&buf[..n], expected);
+    }
+    store.snap_remove(&[name]).unwrap();
+    println!("BACKEND_AB s3 server=real mib={mib} ns={}", elapsed.as_nanos());
+}

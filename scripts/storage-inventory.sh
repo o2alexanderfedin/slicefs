@@ -124,6 +124,8 @@ crates/storage-engine/src/pack_list[.]rs@*@*@host-local@the index entries of a p
 crates/storage-engine/src/reader[.]rs@open@SnapFile::open@not-storage@the open of the snapshot object of a reader (SnapFile): a backend read, no std::fs call
 crates/storage-engine/src/dedup[.]rs@open@SnapFile::open_with@not-storage@the open of a base snapshot object of a lean writer (SnapFile, D-9): a backend read, no std::fs call
 crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs@snap_write|upload_snap|send_parts@std::fs::File@host-local@the spool file of a snapshot object that a backend stores, host scratch
+crates/storage-s3/src/shared[.]rs@send_part@from: &std::fs::File@host-local@the same host scratch snapshot spool passed to a multipart worker
+crates/storage-s3/src/shared[.]rs@send_parts@self[.]multipart_parallel[.]try_lock[(][)]@not-storage@the in-memory mutex limiting extra multipart concurrency on one S3 handle
 crates/storage-engine/src/store_index[.]rs@write@*@host-local@the spool file of a store index filter object, host scratch, sent to the backend (#709)
 crates/storage-engine/src/store_index[.]rs@compact_deltas@SnapFile::open_with@not-storage@the delta-only index maintenance opens a snapshot through the storage backend (#729)
 crates/storage-engine/src/conformance/counting[.]rs@*@*@host-local@a counting backend wrapper of the conformance feature (tests only); it passes the spool file of a snapshot object to the backend it wraps
@@ -275,6 +277,26 @@ pub(crate) fn other(p: &Path) -> bool {
     std::fs::metadata(p).is_ok()
 }'
   run_case "a new fn in a file with rules is unclassified" 1 1 "host-local unclassified"
+
+  fresh
+  fixture crates/storage-s3/src/shared.rs 'fn send_part(from: &std::fs::File) {
+    let _ = from;
+}
+fn send_parts(&self) {
+    let permit = self.multipart_parallel.try_lock().ok();
+}'
+  run_case "multipart worker spool and admission mutex are classified" 0 0 "host-local not-storage"
+
+  fresh
+  fixture crates/storage-s3/src/shared.rs 'fn send_part(from: &std::fs::File) {
+    let _ = from;
+    std::fs::read("unexpected-store-path").unwrap();
+}
+fn send_parts(&self) {
+    let permit = self.multipart_parallel.try_lock().ok();
+    self.other.try_lock().unwrap();
+}'
+  run_case "multipart rules do not classify other filesystem calls or locks" 1 1 "host-local not-storage unclassified"
 
   if [ "$fails" -gt 0 ]; then
     echo "INVENTORY self-test FAILED: $fails case(s)"

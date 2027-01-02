@@ -202,6 +202,7 @@ DEFERRED_END
 # in the fn is test-spike only when the fn also has an #[cfg(feature = "extended-tests")] attribute.
 read -r -d '' SPIKES <<'SPIKES_END'
 crates/slicefs-cli/tests/stress_harness.rs@s5_gate_fairness@spike S5 (Phase 18), run in the extended-test lane: it measures the real hold and wait times of the commit gate
+crates/storage-s3/tests/stub.rs@s3_multipart_backend_ab@explicit multipart A/B spike: real synthetic per-part latency, also run by the extended-test lane
 SPIKES_END
 
 # The polls with no time limit: a loop that waits for a state and has no
