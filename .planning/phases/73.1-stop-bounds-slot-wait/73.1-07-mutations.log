@@ -1,0 +1,63 @@
+# 73.1-07 mutations on code head 104812cc
+# date 2027-01-02T07:36Z, host load averages at start: 214.01 167.31 236.28
+# each mutant is applied to a committed file, the named tests run, the file restored with git checkout
+# engine tests: cargo +1.101.0 test -p storage-engine --test upload_slots; slicefs tests: cargo +1.101.0 test -p slicefs --lib (timeout 590 each)
+# RESULT red: a named test FAILED in the runs of the mutant; a build error is not a kill
+
+## BASE (no mutation; every named test, one run each)
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop stop731_a_flush_after_the_stop_hands_back_at_the_bound stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall
+test stop731_the_stop_rule_wins_over_the_hand_back_after_the_stop ... ok
+test stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall ... ok
+test stop731_a_flush_in_a_hand_back_scope_does_not_hand_back_before_the_stop ... ok
+test stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop ... ok
+test stop731_a_flush_out_of_the_stop_rule_keeps_waiting_at_the_stop ... ok
+test stop731_a_flush_after_the_stop_hands_back_at_the_bound ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 0.02s
+rc=0 secs=87
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy
+test patient_wait_tests::stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall ... ok
+test patient_wait_tests::stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit ... ok
+test patient_wait_tests::stop731_a_commit_stopped_in_its_finish_gives_the_stop_error_and_keeps_the_edits ... ok
+test patient_wait_tests::stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_not_busy ... ok
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... ok
+test patient_wait_tests::stop731_a_flush_and_an_fsync_in_a_slot_wait_end_at_the_stop_with_eio ... ok
+test patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot ... ok
+test patient_wait_tests::stop731_the_final_commit_with_no_progress_gives_up_at_the_unmount_limit_and_keeps_the_write_log ... ok
+test patient_wait_tests::stop731_a_shutdown_with_no_stop_keeps_the_stall_limit ... ok
+test patient_wait_tests::stop731_the_fence_cut_of_an_fsync_in_a_slot_wait_ends_at_the_stop_and_keeps_the_edits ... ok
+test patient_wait_tests::stop731_a_flusher_step_in_a_slot_wait_ends_at_the_stop_and_the_final_commit_stores_it ... ok
+test patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error ... ok
+test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... ok
+test patient_wait_tests::stop731_a_root_commit_in_a_slot_wait_ends_at_the_stop ... ok
+test patient_wait_tests::stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit ... ok
+test patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio ... ok
+test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... ok
+test patient_wait_tests::stop731_a_timer_commit_in_a_slot_wait_ends_at_the_stop ... ok
+test patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell ... ok
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 1003 filtered out; finished in 2.34s
+rc=0 secs=183
+$ cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_the_unmount_limit_reaches_the_file_system_of_the_first_mount_and_of_a_joined_mount mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... ok
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 1.25s
+rc=0 secs=2
+$ cargo +1.101.0 test -p slicefs --lib -- commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop
+test commit_timer::tests::stop_or_maps_only_a_non_busy_error_in_the_stop_rule_after_a_stop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.77s
+rc=0 secs=1
+# BASE: 28 passed, 0 failed
+
+## M72 crates/storage-engine/src/writer.rs: flush_turn: remove the StopEnds check
+# the mutant (git diff -U0):
+#   -        if crate::StopEnds::current() && self.store.stop.is_set() {
+#   -            return Err(Error::Stopped);
+#   -        }
+$ cargo +1.101.0 test -p storage-engine --test upload_slots -- stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop
+test stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop ... FAILED
+thread 'stop731_a_flush_in_a_scope_of_the_stop_rule_ends_at_the_stop' (176549160) panicked at crates/storage-engine/tests/upload_slots.rs:2578:9:
+the flush in the scope of the stop rule did not end at the stop
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 20.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+rc=101 secs=23
+RESULT M72: red
+# restored with git checkout -- crates/storage-engine/src/writer.rs; git diff --quiet HEAD -- crates: clean
