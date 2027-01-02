@@ -4,17 +4,17 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: "73.1"
 current_phase_name: A stop bounds every slot wait
-status: executing (1 of 8 plans done)
-stopped_at: Completed 73.1-01-PLAN.md
-last_updated: "2027-01-02T02:53:09.477Z"
+status: executing (2 of 8 plans done)
+stopped_at: Completed 73.1-02-PLAN.md
+last_updated: "2027-01-02T03:35:37.319Z"
 last_activity: 2027-01-01
-last_activity_desc: "73.1-01 complete: engine flush_turn reads the stop rule (D-03) and, after a stop, the hand-back (D-01); engine docs"
-state_head: 218b7ce7e6c4cc932ed8330b294e6c34b2ad8470
+last_activity_desc: "73.1-02 complete: after a stop the final commit ends at mount.unmount_limit (HandBack on the final thread, final_limit in the retry and the destroy lines); Route A wiring; D-04 controls"
+state_head: c1dfcbf3d1ccf6b3201f04b1a25a7e12946d2a92
 progress:
   total_phases: 8
   completed_phases: 7
   total_plans: 63
-  completed_plans: 56
+  completed_plans: 57
   percent: 88
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop; next 73.1-02.
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound); next 73.1-03.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
@@ -175,6 +175,7 @@ Last activity: 2027-01-01 — 73-06 complete (one af:plain comment on #170; reco
 | Phase 73 P05 | 20min | 3 tasks | 7 files |
 | Phase 73 P06 | 20min | 2 tasks | 6 files |
 | Phase 73.1 P01 | 45min | 3 tasks | 7 files |
+| Phase 73.1 P02 | 28 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -392,6 +393,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 73]: 73-06: one comment on #170 after COMMENT=allowed, #170 left open for the owner; REQUIREMENTS DOC-01..03 complete, COND-01 not needed; owner options slot_yields stats key and WINDOW process global not done
 - [Phase 73]: 73-05: FAST=PASS and SLOW=PASS on H (no EIO, flusher_errors=0, every busy counter 0); the first two probes failed by a method fault (control on the same file), fixed; COND-01 not needed (max_dirty 66 of ceiling 152); COMMENT=allowed for 73-06
 - [Phase 73.1]: 73.1-01: flush_turn reads StopEnds+stop (Stopped) after the lost lease, and the thread hand-back only after a stop (Busy(y), slot_wait+1, slot_yields+1, no give-up); stall keeps priority
+- [Phase 73.1]: 73.1-02: Route A - only run_mount and its joins set mount.unmount_limit on the file system; programs that call mount::start directly get no bound (owner note)
+- [Phase 73.1]: 73.1-02: the final commit bound is stop_bound = unmount limit only when the stop flag is set and the limit is below the stall limit; final_limit feeds the retry and the destroy lines (D-04, D-05)
 
 ### Pending Todos
 
@@ -487,8 +490,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2027-01-02T02:53:07.679Z
-Stopped at: Completed 73.1-01-PLAN.md
+Last session: 2027-01-02T03:35:35.279Z
+Stopped at: Completed 73.1-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
