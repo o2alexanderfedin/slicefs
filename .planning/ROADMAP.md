@@ -524,10 +524,10 @@ Plans:
   4. No new config key, env variable, flag or public Rust name.
   5. Tests at every level in virtual time (unit, integration, regression, end to end: a mount stopped with all upload slots full ends its unmount within about `mount.unmount_limit`, keeps the write log and exits 75; with progress, the data is stored), each behavior change red first, and a mutation check.
   6. `docs/user/config.md`, `docs/user/limits.md`, the design docs that describe D-04, and `docs/releases/whats-new.md` give the new rule (through af:plain).
-**Plans**: 2/8 plans executed (one per wave; the waves are a chain: one worktree, and the slicefs tests build the engine)
+**Plans**: 3/8 plans executed (one per wave; the waves are a chain: one worktree, and the slicefs tests build the engine)
 - [x] 73.1-01-PLAN.md — engine: `flush_turn` reads the stop rule (D-03) and, after a stop, the hand-back (D-01); engine docs
 - [x] 73.1-02-PLAN.md — tracer of D-01: the final commit after a stop ends at `mount.unmount_limit` with no progress; Route A wiring; D-04 controls; D-05 lines; progress case
-- [ ] 73.1-03-PLAN.md — request jobs and parked attempts end their slot wait at the stop (D-06); triage sweep; Pitfall 1 guard
+- [x] 73.1-03-PLAN.md — request jobs and parked attempts end their slot wait at the stop (D-06); triage sweep; Pitfall 1 guard
 - [ ] 73.1-04-PLAN.md — flusher (`FlushStep::Stopped`), timer commit and `root commit` end their slot wait at the stop; the stop error; `wr01`
 - [ ] 73.1-05-PLAN.md — e2e matrix (flush-on-fsync, periodic, no-wal), store close bound, two mounts (D-08)
 - [ ] 73.1-06-PLAN.md — docs through af:plain, whats-new, `73.1-WAITS-DELTA.md`, comment sweep

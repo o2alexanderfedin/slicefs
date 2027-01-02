@@ -4,17 +4,17 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: "73.1"
 current_phase_name: A stop bounds every slot wait
-status: executing (2 of 8 plans done)
-stopped_at: Completed 73.1-02-PLAN.md
-last_updated: "2027-01-02T03:35:37.319Z"
+status: executing (3 of 8 plans done)
+stopped_at: Completed 73.1-03-PLAN.md
+last_updated: "2027-01-02T04:27:49.309Z"
 last_activity: 2027-01-01
-last_activity_desc: "73.1-02 complete: after a stop the final commit ends at mount.unmount_limit (HandBack on the final thread, final_limit in the retry and the destroy lines); Route A wiring; D-04 controls"
-state_head: 9be62a718fba8aa7fdea1b0bb433097cad7109c3
+last_activity_desc: "73.1-03 complete: request jobs and parked attempts run in StopEnds (request_scope, run_attempt); a write, flush, fsync or release in a slot wait ends at the stop with EIO; triage sweep changed no test; Pitfall 1 guard"
+state_head: bf5e6e875768a615cd163fa80a0c0b208acb0397
 progress:
   total_phases: 8
   completed_phases: 7
   total_plans: 63
-  completed_plans: 57
+  completed_plans: 58
   percent: 88
 ---
 
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5, 9be62a71): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound); next 73.1-03.
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5, 9be62a71): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound). 73.1-03 done (cc8c04f8, caeec4d7, bf5e6e87): request jobs and parked attempts end their slot wait at the stop with EIO (D-06; StopEnds in request_scope and run_attempt, RequestScope unchanged); the triage sweep changed no test; next 73.1-04.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
@@ -395,6 +395,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 73.1]: 73.1-01: flush_turn reads StopEnds+stop (Stopped) after the lost lease, and the thread hand-back only after a stop (Busy(y), slot_wait+1, slot_yields+1, no give-up); stall keeps priority
 - [Phase 73.1]: 73.1-02: Route A - only run_mount and its joins set mount.unmount_limit on the file system; programs that call mount::start directly get no bound (owner note)
 - [Phase 73.1]: 73.1-02: the final commit bound is stop_bound = unmount limit only when the stop flag is set and the limit is below the stall limit; final_limit feeds the retry and the destroy lines (D-04, D-05)
+- [Phase 73.1]: 73.1-03: D-06 entered only in request_scope and run_attempt (StopEnds next to the deadline scope); the public RequestScope is unchanged, so direct RequestScope::enter callers outside slicefs keep the old behavior
 
 ### Pending Todos
 
