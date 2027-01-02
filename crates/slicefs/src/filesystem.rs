@@ -7493,9 +7493,13 @@ impl SliceFsFilesystem {
                 return Ok(FinalStep::Ended(FinalEnd::LogKept));
             }
             Err(why) if not_stored.is_empty() => {
-                format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
+                format!("the final commit at the unmount failed ({}); the changes since the last commit are lost: {why}", final_commit_error(e, self.final_limit()))
             }
-            Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost_text(&not_stored)),
+            Err(why) => format!(
+                "{}: {why}; the final commit failed too ({}), so all changes since the last commit are lost",
+                lost_text(&not_stored),
+                final_commit_error(e, self.final_limit())
+            ),
         };
         eprintln!("[{}][FUSE] destroy: {failure}", ts());
         self.set_final_failure(failure);
@@ -7592,6 +7596,20 @@ fn busy_reason(limit: Duration) -> String {
     format!("the store is busy: it made no progress for {} (no pack upload ended)", limit_words(limit))
 }
 
+/// The words of the error `e` of a final commit that was not made, in the
+/// record of a lost end (no write log). A busy error gives the time with no
+/// pack upload: its stall limit, else `limit` (the limit of the final retry,
+/// `final_limit()`, at which the final thread hands back). It does not give
+/// the words of a busy error ("the store is busy; try the call again"): the
+/// unmount does not try again, and the end is not busy (exit 1). Any other
+/// error gives its own text.
+fn final_commit_error(e: &MetaError, limit: Duration) -> String {
+    match e {
+        MetaError::Busy { stall, .. } => format!("no pack upload ended for {}", limit_words(stall.unwrap_or(limit))),
+        e => e.to_string(),
+    }
+}
+
 /// A limit as whole seconds ("60 s"), else as milliseconds ("150 ms").
 pub(crate) fn limit_words(limit: Duration) -> String {
     if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) }
@@ -7626,6 +7644,25 @@ mod tests {
     use std::time::Instant;
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
     use tempfile::TempDir;
+
+    /// Plan 73.1-09: a busy error of a final commit that was not made is not
+    /// a busy end (the unmount does not try again, and it exits 1). Its words
+    /// say that no pack upload ended for the limit (the limit of the wait,
+    /// else the limit of the final retry), not "the store is busy; try the
+    /// call again". Any other error keeps its text.
+    #[test]
+    fn stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload() {
+        let bound = Duration::from_secs(1);
+        let hand_back = final_commit_error(&MetaError::busy_unknown(), bound);
+        assert_eq!(hand_back, "no pack upload ended for 1 s", "the hand-back at the bound");
+        let stall = final_commit_error(&MetaError::busy(Some(Duration::from_millis(150)), None), bound);
+        assert_eq!(stall, "no pack upload ended for 150 ms", "the stall of the wait");
+        for words in [&hand_back, &stall] {
+            assert!(!words.contains("busy") && !words.contains("try the call again"), "{words}");
+        }
+        let other = MetaError::Corrupted("commit: object sync failed".into());
+        assert_eq!(final_commit_error(&other, bound), other.to_string(), "another error keeps its text");
+    }
 
     #[test]
     fn manifest_cache_only_reuses_successful_singletons_by_digest() {

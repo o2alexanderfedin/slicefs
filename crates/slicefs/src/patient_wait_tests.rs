@@ -9051,6 +9051,13 @@ fn stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound(
     assert!(!busy_record && !busy, "no-wal: the end is not busy (exit 1): record busy {busy_record}, stop busy {busy}");
     let text = failure.expect("the failure text");
     assert!(text.contains(&format!("inode {open_ino}")) && text.contains("no-wal"), "no-wal: the text must name the file that was not stored and the mode: {text}");
+    // Plan 73.1-09: the end is not busy, so the text does not say "busy; try
+    // the call again". It says why the final commit was not made.
+    assert!(
+        text.contains("the final commit failed too (no pack upload ended for 1 s), so all changes since the last commit are lost"),
+        "no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: {text}"
+    );
+    assert!(!text.contains("try the call again"), "no-wal: the end is not busy: {text}");
 }
 
 // ── Phase 73.1 rule 2: a store close at the unmount ends at the bound (W7) ──

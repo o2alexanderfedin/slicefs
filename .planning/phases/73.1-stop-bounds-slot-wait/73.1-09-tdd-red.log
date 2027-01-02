@@ -1,0 +1,22 @@
+# 73.1-09 red runs. Each block: the new or sharper tests run on the old behavior, then the change, then the green run.
+# Base HEAD 3f018fcf6f1e57c2957ec81b551e7b38543d5236.
+
+# Fix 1: the no-wal final commit that was not made says "the store is busy; try the call again" (exit 1, not busy)
+# step A (no behavior change): the two lost-end texts of final_try build the commit error with a new private helper
+#   final_commit_error(e, final_limit()) that still returns e.to_string(); the unit test and the e2e assertion are added
+# run: cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload ... FAILED
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... FAILED
+thread 'filesystem::tests::stop731_a_busy_final_commit_that_was_not_made_names_the_limit_with_no_upload' panicked at crates/slicefs/src/filesystem.rs:7651:9:
+assertion `left == right` failed: the hand-back at the bound
+  left: "the store is busy; try the call again"
+ right: "no pack upload ended for 1 s"
+stop731 no-wal on a full store: committed=false took=3s gave_up=1 busy_record=false busy=false failure=Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (the store is busy; try the call again), so all changes since the last commit are lost"); end=Err(...same text...)
+thread 'patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound' panicked at crates/slicefs/src/patient_wait_tests.rs:9056:5:
+no-wal: the text must say that no pack upload ended for the bound and that the changes are lost: the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit failed too (the store is busy; try the call again), so all changes since the last commit are lost
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.17s
+error: test failed, to rerun pass `-p slicefs --lib`
+# semantic assessment: both target tests ran and failed on the planned text assertion (the old busy words), not on a build, setup or timing fault. Valid red.
+# change: final_commit_error gives "no pack upload ended for <stall, else final_limit()>" for MetaError::Busy, else e.to_string()
+# green: cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit patient_wait_tests::stop731_no_wal_ filesystem::tests
+test result: ok. 146 passed; 0 failed; 0 ignored; 0 measured; 878 filtered out
