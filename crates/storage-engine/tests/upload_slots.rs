@@ -1231,9 +1231,11 @@ fn eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall() {
     assert_eq!(r.a.slot_yields(), 0, "the tie went to the hand-back");
 }
 
-/// D-04: the slot wait does not read the stop flag. A stop of the store
-/// (the own part, as at the end of a mount) does not end it; an upload end
-/// does, with no move of the clock, and the put gives Ok (not `Stopped`).
+/// D-04 of Phase 70, kept by D-02 of Phase 73.1: with no scope of the stop
+/// rule (the engine default), the slot wait does not read the stop flag. A
+/// stop of the store (the own part, as at the end of a mount) does not end
+/// it; an upload end does, with no move of the clock, and the put gives Ok
+/// (not `Stopped`).
 #[test]
 fn eng01_the_slot_wait_does_not_end_at_the_stop_flag() {
     let _dog = watchdog("eng01_the_slot_wait_does_not_end_at_the_stop_flag", DOG);

@@ -50,19 +50,20 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The error of a put whose wait for a free upload slot of a pack ended
-/// after `limit` (`storage_engine::Error::Busy`). The wait of the engine
+/// The error of a put or a flush whose wait for a free upload slot of a
+/// pack ended after `limit` (`storage_engine::Error::Busy`). The wait of the engine
 /// ends in one of two ways, and the text tells which:
 ///
 /// - No pack upload of the store ended for the stall limit
 ///   (`Tuning::slot_stall`): "no pack upload of the store ended for 60 s
 ///   (the upload slots stay full)". The put may have waited longer: each
 ///   upload end starts the stall limit again.
-/// - The caller has a park, and its hand-back (`storage_engine::HandBack`)
-///   ended the wait: "the chunk store waited 10 s for a free upload slot of
-///   a pack". The caller then parks the request. The error is mapped on the
-///   thread of the put, so the hand-back scope of that thread tells this
-///   exit. When the two limits are equal, the text is the one of the
+/// - The caller tries again by itself (a park, or the final commit retry of
+///   an unmount), and its hand-back (`storage_engine::HandBack`) ended the
+///   wait: "the chunk store waited 10 s for a free upload slot of a pack".
+///   The caller then parks the request or tries again. The error is mapped
+///   on the thread of the call, so the hand-back scope of that thread tells
+///   this exit. When the two limits are equal, the text is the one of the
 ///   hand-back: both start at the first wait turn, so the put waited that
 ///   long with no upload end.
 ///

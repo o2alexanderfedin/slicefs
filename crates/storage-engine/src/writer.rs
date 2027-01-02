@@ -2473,7 +2473,10 @@ impl Writer {
     /// it uploads again such a pack that failed, or waits until an upload
     /// ends. It gives `Busy` after [`Tuning::slot_stall`] with no store
     /// progress, and `LeaseLost` at a lost lease; it does not read the close
-    /// flag. The caller tests the slots again after `Ok`.
+    /// flag. After a stop of the store it gives `Stopped` in a scope of
+    /// [`crate::StopEnds`], and else `Busy(hand-back)` at the end of the
+    /// hand-back of the thread ([`crate::HandBack`]). The caller tests the
+    /// slots again after `Ok`.
     fn flush_wait_slot<'s>(&'s self, w: &mut FlushWait<'s>, fl: MutexGuard<'_, Flight>) -> Result<()> {
         self.flush_turn(w, fl, Some(&|s: &Sealed| !s.large))
     }
@@ -2494,8 +2497,9 @@ impl Writer {
     ///    for [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An
     ///    upload of any writer of the store is progress, from the return of
     ///    its write (the gap of #851, plan 71-18). Outside a scope of
-    ///    [`crate::StopEnds`] the stop flag is not read (D-04): this wait waits for uploads that end by themselves, as
-    ///    `flush` does. The stall exit records the give-up
+    ///    [`crate::StopEnds`] the stop flag is not read (D-04 of Phase 70,
+    ///    kept by D-02 of Phase 73.1): this wait waits for uploads that end
+    ///    by themselves, as `flush` does. The stall exit records the give-up
     ///    ([`Store::note_give_up`]). A wait whose first turn finds the count
     ///    of a give-up ([`Store::in_give_up_at`], plan 71-18) is stalled at
     ///    once: it gives `Busy(slot_stall)` here, after steps 1 to 3.
@@ -2579,22 +2583,30 @@ impl Writer {
     ///    (`None`: no pack is taken, see the failed upload thread in
     ///    `flush`).
     /// 2. The lease is lost (`Core::lost`): the flush gives `LeaseLost`.
-    /// 3. The stall: the activity count ([`Store::activity`]) did not
+    /// 3. In a scope of [`crate::StopEnds`], a set stop flag of the store
+    ///    ([`Store::stop`]) gives `Stopped` (D-03 of Phase 73.1), as in
+    ///    [`Writer::slot_turn`]: no `slot_wait` count and no give-up mark.
+    /// 4. The stall: the activity count ([`Store::activity`]) did not
     ///    change for [`Tuning::slot_stall`] from the first turn of the call.
-    ///    The flush
-    ///    gives `Busy(slot_stall)` and adds 1 to `busy.slot_wait`. An upload
-    ///    end of any writer of the store is progress. As in
+    ///    The flush gives `Busy(slot_stall)` and adds 1 to `busy.slot_wait`.
+    ///    An upload end of any writer of the store is progress. As in
     ///    [`Writer::slot_turn`], the exit records the give-up, and a first
     ///    turn that finds the count of a give-up is stalled at once (plan
     ///    71-18).
+    /// 5. Only when the stop flag of the store is set: the hand-back of the
+    ///    thread (see [`crate::HandBack`]), counted from the first turn of
+    ///    the call, has passed (D-01 of Phase 73.1, the final commit of an
+    ///    unmount). The flush gives `Busy(hand-back)` and adds 1 to
+    ///    `busy.slot_wait` and to `slot_yields`; it records no give-up. The
+    ///    stall comes first, so a tie goes to the stall. Before a stop the
+    ///    hand-back is not read, so the park path does not change.
     ///
-    /// Else the turn waits one slice of the time to the stall, at most the
-    /// wake cap of the writer ([`Writer::slot_wake`]). The close flag of the
-    /// front is not read: the close of a front sets it before its own flush.
-    /// The hand-back of the thread is not read either: only a put of a caller
-    /// with a park hands back. As in [`Writer::slot_turn`], each turn reads
-    /// the progress count and the clock as one snapshot (#853), and the turn
-    /// holds `fl` from its checks to the wait, so no wake is lost.
+    /// Else the turn waits one slice of the time to the earlier end, at most
+    /// the wake cap of the writer ([`Writer::slot_wake`]). The close flag of
+    /// the front is not read: the close of a front sets it before its own
+    /// flush. As in [`Writer::slot_turn`], each turn reads the progress count
+    /// and the clock as one snapshot (#853), and the turn holds `fl` from its
+    /// checks to the wait, so no wake is lost.
     fn flush_turn<'s>(&'s self, w: &mut FlushWait<'s>, mut fl: MutexGuard<'_, Flight>, want: Option<&dyn Fn(&Sealed) -> bool>) -> Result<()> {
         let (progress, now) = self.progress_at();
         let limit = self.store.t.slot_stall;
@@ -2808,8 +2820,11 @@ impl Writer {
     /// `busy.slot_wait`. A busy flush drops nothing: the open pack stays in
     /// RAM and the sealed packs stay for the next flush. The close flag of
     /// the front ([`Writer::set_closing`]) is not read: the close of a front
-    /// sets it before its own flush. The hand-back of the thread is not read
-    /// either.
+    /// sets it before its own flush. After a stop of the store
+    /// ([`Store::stop`]), a wait gives `Stopped` on a thread in a scope of
+    /// [`crate::StopEnds`], and else `Busy(hand-back)` at the end of the
+    /// hand-back of the thread ([`crate::HandBack`]). Before a stop the
+    /// hand-back is not read.
     pub fn flush(&self) -> Result<()> {
         // The stall and the wait scope of the whole call (see `flush_turn`).
         let mut w = FlushWait { stall: None, scope: None, yield_from: None };
