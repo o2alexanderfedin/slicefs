@@ -1,0 +1,13 @@
+# 73.1-03 red runs. Each block: the new tests run on the code before the change (the tests are in the tree, the change is not).
+
+# Task 1 (tracer, rule 3 / D-06): a write of a request job in a slot wait ends at the stop with EIO
+# HEAD 32119096957f2c5555e5f93e04d2ab1c9f7dece5 (+ the new test and the test helpers write_parked / write_parked_on, uncommitted; no StopEnds in request_scope or run_attempt)
+# run: cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_write_in_a_slot_wait
+test patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio ... FAILED
+panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the write ends at the stop with no move of the clock
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1002 filtered out; finished in 10.08s
+(the write was seen in its slot wait on the clock ("the stop731 writer until"); after stop_process, with no move of the clock, it kept waiting for its hand-back SLOT_YIELD; the rt::until bound of 10 s real time ended the test)
+# Green (request_scope returns (RequestScope, StopEnds); run_attempt enters StopEnds):
+stop731 write at the stop: first Some((Error(5), 0ns)); second Some((Error(5), 0ns)); at the stop (parked, busy retries, slot waits) (0, 0, 0); after (0, 0, 0); clock 0ns after the stop
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1002 filtered out

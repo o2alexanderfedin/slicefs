@@ -570,10 +570,17 @@ fn retry_thread(s: &Shared, started: std::sync::mpsc::Sender<()>) {
     pool::with_current_progress(&s.progress, || retry_loop(s, started));
 }
 
-/// Run one attempt, in the scope of the deadline of its request.
+/// Run one attempt, in the scope of the deadline of its request and in the
+/// stop rule (`storage_engine::StopEnds`, Phase 73.1 D-06): a wait of the
+/// attempt for an upload slot ends at its next turn when the stop flag of
+/// the store is set, with a non-busy error, so the attempt ends (EIO for a
+/// request; a release keeps its dirty cell for the final commit). Both
+/// scopes end with the attempt, so none stays on the retry thread.
 fn run_attempt(p: &mut dyn Parked, deadline: Option<Deadline>) -> Step {
     #[cfg(not(loom))]
     let _scope = crate::request::RequestScope::enter_until(deadline);
+    #[cfg(not(loom))]
+    let _stop_ends = storage_engine::StopEnds::enter();
     #[cfg(loom)]
     let _ = deadline;
     let step = p.attempt();

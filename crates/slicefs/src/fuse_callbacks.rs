@@ -125,9 +125,21 @@ impl MountedFs {
 /// (`Deadline::seeing`), so progress before the first wait of the job moves
 /// it too (review CR-01). Both entry points of a job (`MountedFs::run` and
 /// `write_job`) enter it here.
-pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
+///
+/// The job also runs in the stop rule (`storage_engine::StopEnds`, Phase
+/// 73.1 D-06): a wait of the job for an upload slot ends at its next turn
+/// when the stop flag of the store is set, and the request fails with EIO
+/// (a non-busy error: no park). The data of that request is not
+/// acknowledged; the dirty data of earlier requests stays for the final
+/// commit. Both scopes are RAII and end with the job: bind the pair to a
+/// named variable for the whole job. The final commit never runs in a job
+/// scope (with no pool the reader thread runs the jobs and later `destroy`;
+/// a `StopEnds` left on it would end the final commit with a non-busy
+/// error, Pitfall 1 of Phase 73.1).
+pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> (RequestScope, storage_engine::StopEnds) {
     let count = fs.content().progress();
-    RequestScope::enter_until(crate::request::Deadline::after(fs.clock(), fs.stall_limit()).map(|d| d.seeing(count)))
+    let deadline = RequestScope::enter_until(crate::request::Deadline::after(fs.clock(), fs.stall_limit()).map(|d| d.seeing(count)));
+    (deadline, storage_engine::StopEnds::enter())
 }
 
 /// Run one handler inside one shared hold of the commit gate, and return

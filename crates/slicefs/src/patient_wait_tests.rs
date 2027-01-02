@@ -7891,3 +7891,111 @@ fn stop731_a_second_final_try_does_not_store_the_stored_steps_again() {
     assert_eq!(run.rebases, reference.rebases, "a new try stored a step again (or left one out): {} rebases, {before} before the busy try ended, the reference has {}", run.rebases, reference.rebases);
     assert!(run.content.as_ref().is_ok_and(|c| *c == run.model), "a new mount reads the file equal to the model: {:?}", run.content.as_ref().map(Vec::len));
 }
+
+// ── Phase 73.1 D-06 (rule 3): a request or a parked attempt ends its slot wait at the stop ──
+
+/// A write request of `data` at `offset` of `fh` (inode `ino`) through the
+/// park `park`, in the shape of the FUSE write (`fuse_callbacks::write_job`:
+/// the request scope, then `retry_or_park` with the budget admission and one
+/// gate hold for each attempt). It returns when the first attempt ended:
+/// with the reply, or with the request parked. The reply comes on `Timed`
+/// with the clock time at the reply.
+fn write_parked(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64, offset: u64, data: Vec<u8>) -> Timed<WriteResult> {
+    let (tx, rx) = channel();
+    let _scope = crate::fuse_callbacks::request_scope(fs);
+    let clock = fs.clock();
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        crate::handlers::handle_write_admitted(fs, fh, offset, data, 0, admit)
+    };
+    let (retry_fs, retry_data) = (Arc::clone(fs), data.clone());
+    retry_or_park(
+        fs,
+        park,
+        "write",
+        ino,
+        data.len(),
+        || attempt(fs, &data),
+        move || Box::new(move || attempt(&retry_fs, &retry_data)),
+        move |r| {
+            tx.send((r, clock.now())).ok();
+        },
+    );
+    rx
+}
+
+/// [`write_parked`] on a new thread named `name` that the clock tracks (so
+/// `describe` shows its clock wait as "`name` until"). The thread ends when
+/// the first attempt ended; it gives the reply channel.
+fn write_parked_on(name: &str, fs: &Arc<SliceFsFilesystem>, park: &Arc<RetryPark>, ino: u64, fh: u64, offset: u64, data: Vec<u8>) -> JoinHandle<Timed<WriteResult>> {
+    let (fs, park, clock, track) = (Arc::clone(fs), Arc::clone(park), fs.clock(), name.to_string());
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _track = clock.track(&track);
+            write_parked(&fs, &park, ino, fh, offset, data)
+        })
+        .unwrap()
+}
+
+/// Rule 3 / D-06 of Phase 73.1 (the tracer of Plan 73.1-03): a write of a
+/// request job that waits for an upload slot when the stop flag is set ends
+/// at its next wait turn with EIO, with no move of the clock. On a busy store
+/// (helpers hold both upload slots, the open pack is at its object count) the
+/// second chunk of a file needs a slot; the write request (the request scope
+/// and the park of the mount, with the hand-back `SLOT_YIELD`) waits for one
+/// on the clock. The first stop signal of the process comes. The write
+/// replies EIO at once: it is not parked, it counts no `store_busy` retry and
+/// no `slot_wait`, and its data is not acknowledged. A second write on the
+/// full store after the stop replies EIO with no wait on the clock. Before
+/// D-06 the write waited until the hand-back and then parked.
+#[test]
+fn stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio() {
+    const WRITER: &str = "the stop731 writer";
+    const SECOND: &str = "the stop731 second writer";
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino, fh) = fs.test_create(1, "stopped-write", 0o644, 0, 0, 0).unwrap();
+    let (ino2, fh2) = fs.test_create(1, "after-the-stop", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(fs.test_write(fh, 0, &seeded(7311, CHUNK)), Ok(CHUNK as u32));
+    assert_eq!(fs.test_write(fh2, 0, &seeded(7312, CHUNK)), Ok(CHUNK as u32));
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 731));
+    let writer = write_parked_on(WRITER, &fs, &park, ino, fh, CHUNK as u64, seeded(7313, CHUNK));
+    let waits = || m.manual.describe().contains(&format!("{WRITER} until"));
+    rt::until_with("the write waits for a slot on the clock", || m.manual.describe(), || waits() || writer.is_finished());
+    assert!(waits(), "the write returned with no wait for a slot: the test did not run the case");
+    let (t0, before, retries) = (m.manual.now(), fs.busy_counters().snapshot(), fs.store_busy_retries());
+    // The first stop signal of the process, while the write waits. The clock
+    // does not move from here.
+    fs.stop_flag().stop_process();
+    rt::until("the write ends at the stop with no move of the clock", || writer.is_finished());
+    let first = writer.join().expect("the writer thread").try_recv().ok();
+    let at_stop = (park.len(), fs.store_busy_retries() - retries, fs.busy_counters().snapshot().slot_wait - before.slot_wait);
+    let second = write_parked_on(SECOND, &fs, &park, ino2, fh2, CHUNK as u64, seeded(7314, CHUNK));
+    rt::until("the write after the stop ends with no move of the clock", || second.is_finished());
+    let second = second.join().expect("the second writer thread").try_recv().ok();
+    let after = (park.len(), fs.store_busy_retries() - retries, fs.busy_counters().snapshot().slot_wait - before.slot_wait);
+    let now = m.manual.now();
+    eprintln!("stop731 write at the stop: first {:?}; second {:?}; at the stop (parked, busy retries, slot waits) {at_stop:?}; after {after:?}; clock {:?} after the stop", first.as_ref().map(|(r, at)| (r, *at - t0)), second.as_ref().map(|(r, at)| (r, *at - t0)), now - t0);
+    helpers.free();
+    let drained = park.close_and_drain(LIMIT);
+    let _ = fs.test_release(ino, fh);
+    let _ = fs.test_release(ino2, fh2);
+    drop(park);
+    drop(fs);
+    let _ = m.unmount(started);
+    let (r, at) = first.expect("the write did not reply at the stop: it was parked");
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the write in a slot wait at the stop must reply EIO (not acknowledged): {r:?}");
+    assert_eq!(at, t0, "the write ended after a move of the clock");
+    assert_eq!(at_stop, (0, 0, 0), "the write at the stop is not parked, counts no store_busy retry and no slot_wait (parked, busy retries, slot waits)");
+    let (r2, at2) = second.expect("the write after the stop did not reply: it was parked");
+    assert!(matches!(r2, WriteResult::Error(libc::EIO)), "a write that meets full slots after the stop must reply EIO: {r2:?}");
+    assert_eq!(at2, t0, "the write after the stop waited on the clock");
+    assert_eq!(after, (0, 0, 0), "the write after the stop is not parked, counts no store_busy retry and no slot_wait");
+    assert_eq!(drained, Ok(()), "the park drained");
+}
