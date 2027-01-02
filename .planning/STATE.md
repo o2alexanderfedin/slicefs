@@ -9,7 +9,7 @@ stopped_at: Completed 73.1-05-PLAN.md
 last_updated: "2027-01-02T07:01:16.233Z"
 last_activity: 2027-01-02
 last_activity_desc: "73.1-05 complete: the D-10 give-up matrix for flush-on-fsync, periodic (log kept, no defect) and no-wal; the store close bound; D-08 two mounts and two stores; item A commit path with progress; item B: the replay of a joined root runs in StopEnds (W17 option a); item C: the collector round has no slot wait, no change (owner item)"
-state_head: 9b6fdb087d43f43268ef838f98b6fc3fbbc09357
+state_head: 9946d87ba7c351e4e69e2199c3bb07604489848b
 progress:
   total_phases: 8
   completed_phases: 7
