@@ -62,3 +62,27 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1019 filtered ou
 (the commit's put waited by the stall rule with no hand-back; the script freed the store at FIRST_RETRY_BOUND (5 s) and the commit ended with no busy retry)
 # restored: git checkout -- crates/slicefs/src/filesystem.rs
 # Green (HEAD code): first busy retry at 2.18 s, 1 hand-back of the commit's put after the hook, the cell retired and the head not moved at that retry (the busy step was the commit), 1 busy try, committed at 3 s, no failure, lease given back, 262144 bytes equal, nothing replayed
+
+# Orchestrator item B (W17 of plan 73.1-04, option (a)): the replay of a joined root and its commit run in StopEnds
+# Red run 1 (before the change): HEAD 1533c638 + the replay test (uncommitted), no StopEnds in start_in
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_joined_replay --nocapture
+thread 'mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the join start ends at the first signal with no move of the clock: clock at 200ms; not settled: []; loops: [lease-renew (thread lease-renew) waits for 1s; lease-renew (thread lease-renew) waits for 1s; slicefs-flusher (thread slicefs-flusher) waits for 300ms; slicefs-join-1 (thread slicefs-join-1) runs its pass]; sleeps: []; slice waits: [lease-renew until 1s; lease-renew until 1s; slicefs-flusher until 300ms; slicefs-join-1 until 7.2s]
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 10.42s
+(the replay of the joined root waited for a slot by the stall rule: slice wait "slicefs-join-1 until 7.2s" (slot stall 7 s from 0.2 s); after stop_process, with no move of the clock, it kept waiting; the rt::until bound of 10 s real time ended the test)
+# Red run 2 (both cases, after the test became two cases): the revert method
+# revert: crates/slicefs/src/mount.rs: the scope in start_in replaced by let _stop_ends: Option<storage_engine::StopEnds> = None; (the file holds the uncommitted test, so it was saved and copied back, not checked out)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_joined_
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+thread 'mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the join start ends at the first signal with no move of the clock: clock at 260ms; not settled: []; loops: [lease-renew (thread lease-renew) waits for 1.06s; lease-renew (thread lease-renew) waits for 1s; slicefs-flusher (thread slicefs-flusher) waits for 300ms; slicefs-join-1 (thread slicefs-join-1) runs its pass]; sleeps: []; slice waits: [lease-renew until 1.06s; lease-renew until 1s; slicefs-flusher until 300ms; slicefs-join-1 until 7.26s]
+thread 'mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/patient_wait_tests.rs:84:13:
+no event: the join start ends at the first signal with no move of the clock: clock at 200ms; not settled: []; loops: [lease-renew (thread lease-renew) waits for 1s; lease-renew (thread lease-renew) waits for 1s; slicefs-flusher (thread slicefs-flusher) waits for 300ms; slicefs-join-1 (thread slicefs-join-1) runs its pass]; sleeps: []; slice waits: [lease-renew until 1s; lease-renew until 1s; slicefs-flusher until 300ms; slicefs-join-1 until 7.2s]
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1020 filtered out; finished in 10.73s
+# restored: the saved copy of mount.rs (1 hit of then(storage_engine::StopEnds::enter))
+# Green: 2 passed; each join start ends at +0ns after the first signal (slot wait left 7 s); not busy; log and lease kept; a later start sees the change
+#   replay text: "write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; <LEASE_STAYS>"
+#   commit text: "commit after replay failed: I/O error: the call was stopped; <LEASE_STAYS>"
+# mount:: store_host:: oplog:: 209 passed
