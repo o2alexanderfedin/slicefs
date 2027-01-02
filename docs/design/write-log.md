@@ -279,7 +279,7 @@ depends on the log (#846):
 
 | Log | What the unmount does | What stays |
 |---|---|---|
-| `per-op`, `flush-on-fsync`, `periodic`, and no append of the log failed | It makes no final commit. That commit would cover the records of the file, but the bytes of the file are in no commit. It writes out the log, syncs it, and stops at the first file that fails. | All changes since the last commit. The next mount replays the log. The other open files also wait for that replay: each more store of a file can wait one more stall limit and gives nothing. |
+| `per-op`, `flush-on-fsync`, `periodic`, and no append of the log failed | It makes no final commit. That commit would cover the records of the file, but the bytes of the file are in no commit. It writes out the log, syncs it, and stops at the first file that fails. | All changes since the last commit. The next mount replays the log. The other open files also wait for that replay: each more store of a file can wait one more stall limit (after a stop, one more `mount.unmount_limit` when that is less) and gives nothing. |
 | `no-wal` (the log keeps no request records), or an earlier append of the log failed (the log has a hole until the next commit) | It stores the other open files, then makes the final commit of all that is stored. A commit is the only way to keep the changes. | All changes, except the bytes of the files that were not stored. Those bytes are lost. A read of such a file can fail with an I/O error (errno 5). |
 
 In the first row, the mount exits with code 75 when the store was busy,

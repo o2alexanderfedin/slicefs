@@ -10,7 +10,8 @@
 //! advance of the clock (STALL-04).
 //!
 //! [`HandBack`] is the third part: the time after which a put that waits for
-//! a free upload slot gives the busy result to a caller that has a park. It
+//! a free upload slot gives the busy result to a caller that tries again by
+//! itself: a park, or the final commit retry of an unmount after a stop. It
 //! is a scope of the calling thread: it holds no lock and reads no clock.
 
 use std::cell::Cell;

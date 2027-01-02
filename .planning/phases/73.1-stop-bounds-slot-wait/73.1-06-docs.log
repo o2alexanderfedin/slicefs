@@ -135,3 +135,23 @@ Result: no code comment states the old rule as current; no code file changed.
 | docs/design/request-handling.md | changed blocks (stop rule in place of D-04, final commit bound, Constants rows) | yes | ok |
 | docs/design/chunk-store.md | changed blocks (hand-back of the final thread, stop exit) | yes | ok |
 | docs/releases/whats-new.md | new item and changed items (stop rule, embedders) | yes | ok |
+
+## Follow-up sweep (after the review)
+
+Sweep for a stop or unmount give-up tied to the stall limit: `grep -rnE "stall_limit|stall limit" docs README.md crates/slicefs-cli/src/cli.rs | grep -v docs/releases/v | grep -iE "unmount|final commit|last commit|signal|code 75"`, plus `grep -rn "\b75\b" docs/user/*.md`.
+Verdicts:
+- docs/user/README.md:306 (exit code 75 row: "no pack upload ... ended for the stall limit"): a mount can now exit 75 after the bound of the unmount. Changed: one sentence added.
+- docs/design/write-log.md:282 (the per-WAL table: "each more store of a file can wait one more stall limit"): after a stop this is the unmount bound when less. Changed.
+- docs/releases/whats-new.md:37 (the new exit code 75 item): same as README.md:306. Changed: one sentence added.
+- docs/releases/whats-new.md:35 (the new stop item of this plan): two "before" sentences were wrong. v2.9.2 had a fixed 10 s slot wait (`git show v2.9.2:docs/user/config.md`: "all upload slots stay busy for 10 s"), and the stall rule is itself new in this release. Removed: "In earlier releases, these waits continued until an upload ended, or for up to `mount.stall_limit` with no progress." and "Before, they waited up to `mount.stall_limit` (default 60 s)." The "60" is lost on purpose.
+- docs/user/limits.md:332-336, docs/user/roots.md:391/409, the other hits in config.md, limits.md, request-handling.md and whats-new.md:31-33/36: they describe `root commit`, gc, the replay at the start, or now name the unmount limit. No change.
+- crates/slicefs-cli/src/cli.rs:68 `BUSY_EXIT_HELP` ("75 the store is busy: no pack upload ended for the time of the stall limit"), and its copy in commands.md: this is help text, so the page is not edited by hand. Owner item.
+Steps: old lines fix-old.md, draft fix-draft.md, af:plain skill invoked (the added sentences already met the rules, so fix-final.md is the same text). same-facts fix-draft.md fix-final.md: ok. same-facts fix-old.md fix-final.md: FAILED only on "60" (the wrong "before" fact, removed on purpose).
+Code comment: `grep -rn "has a park" crates`. crates/storage-engine/src/stall.rs:13 (module doc: the hand-back goes "to a caller that has a park") changed to "a caller that tries again by itself: a park, or the final commit retry of an unmount after a stop". The other hits are test docs about request parks (still true). `cargo +1.101.0 check -p storage-engine`: ok.
+Delta: the W6 row now cites `eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall` for the put tie. `stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall` is a flush test (W7 row).
+Checks at the follow-up: `pages docs/user/*.md README.md` ok; `pages` of request-handling, clocks, chunk-store, write-log and whats-new ok; `index` ok; both `facts` ok; `inbound docs/user/limits.md docs/user/config.md docs/user/README.md` ok; `make-notes.sh --self-test` ok (108 cases).
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/README.md | changed row (exit code 75) | yes | ok |
+| docs/design/write-log.md | changed row (per-WAL unmount result) | yes | ok |
