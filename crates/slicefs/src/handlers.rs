@@ -641,7 +641,10 @@ impl Default for RetryOpts {
 /// these:
 /// - `heed_stop: false`: the stop flag of the store ends neither the retry
 ///   nor a pause (the `Patience` of `Patience::start_retry` with `heed_stop` false), so the
-///   retry ends only at the stall (or a shut down, a deadline);
+///   retry ends only at its limit (or a shut down, a deadline). The limit is
+///   `SliceFsFilesystem::final_limit`: the unmount limit after a stop when
+///   it is below the stall limit, else the stall limit (the final commit,
+///   D-05 of Phase 73.1);
 /// - `heed_shutdown: false`: a shut-down file system does not end it;
 /// - `busy_by_result: true`: a result is busy when `failed` says so, with
 ///   no read of the busy mark of the thread (a typed busy error such as

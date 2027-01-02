@@ -316,8 +316,10 @@ impl Patience {
     /// [`Self::start`] that also starts in the state of an earlier give-up
     /// (plan 71-18). With `heed_stop` false the wait does not read the stop
     /// flag of the store: `check` and `stopped` never see a stop. That is
-    /// for a retry that must end only at the stall (the final commit of an
-    /// unmount after `destroy` set the own stop flag, D-17). It has the same
+    /// for a retry that must end only at its limit `limit` (the final commit
+    /// of an unmount after `destroy` set the own stop flag, D-17: the stall
+    /// limit, or after a stop the unmount limit when it is below the stall
+    /// limit, D-05 of Phase 73.1). It has the same
     /// start as `start`: one snapshot of the count and the clock (#853). When a wait on the store gave up at its stall limit and no
     /// upload of the store ended since then
     /// (`ChunkStore::in_give_up`), the stall of this wait is over at once:

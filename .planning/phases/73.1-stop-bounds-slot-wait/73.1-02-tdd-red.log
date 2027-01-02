@@ -31,3 +31,14 @@ test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 995 filtered out
 GUARD stop731_the_stop_bound_needs_the_stop_flag_and_a_limit_below_the_stall: passes at HEAD by design (stop_bound came with Task 1); mutants M77, M78 of plan 73.1-07 prove it
 GUARD stop731_an_unmount_limit_equal_to_the_stall_limit_keeps_the_stall_exit: passes at HEAD by design; mutant M77 of plan 73.1-07 proves it (took 8 s, yields 0, text "7 s")
 GUARD stop731_a_shutdown_with_no_stop_keeps_the_stall_limit: passes at HEAD by design; mutant M78 of plan 73.1-07 proves it (took 7 s, yields 0)
+
+# Task 3 (D-01 with progress; research C): the bounded final commit with progress; a second try does not store the stored steps again
+# HEAD 79be0086 (+ the new tests, uncommitted)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_ --nocapture
+test patient_wait_tests::stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress ... ok
+bounded final unit with progress: committed=true took=3s limit=3s slot_waits=1 busy_tries=1 failure=None; report=StopReport { temp: None, final_commit_failed: false, failure: None }; lease=None; next mount: 65536 bytes, equal=true replayed=[]
+test patient_wait_tests::stop731_a_second_final_try_does_not_store_the_stored_steps_again ... ok
+second final try: reference committed=true rebases=4; busy committed=true rebases=4 slot_waits=1 busy_tries=1; next mount: 262144 bytes, equal=true
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 995 filtered out; finished in 3.54s
+GUARD stop731_the_final_commit_retries_at_the_unmount_limit_while_the_store_makes_progress: passes at HEAD by design (the bound came with Task 1; the test pins that the bound keeps the retry while the store makes progress); rig: rel03_mount(Some(SHORT_SLOT_STALL)) and bound 3 s, not rel03_mount(None) and 2 s (see the test doc: with the engine stall at the stall limit the hand-back exit lands at the end of the no-progress time of the retry, so no second try runs)
+GUARD stop731_a_second_final_try_does_not_store_the_stored_steps_again: passes at HEAD by design (research C: the finalize works on clones and installs a step only after success); measure: rebases of the destroy (test_rebase_count), because the destroy steps (rebase_step) do not count save_steps

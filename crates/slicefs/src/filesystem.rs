@@ -4988,11 +4988,12 @@ impl SliceFsFilesystem {
     /// the close of the chunk store, see `final_try`) runs on the blocking
     /// busy retry (D-14, D-17 of Phase 71): a try that meets a busy store
     /// ends with its busy result, and the retry tries the unit again while
-    /// the store makes progress. The retry does not read the stop flag (the
-    /// FUSE `destroy` sets it before this call) and does not end at the shut
-    /// down flag (this call sets it first): it ends only after the stall
-    /// limit with no progress of the store. A second stop signal still ends
-    /// the process at once. Each try takes the gate shared for its own span,
+    /// the store makes progress. The retry does not end at the stop flag (the
+    /// FUSE `destroy` sets it before this call) or at the shut down flag
+    /// (this call sets it first). It ends when no upload of the store ends
+    /// for `final_limit()`: after a stop that is the unmount limit when it is
+    /// below the stall limit (D-01, D-05 of Phase 73.1), else the stall
+    /// limit. A second stop signal still ends the process at once. Each try takes the gate shared for its own span,
     /// so no lock is held in a pause. A step that a try made (the final
     /// commit) is not made again. At a give-up the per-WAL branch of #846
     /// runs once with the busy result as its error (`final_gave_up`).
@@ -5006,6 +5007,12 @@ impl SliceFsFilesystem {
     }
 
     /// The final unit of `shutdown` on the busy retry (see `shutdown`).
+    /// After a stop the unit runs in the `HandBack` scope of `stop_bound`
+    /// (D-01 of Phase 73.1): an upload wait of a try (a put, a flush, a
+    /// close; also in `final_gave_up`) hands back with a busy result when no
+    /// slot is free for the bound, and the retry decides. It is never a
+    /// `StopEnds` scope: a `Stopped` result is not busy, so the try would
+    /// fail at once while uploads still end (Pitfall 1 of Phase 73.1).
     fn final_unit(&self) -> bool {
         if self.read_only {
             return true;
@@ -5077,7 +5084,7 @@ impl SliceFsFilesystem {
 
     /// True when the record of [`Self::final_failure`] is busy: the final
     /// unit of the last `shutdown()` gave up on a busy store (no progress for
-    /// the stall limit) and left the write log for the next mount. False
+    /// `final_limit()`) and left the write log for the next mount. False
     /// after a clean shutdown, before one, and after any other failure.
     pub fn final_failure_is_busy(&self) -> bool {
         self.final_failure.lock().as_ref().is_some_and(|f| f.busy)
@@ -7378,7 +7385,8 @@ impl SliceFsFilesystem {
     fn final_commit_step(&self, mode: FinalMode<'_>) -> Result<FinalStep, FinalBusy> {
         // With no write log that can give the changes back (`no-wal`, or a
         // failed append), the whole step (each finalize and the final
-        // commit) waits its own stall limit, also after an earlier give-up
+        // commit) waits its own stall limit (after a stop: its own bound, the
+        // `HandBack` of `final_unit`), also after an earlier give-up
         // of the store with no progress since (plan 71-18, owner decision):
         // it is the last chance to keep the changes, and a store that makes
         // progress within the limit keeps them. With a log that can replay,
