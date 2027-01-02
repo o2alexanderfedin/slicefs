@@ -33,3 +33,18 @@ error: test failed, to rerun pass `-p slicefs --lib`
 (the flush of the close waited for the engine stall of 7 s, 0 hand-backs; the retry then ended the close at 10 s)
 # restored: git checkout -- crates/storage-engine/src/writer.rs
 # Green (HEAD code): took 5 s (the close hands back at 2 s; the uploads of the final commit were progress in the first try, so the retry ran the close once more: 2 hand-backs), final_commit_ok true, no failure, the file read back, nothing replayed
+
+# Task 3 (D-08): a stop of one mount leaves the waits of another mount
+# HEAD bf4a5fc2ec89c27ba5a69e08f0c5c1dcaa307646 + the two new tests (uncommitted)
+# revert: crates/storage-engine/src/stall.rs: StopFlag::stop_own sets the process part (self.process.store(true, ..)), so the own/process split is merged
+# run: cargo +1.101.0 test -p slicefs --lib -- store_host::tests::stop731_ ; cargo +1.101.0 test -p storage-engine --test upload_slots stop731_a_stop_of_one_store
+test store_host::tests::stop731_a_stop_of_one_mount_leaves_the_stop_bound_of_another_mount ... FAILED
+thread 'store_host::tests::stop731_a_stop_of_one_mount_leaves_the_stop_bound_of_another_mount' panicked at crates/slicefs/src/store_host.rs:1629:9:
+assertion `left == right` failed: the own stop of a must not give b a stop bound
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1018 filtered out; finished in 0.07s
+test stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store ... FAILED
+thread 'stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store' panicked at crates/storage-engine/tests/upload_slots.rs:2768:5:
+the own stop of store A must not set the flag of store B
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 64 filtered out; finished in 0.01s
+# restored: git checkout -- crates/storage-engine/src/stall.rs
+# Green (HEAD code): both pass; after the own stop of store A the put of store B still waits after 3 clock steps, and the process part ends it with Stopped with no clock move

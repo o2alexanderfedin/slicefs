@@ -1605,6 +1605,38 @@ mod tests {
         end(a);
     }
 
+    /// D-08 of Phase 73.1: two mounts of one store process. Each root opens
+    /// its own store with its own stop part and the shared process part. The
+    /// own stop of root `a` (its unmount) gives `a` the stop bound
+    /// (`mount.unmount_limit`) and leaves root `b` with none: the final limit
+    /// of `b` stays the stall limit, so its waits are not shortened. The
+    /// first signal (the process part) then gives both the bound.
+    #[test]
+    fn stop731_a_stop_of_one_mount_leaves_the_stop_bound_of_another_mount() {
+        const BOUND: Duration = Duration::from_secs(2);
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().expect("a host");
+        let b = joined(&app, &store, &host, "b");
+        for s in [&a, &b] {
+            s.fs.set_unmount_limit(BOUND);
+            assert!(BOUND < s.fs.stall_limit(), "the bound is below the stall limit of the rig");
+            assert_eq!(s.fs.stop_bound(), None, "no stop: no bound");
+        }
+        a.fs.stop_flag().stop_own();
+        assert_eq!(a.fs.stop_bound(), Some(BOUND), "the own stop of a gives a the unmount limit");
+        assert_eq!(b.fs.stop_bound(), None, "the own stop of a must not give b a stop bound");
+        assert_eq!(b.fs.final_limit(), b.fs.stall_limit(), "the final limit of b stays the stall limit after the stop of a");
+        assert!(!b.fs.stop_flag().is_set(), "the own stop of a must not set the stop flag of b");
+        b.fs.stop_flag().stop_process();
+        assert_eq!(a.fs.stop_bound(), Some(BOUND), "the first signal keeps the bound of a");
+        assert_eq!(b.fs.stop_bound(), Some(BOUND), "the first signal (the process part) gives b the bound");
+        assert_eq!(b.fs.final_limit(), BOUND);
+        end(b);
+        end(a);
+    }
+
     /// The times of the stop tests: the limit 5 s, a try every 200 ms, 2 s
     /// for the step after the limit.
     const TIMES: StopTimes = StopTimes { limit: Duration::from_secs(5), poll: Duration::from_millis(200), force: Duration::from_secs(2) };

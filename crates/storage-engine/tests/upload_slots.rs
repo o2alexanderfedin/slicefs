@@ -2745,3 +2745,45 @@ fn stop731_a_tie_of_the_stall_and_the_hand_back_of_a_flush_goes_to_the_stall() {
     assert!(r.s.in_give_up_at(r.s.activity()), "the stall exit of the tie marked no give-up");
     r.reads_back(&[], 0);
 }
+
+/// D-08 of Phase 73.1: two stores of one store process share the process
+/// part of the stop flag, and each has its own part (`StopFlag::for_store`,
+/// as the opener of an `App` gives each store it opens). Store B (the store
+/// of writer A of the rig) has both slots held, and a put of writer A waits
+/// for a slot in a scope of the stop rule. The own stop of store A (the end
+/// of another mount) does not end that wait: the put still waits after clock
+/// steps below the stall. The process part (the first signal) then ends it
+/// with `Stopped` at its next turn, with no move of the clock.
+#[test]
+fn stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store() {
+    let _dog = watchdog("stop731_a_stop_of_one_store_leaves_the_stop_rule_wait_of_another_store", DOG);
+    let mut r = Two::case1();
+    let mut store_a = r.s.clone();
+    store_a.stop = r.s.stop.for_store();
+    r.fill_a();
+    let data = noise(731, OBJECT);
+    let p = r.put_a_stop_ends(&data);
+    r.wait_turn(&p, true);
+    store_a.stop.stop_own();
+    assert!(store_a.stop.is_set() && !r.s.stop.is_set(), "the own stop of store A must not set the flag of store B");
+    let start = r.manual.now();
+    let steps = 3u32;
+    for _ in 0..steps {
+        r.manual.advance(STEP);
+    }
+    let past = start + STEP * steps;
+    assert!(past - start < r.s.t.slot_stall, "the steps stay below the stall");
+    until(&|| format!("the put did not read the clock at {past:?}"), || r.spy.first_read_from(p.id, past).is_some());
+    if let Some((got, at)) = p.now() {
+        panic!("the put of store B gave {got:?} at {at:?} after the own stop of store A: a stop of one store must not end the wait of another");
+    }
+    let t = r.manual.now();
+    store_a.stop.stop_process();
+    assert!(r.s.stop.is_set(), "the process part reaches store B");
+    let Some((got, at)) = p.wait() else {
+        panic!("the put of store B did not end at the first signal (the process part)");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?}: the process stop must end it with Stopped");
+    assert_eq!(at, t, "the clock moved before the put ended");
+    r.reads_back(&[], 0);
+}
