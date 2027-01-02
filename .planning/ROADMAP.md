@@ -533,7 +533,7 @@ Plans:
 - [x] 73.1-06-PLAN.md — docs through af:plain, whats-new, `73.1-WAITS-DELTA.md`, comment sweep
 - [x] 73.1-07-PLAN.md — mutation check M72-M98 (27 red; M99-M102 of the gaps in 73.1-08: 29 first-order red)
 - [x] 73.1-08-PLAN.md — gates on the final head, Linux `run.sh all` and coverage 95.00, STALL-04 complete
-- [x] 73.1-09 (follow-up, no PLAN file: the orchestrator prompt) — text and docs fixes of owner notes (g), (h): no-wal give-up text, stopped joined replay text, mount --help bound, no collector slot wait in the docs; M103-M113 all red
+- [x] 73.1-09 (follow-up, no PLAN file: the orchestrator prompt) — text and docs fixes of owner notes (g), (h): no-wal give-up text, stopped joined replay text, mount --help bound, no collector slot wait in the docs; M103-M114 (M114 cured by one site, 73137a44)
 
 ## Progress
 
