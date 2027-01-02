@@ -343,7 +343,12 @@ pub(crate) fn recover_pending(
         Ok(stats) => stats,
         Err(e) => {
             keep(&fs);
-            let text = format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS);
+            // Plan 73.1-09: a replay that a stop ended in an upload wait (a
+            // joined root runs in `StopEnds`) names the stop with the words
+            // of the stop error of a commit, not the errno of the stopped
+            // store call. A busy give-up keeps its text.
+            let why = if !crate::is_busy_error(&e) && crate::commit_timer::ended_by_stop(&fs) { crate::commit_timer::STOP_WHY.to_owned() } else { e.to_string() };
+            let text = format!("write log replay failed: {why}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS);
             return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }
     };
@@ -363,6 +368,9 @@ pub(crate) fn recover_pending(
         Ok(outcome) => outcome,
         Err(e) => {
             keep(&fs);
+            // Plan 73.1-09: a commit that a stop ended in an upload wait
+            // gives the stop error of the unit, as its retry does at a stop.
+            let e = crate::commit_timer::stop_or_unit(&fs, "commit after replay", e);
             let text = format!("commit after replay failed: {e}; {}", crate::filesystem::LEASE_STAYS);
             return Err(Box::new(RecoveryFailed { text, source: Box::new(e) }));
         }
@@ -7467,6 +7475,17 @@ mod tests {
         };
         assert!(text.contains(kept), "{case:?}: the error must keep the write log ({kept}): {text}");
         assert!(text.ends_with(crate::filesystem::LEASE_STAYS), "{case:?}: the error keeps the lease: {text}");
+        // Plan 73.1-09: the text names the stop with the words of the other
+        // stopped paths (the stop error of a commit), not "errno 5" or "the
+        // call was stopped".
+        let stop = match case {
+            Stop731Recovery::Replay => "write log replay failed: a stop signal came while the store was busy; the write log stays as it was",
+            // The stop error is `MetaError::Io` (kind `Interrupted`), as the
+            // stop error of `root commit` and of the retry at a stop.
+            Stop731Recovery::CommitAfterReplay => "commit after replay failed: I/O error: the commit after replay was not made: a stop signal came while the store was busy; ",
+        };
+        assert!(text.starts_with(stop), "{case:?}: the error must name the stop ({stop}): {text}");
+        assert!(!text.contains("errno 5") && !text.contains("the call was stopped"), "{case:?}: the error must not give the stopped store call as the cause: {text}");
         assert!(!typed.busy, "{case:?}: a stop is not busy (exit 1, not 75): {typed:?}: {text}");
         assert!(lease.is_some(), "{case:?}: the stopped recovery keeps the lease of the branch, as a failed recovery does");
         assert!(a_ended, "the first root ends clean");

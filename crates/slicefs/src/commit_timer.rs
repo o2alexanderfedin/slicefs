@@ -168,7 +168,7 @@ pub(crate) fn retried_result<T>(fs: &SliceFsFilesystem, what: &str, r: Retried<R
 /// The reason of the stop error of a commit that a stop signal ended while
 /// the store was busy: at the stop of its busy retry ([`retried_result`]), or
 /// in an upload wait of the stop rule ([`commit`], Phase 73.1).
-const STOP_WHY: &str = "a stop signal came while the store was busy";
+pub(crate) const STOP_WHY: &str = "a stop signal came while the store was busy";
 
 /// The stop error of the commit unit `what` (owner answer Q2 of Phase 71: a
 /// stop is not busy): an I/O error of kind `Interrupted` whose text says
@@ -181,8 +181,10 @@ fn stopped_error(what: &str, why: &str) -> MetaError {
 /// upload wait at the stop (Phase 73.1): the stop flag of the store is set and
 /// the thread runs in the stop rule (`storage_engine::StopEnds`: the timer
 /// thread, `root commit`). A thread out of the scope (the final commit) never
-/// gets such an end, so its errors keep their type.
-fn ended_by_stop(fs: &SliceFsFilesystem) -> bool {
+/// gets such an end, so its errors keep their type. The recovery of a
+/// joined root (`mount::recover_pending` in `start_in`) also runs in the
+/// scope.
+pub(crate) fn ended_by_stop(fs: &SliceFsFilesystem) -> bool {
     fs.stop_flag().is_set() && storage_engine::StopEnds::current()
 }
 
@@ -193,7 +195,15 @@ fn ended_by_stop(fs: &SliceFsFilesystem) -> bool {
 /// error at the same moment is reported as the stop: the edits stay, and the
 /// final commit meets that error again and reports it.
 fn stop_or(fs: &SliceFsFilesystem, e: MetaError) -> MetaError {
-    if !matches!(e, MetaError::Busy { .. }) && ended_by_stop(fs) { stopped_error("commit", STOP_WHY) } else { e }
+    stop_or_unit(fs, "commit", e)
+}
+
+/// [`stop_or`] for the commit unit `what` (the text of the stop error): the
+/// commit after the replay of a joined root (`mount::recover_pending`, plan
+/// 73.1-09) gives "the commit after replay was not made: ...", as its retry
+/// does at a stop ([`retried_result`]).
+pub(crate) fn stop_or_unit(fs: &SliceFsFilesystem, what: &str, e: MetaError) -> MetaError {
+    if !matches!(e, MetaError::Busy { .. }) && ended_by_stop(fs) { stopped_error(what, STOP_WHY) } else { e }
 }
 
 /// The store error of a busy result, if it has one.

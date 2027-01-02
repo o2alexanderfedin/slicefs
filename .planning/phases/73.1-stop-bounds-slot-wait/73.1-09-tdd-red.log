@@ -20,3 +20,23 @@ error: test failed, to rerun pass `-p slicefs --lib`
 # change: final_commit_error gives "no pack upload ended for <stall, else final_limit()>" for MetaError::Busy, else e.to_string()
 # green: cargo +1.101.0 test -p slicefs --lib -- filesystem::tests::stop731_a_busy_final_commit patient_wait_tests::stop731_no_wal_ filesystem::tests
 test result: ok. 146 passed; 0 failed; 0 ignored; 0 measured; 878 filtered out
+
+# Fix 2: a stopped joined replay says "... did not replay: errno 5 ..." and the commit after it says "I/O error: the call was stopped"
+# HEAD d43e10f7 + the sharper assertions in stop731_joined_recovery_at_the_signal (mount.rs), no code change
+# run: cargo +1.101.0 test -p slicefs --lib -- mount::tests::stop731_a_joined_
+test mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+test mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log ... FAILED
+stop731 joined recovery at the first signal (CommitAfterReplay): Err(("commit after replay failed: I/O error: the call was stopped; the lease of the branch stays, as after a crash: ...", Typed { busy: false, meta_busy: None })) at +0ns (slot wait left Some(7s)); rig None; a ended true; next start sees the change: Ok(true), ended true
+thread 'mount::tests::stop731_a_joined_commit_after_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/mount.rs:7477:9:
+CommitAfterReplay: the error must name the stop (commit after replay failed: the commit after replay was not made: a stop signal came while the store was busy; ): commit after replay failed: I/O error: the call was stopped; the lease of the branch stays, as after a crash: ...
+thread 'mount::tests::stop731_a_joined_replay_in_a_slot_wait_ends_at_the_first_signal_and_keeps_the_log' panicked at crates/slicefs/src/mount.rs:7477:9:
+Replay: the error must name the stop (write log replay failed: a stop signal came while the store was busy; the write log stays as it was): write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: ...
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 1.02s
+# semantic assessment: both target tests ran to the end of their rig (stop at +0 ns, not busy, lease kept, later start sees the change) and failed only on the new text assertion. Valid red.
+# change: commit_timer: STOP_WHY and ended_by_stop pub(crate), new pub(crate) stop_or_unit(fs, what, e) (stop_or calls it with "commit");
+#   mount.rs recover_pending: a non-busy replay error with ended_by_stop gives STOP_WHY in place of its text (the error stays the source);
+#   the commit after replay error goes through stop_or_unit(fs, "commit after replay", e)
+# note: the stop error is MetaError::Io, whose text starts "I/O error: " (as the stop error of root commit and of the retry at a stop);
+#   the commit assertion was changed to that prefix after the first green try; the red run above fails on the new prefix too
+# green: cargo +1.101.0 test -p slicefs --lib -- mount:: commit_timer::
+test result: ok. 148 passed; 0 failed; 0 ignored; 0 measured; 876 filtered out
