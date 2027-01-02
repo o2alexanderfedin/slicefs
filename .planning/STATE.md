@@ -4,11 +4,11 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: "73.1"
 current_phase_name: A stop bounds every slot wait
-status: planned (8 plans), ready to execute
+status: executing (1 of 8 plans done)
 stopped_at: Completed 73.1-01-PLAN.md
 last_updated: "2027-01-02T02:53:09.477Z"
 last_activity: 2027-01-01
-last_activity_desc: "73-06 complete: one comment on #170 (issue stays open), phase 73 executed, branch pushed, no PR"
+last_activity_desc: "73.1-01 complete: engine flush_turn reads the stop rule (D-03) and, after a stop, the hand-back (D-01); engine docs"
 state_head: 218b7ce7e6c4cc932ed8330b294e6c34b2ad8470
 progress:
   total_phases: 8
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name); ready for planning.
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop; next 73.1-02.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
