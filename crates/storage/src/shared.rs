@@ -299,6 +299,25 @@ pub trait Values: Send + Sync {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, u64)>>;
+
+    /// Collect all keys matching the prefix with a value longer than
+    /// `min_len`, in encoded-key order. Only for callers that need the entire
+    /// result in memory. This is a listing, not a GC root snapshot or a lease:
+    /// callers must still check the current value/version before acting.
+    fn list_longer_than(&self, space: Space, prefix: &str, min_len: u64) -> Result<Vec<String>> {
+        const PAGE: usize = 256;
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.list(space, prefix, after.as_deref(), PAGE)?;
+            let end = page.len() < PAGE;
+            after = page.last().map(|(key, _)| key.clone());
+            out.extend(page.into_iter().filter_map(|(key, len)| (len > min_len).then_some(key)));
+            if end {
+                return Ok(out);
+            }
+        }
+    }
 }
 
 /// Makes a key of any text. No two texts have one key, also where the case of

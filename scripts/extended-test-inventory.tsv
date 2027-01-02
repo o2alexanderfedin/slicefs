@@ -31,3 +31,4 @@ product	slicefs-cli	--test stress_harness	s7_budget_baseline
 product	storage-cli	--test processes	a_directory_with_many_writers
 product	storage-engine	--test big_objects	big_objects_memory_1gib
 product	storage-engine	--test put_bench	put_bench_8k_objects
+product	storage-s3	--test stub	s3_multipart_backend_ab
