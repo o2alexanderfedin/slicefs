@@ -1,7 +1,7 @@
 ---
 phase: 71-release-replay-and-commit-on-a-busy-store-422
 verified: 2026-12-29T16:32:19Z
-status: gaps_found
+status: passed
 score: 6/7 roadmap success criteria verified (SC3 partial); plan must-haves: 1 FAILED (M31 tally), 1 UNCERTAIN (71-12 start-level exit 75)
 covered_files:
   - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-01-PLAN.md
@@ -91,7 +91,16 @@ covered_files:
   - docs/user/limits.md
 covered_digest: "v4:sha256:e1d53c3286ac352cc414a0c937cbfdc7035f44a189f87aa5f498f551c4b93913"
 behavior_unverified: 0
-overrides_applied: 0
+overrides_applied: 2
+overrides:
+  - must_have: "the 47 mutations M1-M47 each have a RESULT M<n>: red record"
+    reason: "M31 is an equivalent mutant: gc::IndexStepFailed has no source, so no error is both index-step and busy. Killing forms M31k1 and M31k2 are red."
+    accepted_by: "orchestrator (reversible test-record choice)"
+    accepted_at: "2027-01-01T00:00:00Z"
+  - must_have: "SC3: with no progress the caller of the final commit at unmount gets the typed busy error and not Corrupted"
+    reason: "In no-wal mode a new try cannot give the lost changes back, so the give-up is exit 1 with a busy text, not exit 75; every other mode gives the typed busy result."
+    accepted_by: "owner"
+    accepted_at: "2027-01-01T00:00:00Z"
 gaps:
   - truth: "71-14 must-have: the 47 mutations M1-M47 each have a RESULT M<n>: red record"
     status: failed
@@ -264,6 +273,14 @@ REQUIREMENTS.md and ROADMAP.md still show REL-01..03 as pending and the plans as
 **Test:** Confirm 3 over 75.
 **Expected:** Keep (reversible).
 **Why human:** This is an open owner question.
+
+### Owner answers (2027-01-01)
+
+- Exit 1 for a no-wal final commit that gives up: accepted by the owner (override 2).
+- gc exit precedence 3 over 75: accepted by the owner (item 3 closed).
+- M31: accepted as an equivalent mutant (override 1).
+- No typed busy field in `StopReport`: kept as is. The unmount already has a typed busy channel (final-failure record, `MountEnd.busy`, exit 75). A field can be added later with no break.
+- Item 1 (no end-to-end test of a busy replay at `slicefs mount` to exit 75): tracked as a follow-up issue, not a blocker. Each link is tested.
 
 ### Gaps Summary
 

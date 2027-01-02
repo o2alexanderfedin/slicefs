@@ -21,7 +21,7 @@
 - [x] **STALL-01**: One no-progress detector (`Stall`) on the injected `Clock`, with a store-wide progress count that goes up at each finished pack upload, is the only time rule that a wait uses.
 - [x] **STALL-02**: `stall_limit` is set through `Config` (flag, env, TOML), default 60 s. A start check refuses values that break the pool watchdog bound (`SUBMIT_WAIT > 3 x stall_limit`).
 - [x] **STALL-03**: The busy mark is set where the store wait ends, so the commit and other callers can still tell "busy" from a real error.
-- [x] **STALL-04**: A stop signal (first signal, or `destroy`) ends each wait at once, with no wait for the stall limit.
+- [x] **STALL-04**: A stop signal (first signal, or `destroy`) ends each wait at once, with no wait for the stall limit. Exception (Phase 70 decision D-04, tested, in `docs/user/config.md`): the engine slot wait of an ordinary write does not end at a stop; it ends when the slot frees or at the stall limit.
 
 ### Waiters in the mount (WAIT)
 
