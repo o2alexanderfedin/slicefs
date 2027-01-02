@@ -4,7 +4,7 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: 73.1
 current_phase_name: "A stop bounds every slot wait"
-status: blocked (owner decision D-01 of 73.1-CONTEXT.md)
+status: context gathered, ready for planning
 stopped_at: Completed 73-06-PLAN.md
 last_updated: "2027-01-02T01:08:32.539Z"
 last_activity: 2027-01-01
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered; BLOCKED before planning: D-01 (how mount.unmount_limit reaches the engine waits) needs a new public name (rule 4); options A Tuning field (recommended), B doc-hidden scope, C signature change.
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name); ready for planning.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
