@@ -1,0 +1,24 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-02T09:11:21Z
+# lock taken 2027-01-02T09:11:21Z after 0 s; host load averages: 158.63 130.97 131.10
+# HEAD ed11c876478598014de1c9b19b18dc87934c0a25
+# touched 437 files under crates/; git status --short: []
+# ===== run.sh all (SLICEFS_TARGET_VOL=slicefs-target-4026934643) =====
+RESULT multi-mount: PASS
+RESULT gc-cut: PASS
+# test result lines ok: 217
+# tests passed (sum of the test result lines): 4049
+# END run.sh all 2027-01-02T09:33:11Z exit=0; host load averages: 590.41 438.18 289.97
+# touched 437 files under crates/ before coverage; git status --short: []
+# ===== coverage: scripts/safety/coverage.sh =====
+COVERAGE tests workspace=95.63 chunk-store=95.27 metadata=96.38 object-core=97.84 pools=99.21 prolly=97.45 slicefs=95.05 slicefs-cli=94.55 slicefs-traits=100.00 storage=97.88 storage-cli=90.27 storage-engine=96.14 storage-s3=91.77 fuse_callbacks=84.90
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.64 fuse_callbacks=84.98
+     Summary [ 309.627s] 3909 tests run: 3909 passed (12 slow), 0 skipped
+# stop731 tests in the coverage run: 0
+# END coverage 2027-01-02T09:46:43Z exit=0; host load averages: 222.59 270.84 301.49
+# driver done rc_all=0 rc_cov=0
+# the stop731 count is 0 because neither run prints the names of tests that pass: run.sh all runs 'cargo test -q' (dots), and the coverage run of nextest has '--status-level fail --final-status-level slow' (scripts/docker-linux-test/coverage.sh:69)
+# proof of this tree (T-73.1-18) by the test count: the coverage run of 73-04 (H=02543a3b) ran 3871 tests; this run ran 3909 = 3871 + 38, and git diff -U0 02543a3b 176764c707d1ccffe2d2ec30001e694c49643037 -- crates adds 38 '#[test]' lines and removes 0
+# the touch of 437 files under crates/ at the start and before coverage made cargo build this tree
+# H 176764c707d1ccffe2d2ec30001e694c49643037 (the HEAD line above, ed11c876, adds only the gates log to H: git diff --quiet H HEAD -- crates scripts docs Cargo.lock exits 0)
+# VERDICT H=176764c707d1ccffe2d2ec30001e694c49643037 local=ok linux=ok coverage=ok

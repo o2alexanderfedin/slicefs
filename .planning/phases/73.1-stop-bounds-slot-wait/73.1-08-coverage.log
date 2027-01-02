@@ -1,0 +1,17 @@
+# coverage on H=176764c707d1ccffe2d2ec30001e694c49643037 (scripts/safety/coverage.sh, SLICEFS_TARGET_VOL=slicefs-target-4026934643, under the lock after a touch of crates/)
+     Summary [ 309.627s] 3909 tests run: 3909 passed (12 slow), 0 skipped
+        SLOW [ 108.988s] (2555/3909) storage-engine::each_step a_second_writer_with_a_sibling
+        SLOW [  74.168s] (3538/3909) slicefs-cli::rehash_tests a_chain_after_a_stop_at_each_step_then_rerun
+        SLOW [ 230.299s] (3898/3909) metadata::scrub_walk_memory_tests scrub_memory_does_not_grow_with_the_object_count
+        SLOW [  60.947s] (3901/3909) storage-engine::each_step a_writer_of_tags
+        SLOW [  65.310s] (3902/3909) storage-engine::pack_list a_commit_names_more_than_453000_packs
+        SLOW [  75.298s] (3903/3909) storage-engine::each_step a_second_collector
+        SLOW [  77.967s] (3904/3909) storage-engine::each_step a_writer_of_deltas
+        SLOW [  81.442s] (3905/3909) storage-engine::each_step a_collector_of_the_store_index
+        SLOW [ 267.644s] (3906/3909) storage-engine::each_step a_writer_with_a_sibling
+        SLOW [  96.608s] (3907/3909) storage-engine::each_step a_collector
+        SLOW [  97.850s] (3908/3909) storage-engine::pack_list seeded_merges_keep_every_pack_and_the_pages_of_a_new_build
+        SLOW [ 309.615s] (3909/3909) storage-engine::each_step a_collector_beside_siblings
+COVERAGE tests workspace=95.63 chunk-store=95.27 metadata=96.38 object-core=97.84 pools=99.21 prolly=97.45 slicefs=95.05 slicefs-cli=94.55 slicefs-traits=100.00 storage=97.88 storage-cli=90.27 storage-engine=96.14 storage-s3=91.77 fuse_callbacks=84.90
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.64 fuse_callbacks=84.98
