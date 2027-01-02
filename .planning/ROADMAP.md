@@ -531,7 +531,7 @@ Plans:
 - [x] 73.1-04-PLAN.md — flusher (`FlushStep::Stopped`), timer commit and `root commit` end their slot wait at the stop; the stop error; `wr01`
 - [x] 73.1-05-PLAN.md — e2e matrix (flush-on-fsync, periodic, no-wal), store close bound, two mounts (D-08)
 - [x] 73.1-06-PLAN.md — docs through af:plain, whats-new, `73.1-WAITS-DELTA.md`, comment sweep
-- [x] 73.1-07-PLAN.md — mutation check M72-M92
+- [x] 73.1-07-PLAN.md — mutation check M72-M98 (27 red; M99-M102 of the gaps in 73.1-08: 29 first-order red)
 - [ ] 73.1-08-PLAN.md — gates on the final head, Linux `run.sh all` and coverage 95.00, STALL-04 complete
 
 ## Progress
