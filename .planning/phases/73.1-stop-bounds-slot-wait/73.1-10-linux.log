@@ -1,0 +1,25 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2027-01-02T11:20:57Z
+# lock taken 2027-01-02T11:20:57Z after 0 s; host load averages: 123.40 107.53 100.37
+# HEAD 24321429064b2f18283c4ed607a9165ce4b52875
+# touched 437 files under crates/; git status --short: []
+# ===== run.sh all (SLICEFS_TARGET_VOL=slicefs-target-4026934643) =====
+RESULT multi-mount: PASS
+RESULT gc-cut: PASS
+# test result lines ok: 217
+# tests passed (sum of the test result lines): 4052
+# END run.sh all 2027-01-02T11:51:50Z exit=0; host load averages: 152.04 169.16 164.66
+# touched 437 files under crates/ before coverage; git status --short: []
+# ===== coverage: scripts/safety/coverage.sh =====
+COVERAGE tests workspace=95.63 chunk-store=95.32 metadata=96.38 object-core=97.84 pools=99.21 prolly=97.69 slicefs=95.04 slicefs-cli=94.58 slicefs-traits=100.00 storage=97.85 storage-cli=90.27 storage-engine=96.13 storage-s3=91.77 fuse_callbacks=84.90
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.64 fuse_callbacks=84.98
+     Summary [ 292.939s] 3912 tests run: 3912 passed (11 slow), 0 skipped
+# stop731 tests in the coverage run: 0
+# END coverage 2027-01-02T12:02:55Z exit=0; host load averages: 270.59 215.78 194.53
+# driver done rc_all=0 rc_cov=0
+# the stop731 count is 0 because neither run prints the names of tests that pass (run.sh all: 'cargo test -q'; nextest: '--status-level fail --final-status-level slow'), as in 73.1-08
+# proof of this tree (T-73.1-18) by the test counts: 73.1-08 on H=176764c7 had run.sh all 4049 and nextest 3909; git diff -U0 176764c7 73137a44ef5c1babfa32446472b0f87dabf382ec -- crates adds 3 '#[test]' lines and removes 0; this run has 4052 = 4049 + 3 and 3912 = 3909 + 3
+# the touch of 437 files under crates/ at the start and before coverage made cargo build this tree in the shared volume
+# H 73137a44ef5c1babfa32446472b0f87dabf382ec (the HEAD line above, 24321429, adds only .planning files to H: git diff --quiet H HEAD -- crates scripts docs Cargo.lock exits 0)
+# lock folder after the driver: gone
+# VERDICT H=73137a44ef5c1babfa32446472b0f87dabf382ec local=ok linux=ok coverage=ok
