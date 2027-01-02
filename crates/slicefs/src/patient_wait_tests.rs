@@ -9067,3 +9067,101 @@ fn stop731_a_busy_close_at_the_unmount_ends_at_the_unmount_limit() {
     assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
     assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
 }
+
+// ── Phase 73.1 D-01: the commit path of the bounded final commit with progress ──
+
+/// D-01 of Phase 73.1 on the commit path, with progress under the bound: the
+/// store gets busy after the finalize of the last open file stored its step,
+/// so the first busy put of the final unit is a put of the metadata commit.
+/// A stored file of four chunks is opened again with one 4 KiB patch and no
+/// release (a live overlay cell at the destroy, one rebase step). A rebase
+/// hook on the final thread (armed after `shutdown` started) runs after the
+/// new root of that step is finished: it syncs the store (an upload ends:
+/// progress within the first try), then helpers hold both upload slots and
+/// the open pack is at its object count. So the commit's put waits for a
+/// slot and hands back at the bound (the first busy retry comes at the bound,
+/// far below the 7 s engine stall); the cell is clean at that retry (the
+/// busy step was the commit, not the finalize). The retry saw progress, so it
+/// pauses; the store is free at its first retry, and the next try commits.
+/// No failure text, the lease is given back, a new mount reads the file
+/// equal to the model with nothing to replay.
+#[test]
+fn stop731_the_final_commit_meets_full_slots_retries_at_the_unmount_limit_and_commits() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    fs.set_unmount_limit(STOP731_BOUND);
+    let mut model = seeded(7521, 4 * CHUNK);
+    released_file(&fs, "commit-path.bin", &model);
+    let (ino, _) = fs.test_lookup(1, "commit-path.bin").expect("the stored file");
+    let crate::handlers::OpenResult::Ok(fh, true) = crate::handlers::handle_open(&fs, ino, libc::O_RDWR) else { panic!("open commit-path.bin for write") };
+    let patch = seeded(7522, 4 << 10);
+    write_logged(&fs, fh, 64 << 10, &patch);
+    model[64 << 10..(64 << 10) + patch.len()].copy_from_slice(&patch);
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    // The slot waits and the hand-backs of the main writer after the hook's
+    // own fill of the open pack.
+    let armed_counts: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
+    {
+        let (h, counts, slow, weak) = (Arc::clone(&slot), Arc::clone(&armed_counts), Arc::clone(&m.slow), Arc::downgrade(&fs));
+        fs.test_set_rebase_hook(Some(Arc::new(move || {
+            let Some(fs) = weak.upgrade() else { return };
+            if !fs.is_shut_down() || counts.lock().unwrap().is_some() {
+                return;
+            }
+            fs.content().sync().expect("the sync of the store before it is busy");
+            let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+            fill_open_pack(&fs, 7523);
+            *counts.lock().unwrap() = Some((fs.busy_counters().snapshot().slot_wait, fs.content().slot_yields()));
+            *h.lock().unwrap() = Some(helpers);
+        })));
+    }
+    let (retries, head) = (fs.store_busy_retries(), fs.meta().head_commit());
+    let t0 = m.manual.now();
+    // At the first busy retry (before the next try): the time, the slot
+    // waits, the hand-backs of the main writer, the cell of the file and
+    // whether the head moved (a made commit).
+    let at_retry: Arc<Mutex<Option<(Duration, u64, u64, Option<crate::filesystem::CellView>, bool)>>> = Arc::new(Mutex::new(None));
+    let script = {
+        let (at, manual, f) = (Arc::clone(&at_retry), Arc::clone(&m.manual), Arc::clone(&fs));
+        free_at_first_retry(
+            &m,
+            &fs,
+            &slot,
+            Box::new(move || {
+                *at.lock().unwrap() = (f.store_busy_retries() != retries).then(|| (manual.now() - t0, f.busy_counters().snapshot().slot_wait, f.content().slot_yields(), f.test_cell_of(ino), f.meta().head_commit() != head));
+            }),
+        )
+    };
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_rebase_hook(None);
+    let tries = fs.store_busy_retries() - retries;
+    let (armed, retried) = (*armed_counts.lock().unwrap(), at_retry.lock().unwrap().clone());
+    let failure = fs.final_failure();
+    free_slot(&slot);
+    drop(fs);
+    let _ = started.stop();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "commit-path.bin");
+    eprintln!(
+        "stop731 commit path with progress: committed={committed} took={took:?} busy_tries={tries} armed={armed:?} at_retry={retried:?} failure={failure:?} lease={lease:?} replayed={replayed:?}; next mount: {}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == model), Err(e) => e.clone() }
+    );
+    let (waits0, yields0) = armed.expect("the busy hook did not run: the test did not run the case");
+    let (first_retry, waits, yields, cell, moved) = retried.expect("no busy retry: the commit's put did not hand back at the bound (the script frees the store at FIRST_RETRY_BOUND, and the commit then ends with no retry)");
+    assert!(waits > waits0, "no slot wait of the final commit ended busy after the store got busy: the test did not run the case");
+    assert!(cell.is_none_or(|c| !c.dirty), "the cell is still dirty at the first busy retry: the busy step was the finalize, not the commit ({cell:?})");
+    assert!(!moved, "the head moved before the first busy retry: the busy step was the close, not the commit");
+    assert!(yields > yields0, "the commit's put must end at the hand-back exit ({} hand-backs)", yields - yields0);
+    assert!(first_retry >= STOP731_BOUND && first_retry <= STOP731_BOUND + STEP, "the busy commit must end at the hand-back exit at the bound {STOP731_BOUND:?} (engine stall {REL03_STALL:?}), not at {first_retry:?}");
+    assert!(tries >= 1 && committed, "after the stop the final commit must be tried again while the store makes progress, also under the unmount limit ({tries} busy tries, took {took:?}): {failure:?}");
+    assert!(took < REL03_STALL, "the final commit took {took:?}");
+    assert_eq!(failure, None, "a final unit that succeeds has no failure text");
+    assert_eq!(lease, None, "a final commit that is made gives the lease back");
+    assert!(content.as_ref().is_ok_and(|c| *c == model), "a new mount reads the file equal to the model: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "the final commit covers the write log: the next mount must replay nothing: {replayed:?}");
+}
