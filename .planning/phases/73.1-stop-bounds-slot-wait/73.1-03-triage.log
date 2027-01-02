@@ -15,3 +15,43 @@ test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 # run: cargo +1.101.0 test -p slicefs-cli --test busy_exit_codes
 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
 # failing tests: none
+
+## AFTER
+# HEAD cc8c04f8 (Task 1: request_scope returns (RequestScope, StopEnds); run_attempt enters StopEnds)
+# run: cargo +1.101.0 test -p slicefs --lib
+test result: ok. 1003 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 204.05s
+# run: cargo +1.101.0 test -p slicefs-cli --test store_busy_tests
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+# run: cargo +1.101.0 test -p slicefs-cli --test patient_waits
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.28s
+# run: cargo +1.101.0 test -p slicefs-cli --test flusher_tests
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.85s
+# run: cargo +1.101.0 test -p slicefs-cli --test busy_exit_codes
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+# failing tests: none
+# test list diff BEFORE -> AFTER (names of the slicefs lib tests): one line added, no line removed:
+#   + patient_wait_tests::stop731_a_write_in_a_slot_wait_ends_at_the_stop_with_eio (the Task 1 tracer)
+# No test changed its result, so no test needs a verdict of "must change" or "new variant".
+# The research "not swept" set passed BEFORE and AFTER with no change: the seven s04_ stop tests
+# (s04_a_stop_ends_a_step_wait_at_once, s04_a_failed_start_sets_the_own_stop_flag, s04_a_stop_ends_a_gate_wait_at_once,
+# s04_a_stop_ends_a_blocking_busy_retry_at_once, s04_a_stop_before_a_busy_retry_allows_one_attempt,
+# s04_a_stop_ends_a_wait_for_park_space_at_once, s04_a_stop_ends_a_parked_item_at_once), the sc5_ release gate tests
+# (sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move, sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle),
+# rel01_two_finalizes_of_one_cell_append_one_release_record, and the modules retry::tests, fuse_callbacks::tests,
+# request::tests, handlers::tests, the oplog tests and mount::tests (rel02). Each uses a gate wait, a fake attempt or a
+# raw thread, not an engine slot wait of a request after a stop (research I expectation confirmed).
+
+# D-11 verdicts (the four tests that research I names; each passes AFTER):
+VERDICT patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount | stays true | passes AFTER; its last attempt (at the park close after the stop) now ends with a non-busy EIO in the StopEnds scope of run_attempt instead of a busy hand-back; the asserted outcome (park empty, dirty cell, no Release record, a new mount reads the file) is the D-06/D-07 outcome
+VERDICT fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio | stays true | passes AFTER; fake attempt closures with no engine wait, so the StopEnds of run_attempt changes nothing
+VERDICT patient_wait_tests::in06_a_stop_during_a_wait_behind_a_locked_step_ends_by_the_stall_limit | stays true | passes AFTER; a raw thread with no job scope (fs.test_write), so the request stop rule does not touch it
+VERDICT patient_wait_tests::review72_a_stop_ends_the_slot_wait_of_a_locked_step_with_no_move_of_the_clock | stays true | passes AFTER; a raw thread with no job scope; the locked step keeps its own StopEnds (fell_back)
+
+## FINAL
+# HEAD cc8c04f8 (the AFTER run is the final run: no test changed, no code fix)
+test result: ok. 1003 passed; 0 failed (slicefs lib)
+test result: ok. 27 passed; 0 failed (store_busy_tests)
+test result: ok. 3 passed; 0 failed (patient_waits)
+test result: ok. 28 passed; 0 failed (flusher_tests)
+test result: ok. 7 passed; 0 failed (busy_exit_codes)
+# sweep: 0 tests changed, 0 variants added, 0 code fixes
