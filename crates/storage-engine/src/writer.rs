@@ -2552,8 +2552,9 @@ impl Writer {
             return Err(Error::Busy(limit));
         }
         let mut left = stall.left(now);
-        // A caller with a park gets the busy result at the end of its
-        // hand-back (D-10). Its park then tries again.
+        // A caller that tries again by itself gets the busy result at the
+        // end of its hand-back (D-10): a park, or the final commit of an
+        // unmount (D-01 of Phase 73.1). It then tries again.
         if let Some(y) = HandBack::current() {
             let end = from.saturating_add(y);
             if now >= end {

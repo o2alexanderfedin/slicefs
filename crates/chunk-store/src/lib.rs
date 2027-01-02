@@ -198,7 +198,8 @@ pub fn take_store_busy() -> bool {
 /// one. A store wait does not always end within a fixed time. The wait of a
 /// put for a free upload slot ends when a slot is free, when no upload of
 /// the store ends for the stall limit (`Tuning::slot_stall`), or at the
-/// hand-back of a caller with a park.
+/// hand-back of a caller that tries again by itself (a park, or the final
+/// commit of an unmount).
 ///
 /// Calls nest, and an outer count stays: a put or read in the inner call adds
 /// 1 to each count of the thread. So the count of one write step and the
