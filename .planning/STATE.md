@@ -9,7 +9,7 @@ stopped_at: Completed 73.1-02-PLAN.md
 last_updated: "2027-01-02T03:35:37.319Z"
 last_activity: 2027-01-01
 last_activity_desc: "73.1-02 complete: after a stop the final commit ends at mount.unmount_limit (HandBack on the final thread, final_limit in the retry and the destroy lines); Route A wiring; D-04 controls"
-state_head: 992548b5db721538f06b1fdfc047fef0df258be5
+state_head: 9be62a718fba8aa7fdea1b0bb433097cad7109c3
 progress:
   total_phases: 8
   completed_phases: 7
@@ -29,7 +29,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound); next 73.1-03.
+Phase 73.1 (A stop bounds every slot wait) — INSERTED 2027-01-01 after Phase 73 (owner decision "Use mount.unmount_limit", supersedes Phase 70 D-04; STALL-04 reopened). Branch gsd/phase-73.1-stop-bounds-slot-wait. Context gathered (D-01: HandBack carries the bound on the final commit thread, no new public name). Plans 01-08 verified. 73.1-01 done (0a67afd4, 2af2cb87, 218b7ce7, 8ff4790d): engine flush_turn stop rule and hand-back after a stop. 73.1-02 done (9954e4b3, 79be0086, 7042903e, 992548b5, 9be62a71): the final commit after a stop ends at mount.unmount_limit (stop_bound, final_limit; Route A: run_mount and joins only, mount::start gets no bound); next 73.1-03.
 
 Phase: 73 (Close #170 and docs) — EXECUTED (all 6 plans done; verify and ship are next; the milestone is not complete)
 Plan: 6 of 6 complete (73-06: the #170 comment posted, https://github.com/o2alexanderfedin/slicefs/issues/170#issuecomment-8283396556, #170 open) (73-01: dead S7 variable removed, RIG_HAND_BACK, run.sh harness throttle knobs; 73-02: waits list 73-WAITS.md and the section Waits under load in limits.md; 73-03: mutation proof of the busy-mark consumers, no code change; 73-04: gates on H)
@@ -175,7 +175,7 @@ Last activity: 2027-01-01 — 73-06 complete (one af:plain comment on #170; reco
 | Phase 73 P05 | 20min | 3 tasks | 7 files |
 | Phase 73 P06 | 20min | 2 tasks | 6 files |
 | Phase 73.1 P01 | 45min | 3 tasks | 7 files |
-| Phase 73.1 P02 | 28 min | 3 tasks | 8 files |
+| Phase 73.1 P02 | 55min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
