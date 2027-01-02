@@ -9,7 +9,7 @@ stopped_at: Completed 73.1-03-PLAN.md
 last_updated: "2027-01-02T04:27:49.309Z"
 last_activity: 2027-01-01
 last_activity_desc: "73.1-03 complete: request jobs and parked attempts run in StopEnds (request_scope, run_attempt); a write, flush, fsync or release in a slot wait ends at the stop with EIO; triage sweep changed no test; Pitfall 1 guard"
-state_head: bf5e6e875768a615cd163fa80a0c0b208acb0397
+state_head: bedd76373359518d294f3dd09adb8ca50700890f
 progress:
   total_phases: 8
   completed_phases: 7
