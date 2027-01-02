@@ -8476,7 +8476,9 @@ fn stop731_gate_is_free(fs: &Arc<SliceFsFilesystem>) {
 /// timer thread is after the plan). The stopped commit frees the gate and
 /// keeps the edits for the final commit, which stores them. Before the plan
 /// the stopped sync fell through to the exclusive gate and the cut, whose
-/// stopped put gave `Corrupted`.
+/// stopped put gave `Corrupted`. The commit ends at its pre-gate sync: it
+/// does not ask for the exclusive gate (`Pause::CommitGateWait`), so it does
+/// not go on to the cut (mutant M88 of plan 73.1-07).
 #[test]
 fn stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error() {
     const COMMIT: &str = "the stop731 commit";
@@ -8488,6 +8490,15 @@ fn stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error() {
     let (ino, fh) = create_logged(&fs, "stopped-commit");
     write_logged(&fs, fh, 0, &data);
     let slot = busy_store(&m, &fs, 737);
+    let at_gate = Arc::new(AtomicBool::new(false));
+    fs.test_set_pause_hook(Some({
+        let at_gate = Arc::clone(&at_gate);
+        Arc::new(move |p: crate::filesystem::Pause| {
+            if p == crate::filesystem::Pause::CommitGateWait && std::thread::current().name() == Some(COMMIT) {
+                at_gate.store(true, Ordering::SeqCst);
+            }
+        })
+    }));
     let committer = {
         let (fs, clock) = (Arc::clone(&fs), fs.clock());
         std::thread::Builder::new()
@@ -8507,6 +8518,8 @@ fn stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error() {
     fs.stop_flag().stop_process();
     rt::until_with("the commit ends at the stop with no move of the clock", || m.manual.describe(), || committer.is_finished());
     let (r, at) = committer.join().expect("the commit thread");
+    fs.test_set_pause_hook(None);
+    let asked_for_the_gate = at_gate.load(Ordering::SeqCst);
     stop731_gate_is_free(&fs);
     let uncommitted = fs.meta().has_uncommitted_changes();
     let cell = {
@@ -8518,9 +8531,10 @@ fn stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error() {
     drop(fs);
     let committed = m.unmount(started);
     let content = m.try_read_back_to("stopped-commit", Arc::new(|_: &str| {}));
-    eprintln!("stop731 commit at the stop: {r:?} at +{:?}; uncommitted={uncommitted}; cell {cell:?}; committed={committed}", at - t0);
+    eprintln!("stop731 commit at the stop: {r:?} at +{:?}; asked for the gate={asked_for_the_gate}; uncommitted={uncommitted}; cell {cell:?}; committed={committed}", at - t0);
     let Err(e) = &r else { panic!("the commit in a slot wait at the stop gave {r:?}") };
     assert!(stop731_is_stop_error(e), "a commit that the stop ends must give the stop error (Interrupted, the stop reason), not {e:?}");
+    assert!(!asked_for_the_gate, "a commit whose pre-gate sync the stop ended must end there, not ask for the exclusive gate and go on to the cut");
     assert_eq!(at, t0, "the commit ended after a move of the clock");
     assert!(uncommitted, "the stopped commit keeps the edits for the final commit");
     assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), "the open file keeps its dirty data");
@@ -8991,6 +9005,52 @@ fn stop731_no_wal_a_final_commit_with_no_progress_ends_within_its_bounds_and_is_
     assert!(text.contains(&format!("inode {open_ino}")) && text.contains("no-wal"), "no-wal: the text must name the file that was not stored and the mode: {text}");
     assert!(!text.contains("replay"), "no-wal keeps no write log: no replay: {text}");
     assert!(kept_back.as_ref().is_ok_and(|c| *c == kept), "no-wal: the final commit keeps the stored file: {}", match &kept_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+}
+
+/// D-01 / D-09 of Phase 73.1 for `--wal-strategy no-wal`, with a store that
+/// stays full after the give-up (it is free only at 3 x the stall limit).
+/// The retry of the final commit gives up at the bound, and then the no-wal
+/// branch of the give-up (`final_gave_up`) commits what is stored on the
+/// full store. That commit is in the same `HandBack` scope of the final unit,
+/// so its wait hands back at the bound too: the whole final commit ends
+/// within (N + 2) x bound plus one hand-back turn and one step, below the
+/// stall limit, and not at the free of the store (mutant M90 of plan
+/// 73.1-07). No write log can give the bytes back, so the end is not busy.
+#[test]
+fn stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound() {
+    let m = rel03_mount(None);
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    fs.set_unmount_limit(STOP731_NO_WAL_BOUND);
+    released_file(&fs, "kept.bin", &seeded(7511, CHUNK));
+    let (open_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &seeded(7512, CHUNK));
+    let slot = busy_store(&m, &fs, 7513);
+    let give_ups = fs.busy_counters().snapshot().busy_limit;
+    // No count moves the free: the store is free only at 3 x the stall limit.
+    let script = free_at_count(&m, &fs, &slot, 3 * REL03_STALL, |_| 0);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let gave_up = fs.busy_counters().snapshot().busy_limit - give_ups;
+    let (busy_record, failure) = (fs.final_failure_is_busy(), fs.final_failure());
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    eprintln!("stop731 no-wal on a full store: committed={committed} took={took:?} gave_up={gave_up} busy_record={busy_record} busy={busy} failure={failure:?}; end={end:?}");
+    let n = 1u32;
+    let upper = STOP731_NO_WAL_BOUND * (n + 2) + STOP731_NO_WAL_BOUND + STEP;
+    assert!(gave_up >= 1, "the retry of the final commit did not give up: the test did not run the case");
+    assert!(!committed, "the store stays full past the bound: the commit of the give-up hands back, so no final commit is made");
+    assert!(took <= upper && upper < REL03_STALL, "no-wal on a full store: the final commit must end within (N + 2) x {STOP731_NO_WAL_BOUND:?} plus one hand-back turn and one step ({upper:?}), below the stall limit {REL03_STALL:?}, not at {took:?}");
+    assert!(!busy_record && !busy, "no-wal: the end is not busy (exit 1): record busy {busy_record}, stop busy {busy}");
+    let text = failure.expect("the failure text");
+    assert!(text.contains(&format!("inode {open_ino}")) && text.contains("no-wal"), "no-wal: the text must name the file that was not stored and the mode: {text}");
 }
 
 // ── Phase 73.1 rule 2: a store close at the unmount ends at the bound (W7) ──
