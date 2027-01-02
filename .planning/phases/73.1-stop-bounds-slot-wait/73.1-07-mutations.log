@@ -526,6 +526,13 @@ rc=101 secs=82
 RESULT M90: red
 # restored with git checkout -- crates/slicefs/src/filesystem.rs; git diff --quiet HEAD -- crates: clean
 
+# BASE addendum 2 (tests of cc1e8ee6, 2027-01-02T08:34Z, on code head 09dc51a3, no mutation): the sharper M88 test and the new M90 test pass on the code
+$ cargo +1.101.0 test -p slicefs --lib -- patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound
+test patient_wait_tests::stop731_a_commit_stopped_in_a_slot_wait_gives_the_stop_error ... ok
+test patient_wait_tests::stop731_no_wal_a_give_up_commit_on_a_store_that_stays_full_ends_at_the_bound ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1021 filtered out; finished in 0.16s
+rc=0 secs=1
+
 ## TALLY
 # M72-M92: the 21 mutants of the plan table. M93-M98: added after the plan table, from the notes of plans 01, 04 and 05 (numbered after M92, no gaps):
 #   M93 (plan 01: the D-02 flush guard needs a mutant that keeps only the stop-flag test), M94 (plan 01: the tie test),
