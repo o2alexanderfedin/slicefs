@@ -94,3 +94,44 @@ Note (not changed, out of scope): config.md:109, limits.md:280 and request-handl
 - `grep -c "does not apply to this wait" docs/design/request-handling.md`: 0
 - `grep -c "unmount_limit" docs/design/request-handling.md`: 5
 - `grep -c "unmount_limit" docs/user/limits.md`: 2
+
+## whats-new.md
+
+Items: a new item under Changes after "The final commit at the unmount also tries again ..." (the stop rule for users), the sentence about the no-wal own limit in "A command now gives up after one stall limit ..." (after a stop each such wait gets `mount.unmount_limit` when less), and the existing `StopEnds` item under Changes for programs that embed SliceFS (extended, no second item).
+1. Old lines wn-old.md; draft wn-draft.md (user rule: callers whose slot wait ends within one second; EIO (errno 5), no confirm, earlier data stays; flusher and timer count no error; joined replay keeps log and lease, exit 1; the final commit waits end at `mount.unmount_limit` (5 s) when less than `mount.stall_limit` (60 s); 32 MiB at about 6.4 MiB/s; give-up results exit 75 / no-wal exit 1; (N + 2) x the value; two-wait stop (limit plus 2 s); the waits the key does not limit (close waits for uploads, 120 s S3 call); a second signal ends the process at once. Embedders: `Writer::flush` reads `StopEnds`, the new users, `Writer::flush` reads `storage_engine::HandBack` after a stop, no new public item, the bound comes from `slicefs mount` and `slicefs_cli::run_main`, `mount::start` / `mount::start_with_lines` keep `mount.stall_limit` for the final commit).
+   API names checked: `pub fn run_main` (crates/slicefs-cli/src/lib.rs:24), `pub fn start` (crates/slicefs/src/mount.rs:1176), `pub fn start_with_lines` (crates/slicefs/src/mount.rs:1189).
+2. af:plain skill invoked on wn-draft.md; output wn-final.md.
+3. same-facts wn-draft.md wn-final.md: same-facts: ok
+4. same-facts wn-old.md wn-final.md: same-facts: ok
+5. Final text put into docs/releases/whats-new.md.
+Checks: `bash scripts/release/make-notes.sh --self-test`: SELFTEST make-notes.sh ok cases=108; `python3 -I scripts/docs-check.py pages docs/releases/whats-new.md`: pages: ok; `grep -c "unmount_limit" docs/releases/whats-new.md`: 3.
+
+## Comment sweep (crates)
+
+Commands: `grep -rn "D-04" crates --include=*.rs`; `grep -rniE "no limit of its own|ends only after the stall|does not read the stop flag|not read the stop flag|does not limit the final commit|not limit the final|final commit has no limit|not bound the final|does not end at the stop|slot wait does not end" crates --include=*.rs`; `grep -rn -iE "final commit[^.]{0,80}(stall limit|slot_stall|no limit)|(stall limit|slot_stall)[^.]{0,60}final commit" crates --include=*.rs` (tests left out); `grep -rn "final commit deadline" crates`.
+Hits and verdicts:
+- crates/storage-engine/src/writer.rs:2500 (`slot_turn` item 4: "Outside a scope of StopEnds the stop flag is not read (D-04 of Phase 70, kept by D-02 of Phase 73.1)"): the engine default with no scope, names Phase 73.1. Keep.
+- crates/storage-engine/src/stall.rs:255 (`StopEnds` doc, same default; the list of users names the request jobs, parked attempts, flusher, commit timer, `root commit`, joined recovery; the final thread never enters): current. Keep.
+- crates/storage-engine/src/stall.rs:274 (final commit thread uses the hand-back of the unmount bound): current. Keep.
+- crates/storage-engine/tests/upload_slots.rs:1234, :2628, :2728: test docs of the engine default and of the stop rule, name Phase 73.1. Keep.
+- crates/slicefs/src/filesystem.rs:1909 (`stop_bound` doc, D-04 of Phase 73.1), :5001 (`shutdown` doc: the retry ends at `final_limit()`, after a stop the unmount limit): current. Keep.
+- crates/slicefs/src/fuse_callbacks.rs:569 (destroy comment: the bound min(stall limit, unmount limit)): current. Keep.
+- crates/slicefs/src/handlers.rs:646 (`retry_busy_with` doc names the bound): current. Keep.
+- crates/slicefs/src/store_host.rs:636-645 (`UNMOUNT_LIMIT` doc: the key also bounds the final commit waits; the whole stop is two waits): current. Keep.
+- crates/slicefs/src/request.rs:951, :971 and handlers.rs:1569: tests of a `Patience` / retry that does not read the stop flag (the final retry, #853); not the slot wait. Keep.
+- crates/slicefs/src/signals.rs:1-20: "destroy() does the final commit"; no claim that it has no limit. Keep.
+- crates/slicefs/src/mount.rs:2089-2112: the unmount steps after the limit; no claim about the final commit limit. Keep.
+- crates/slicefs-cli/src/cli.rs:283 (`--help` of `slicefs mount`: "sets the wait, not the final commit deadline"): still true (a no-progress bound, not a deadline). Keep; owner item (see commands.md above).
+- All other D-04 hits are other phases' D-04 (Phase 19 stripes, Phase 64 unmount, Phase 71 retry options, Phase 60 PD-04, #419 layout, crash round). Not this rule.
+Result: no code comment states the old rule as current; no code file changed.
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/config.md | changed paragraphs (`mount.unmount_limit`, slot wait) | yes | ok |
+| docs/user/limits.md | changed row and paragraphs (Waits under load) | yes | ok |
+| docs/user/install.md | changed paragraphs (docker stop, first known limit) | yes | ok |
+| docs/design/request-handling.md | changed blocks (stop rule in place of D-04, final commit bound, Constants rows) | yes | ok |
+| docs/design/chunk-store.md | changed blocks (hand-back of the final thread, stop exit) | yes | ok |
+| docs/releases/whats-new.md | new item and changed items (stop rule, embedders) | yes | ok |
