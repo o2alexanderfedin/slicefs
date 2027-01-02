@@ -32,7 +32,7 @@ test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 1003 filtered ou
 failed in its first case, the parked write; the parked release case runs the same retry-thread path)
 
 # stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy is green with and without the Task 1 scope lines (it is a guard):
-GUARD stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy: passes at HEAD by design; mutants M91, M92 of plan 73.1-07 prove it
+GUARD stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy: passes at HEAD by design; mutants M91, M92 of plan 73.1-07 prove it (both applied by hand below: red)
 # Hand mutant (the StopEnds of the job stays on the thread, the shape of M91/M92): the job scope of the test kept alive across the destroy
 # (the block "{ let _scope = request_scope(&fs); write_logged(..); }" made flat, so _scope lives to the end of the test), then restored
 # run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_destroy_on_the_thread --nocapture
@@ -49,3 +49,33 @@ stop731 earlier dirty data: acknowledged cell Some(CellView { write_handles: 1, 
 stop731 destroy on the job thread: committed=false took=3s busy=true failure=Some("the store is busy: it made no progress for 2 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); ..."); lease=Some(..); next mount: 65536 bytes, equal=true replayed=["Replayed 2 request(s) from the write log of the branch <host> (0 skipped)."]
 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 995 filtered out; finished in 3.28s
 (slot wait left 19.05 s > 2 x PAUSE_MAX: the retry thread was in its slot wait, not in its pause, at the stop)
+
+# Follow-up runs at HEAD 13a0deb6 (each hand change restored with git checkout -- <file>; git status --short clean after each)
+# M92 of plan 73.1-07 by hand (request_scope leaks one StopEnds on the thread: a first StopEnds::enter() is std::mem::forget-ed, a second one is returned)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_destroy_on_the_thread --nocapture
+stop731 destroy on the job thread: committed=false took=1s busy=false failure=Some("the store of open file inode 3 failed at the unmount (errno 5); ...")
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 0.20s
+RESULT M92 (by hand, plan 73.1-03): red
+# M91 of plan 73.1-07 by hand (final_unit also enters storage_engine::StopEnds)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_destroy_on_the_thread --nocapture
+stop731 destroy on the job thread: committed=false took=1s busy=false failure=Some("the store of open file inode 3 failed at the unmount (errno 5); ...")
+test patient_wait_tests::stop731_a_destroy_on_the_thread_that_ran_a_job_gives_up_busy ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 0.26s
+RESULT M91 (by hand, plan 73.1-03): red (this test also kills M91; the 73.1-07 table names only the plan 02 tracer for M91)
+
+# The release half of stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell alone: the StopEnds line of run_attempt
+# removed and the test body cut to the Release case only (both restored)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_parked_attempt
+test patient_wait_tests::stop731_a_parked_attempt_in_a_slot_wait_ends_at_the_stop_and_keeps_the_dirty_cell ... FAILED
+panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the parked attempt ends at the stop with no move of the clock
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1006 filtered out; finished in 10.49s
+
+# Which engine wait the request tests reach: the StopEnds read of Writer::flush_turn (W7, plan 73.1-01) disabled by hand (if false && ...)
+# run: cargo +1.101.0 test -p slicefs --lib -- stop731_a_flush_and_an_fsync stop731_a_parked_attempt stop731_a_write
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 1003 filtered out; finished in 1.05s
+(all four stay green: the flush, the fsync, the writes and the parked attempts of these tests wait in slot_turn (W6, the put of a chunk
+of the cell), not in Writer::flush (W7). flush_once stores the cell (flush_logged), it does not sync the store. The fsync of the test
+fails in its flush step, so its own durability step (fsync_wal / file_fence) does not run. A W7 wait of a request thread is covered only
+by the engine tests of plan 73.1-01.)
